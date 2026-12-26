@@ -52,6 +52,7 @@ Global Flags:
 Commands:
   health                                  Hub health check
   overview | status                       Fleet overview & caller auth status
+  metrics                                 Prometheus text exposition metrics
   doctor [--env <id|label>] [--human] [--strict]
   canary run <envIdOrLabel> [--human] [--strict]
   backup create --out <file> --passphrase-file <path>
@@ -61,11 +62,11 @@ Commands:
   env route list|add|approve|remove|probe|promote
   mesh status|get|reconcile|policy-set|policy-delete|edge set [--for <dur>|--expires-at <iso>]|approve-upgrade|lockdown|lost-host
   onboard create|mint|list|revoke|revoke-batch
-  device list|coverage|revoke|panic-revoke
+  device list|coverage|blast-radius [<device>]|revoke|panic-revoke
   session list|protect|unprotect|protected list|revoke|lockdown
   worker list|token-list|token-create|token-revoke (or worker token list|mint|revoke)
   token list|create|mint|revoke
-  audit tail|list [--limit <1..200>] [--before-id <n>]
+  audit tail|list [--limit <1..200>] [--before-id <n>] [--follow|-f] [--human]
   mcp [--read-only] [--allow-destructive] [--allow-local-admin]
 `);
 }
@@ -260,6 +261,7 @@ export async function runCli(argv: string[]): Promise<number> {
       // Audit flags
       limit: { type: 'string' },
       'before-id': { type: 'string' },
+      follow: { type: 'boolean', short: 'f' },
 
       // Doctor & Backup flags
       human: { type: 'boolean' },
@@ -410,6 +412,16 @@ export async function runCli(argv: string[]): Promise<number> {
       throw new HubClientError('unknown_operation', `Unknown operation "${opFilter}"`, 4);
     }
     outputResult(payload, outOpts);
+    return 0;
+  }
+
+  if (cmd === 'metrics') {
+    const res = await client.requestText({
+      method: 'GET',
+      path: '/hub/api/v1/metrics',
+      accept: 'text/plain; version=0.0.4; charset=utf-8',
+    });
+    process.stdout.write(res.text.endsWith('\n') ? res.text : `${res.text}\n`);
     return 0;
   }
 
@@ -1427,6 +1439,94 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
 
+    if (sub === 'blast-radius' || sub === 'blast') {
+      const deviceQuery = pos[2] ?? asString(v['device-id']) ?? asString(v['label']);
+      const res = await client.request<{
+        generatedAt?: string;
+        filter?: string | null;
+        totalDevices?: number;
+        devices?: Array<{
+          deviceKey: string;
+          deviceId: string | null;
+          label: string;
+          role: string;
+          protected: boolean;
+          highestAccessTier: string | null;
+          hostCount: number;
+          onlineHostCount: number;
+          offlineHostCount: number;
+          sessionIds: string[];
+          lastSeenAt: string | null;
+          offlinePendingCount: number;
+          environments: Array<{
+            envId: string;
+            envLabel: string;
+            trustTier: string;
+            online: boolean;
+            source: string;
+            role: string;
+            protected: boolean;
+            sessionIds: string[];
+            pendingRevocationCount: number;
+          }>;
+        }>;
+      }>({
+        method: 'GET',
+        path: '/hub/api/v1/devices/blast-radius',
+        query: deviceQuery ? { device: deviceQuery } : undefined,
+      });
+
+      const devices = Array.isArray(res.devices) ? res.devices : [];
+      const human = v['human'] === true;
+
+      if (human && !outOpts.json && !outOpts.quiet) {
+        if (devices.length === 0) {
+          process.stdout.write(
+            deviceQuery
+              ? `No matching devices found for "${deviceQuery}".\n`
+              : 'No devices or active fleet sessions found.\n',
+          );
+          return 0;
+        }
+        const lines: string[] = [];
+        for (const d of devices) {
+          const tierBadge = (d.highestAccessTier ?? 'none').toUpperCase();
+          const protBadge = d.protected ? ' [PROTECTED]' : '';
+          const pendBadge = d.offlinePendingCount > 0 ? ` [pending:${d.offlinePendingCount}]` : '';
+          lines.push(
+            `${d.label} (${d.deviceId ?? d.deviceKey}) — tier=${tierBadge} role=${d.role} hosts=${d.hostCount} sessions=${d.sessionIds.length}${protBadge}${pendBadge}`,
+          );
+          for (const e of d.environments) {
+            lines.push(
+              `  - ${e.envLabel} [${e.trustTier}, ${e.online ? 'online' : 'offline'}/${e.source}] role=${e.role} protected=${e.protected ? 'yes' : 'no'} sessions=[${e.sessionIds.join(', ')}]${e.pendingRevocationCount > 0 ? ` pending=${e.pendingRevocationCount}` : ''}`,
+            );
+          }
+        }
+        process.stdout.write(`${lines.join('\n')}\n`);
+        return 0;
+      }
+
+      outputResult(res, {
+        ...outOpts,
+        quietValues: devices.map((d) => d.deviceId ?? d.deviceKey),
+        tableLines: formatTable(
+          ['DEVICE', 'ID', 'HIGHEST TIER', 'ROLE', 'HOSTS', 'SESSIONS', 'PROTECTED', 'PENDING', 'LAST SEEN'],
+          devices.map((d) => [
+            d.label,
+            d.deviceId ?? d.deviceKey,
+            d.highestAccessTier ?? 'none',
+            d.role,
+            `${d.hostCount} (${d.onlineHostCount} on / ${d.offlineHostCount} off)`,
+            String(d.sessionIds.length),
+            d.protected ? 'yes' : 'no',
+            String(d.offlinePendingCount),
+            d.lastSeenAt ?? '—',
+          ]),
+        ),
+      });
+      return 0;
+    }
+
     if (sub === 'revoke' || sub === 'panic-revoke') {
       const deviceId = pos[2];
       if (!deviceId) {
@@ -1814,8 +1914,72 @@ export async function runCli(argv: string[]): Promise<number> {
   // ---- Audit commands ----
   if (cmd === 'audit') {
     if (sub === 'tail' || sub === 'list' || !sub) {
-      const limit = asInt(v['limit'], 'limit') ?? 50;
+      const follow = v['follow'] === true;
+      const human = v['human'] === true;
+      const explicitLimit = asInt(v['limit'], 'limit');
+      const limit = explicitLimit ?? (follow ? 20 : 50);
       const beforeId = asInt(v['before-id'], 'before-id');
+
+      if (follow) {
+        const formatLine = (entry: Record<string, unknown>): string => {
+          if (human && !outOpts.json) {
+            const id = String(entry['id'] ?? '');
+            const ts = String(entry['ts'] ?? '');
+            const outcome = String(entry['outcome'] ?? '');
+            const actor = String(entry['actor'] ?? '');
+            const action = String(entry['action'] ?? '');
+            const target = entry['target'] ? ` target=${String(entry['target'])}` : '';
+            return `#${id} ${ts} [${outcome}] ${actor} ${action}${target}`;
+          }
+          return JSON.stringify(entry);
+        };
+
+        let lastId = 0;
+        if (limit > 0) {
+          const initial = await client.request<{ entries?: Array<Record<string, unknown>> }>({
+            method: 'GET',
+            path: '/hub/api/v1/audit',
+            query: { limit, beforeId },
+          });
+          const initialEntries = [...(initial.entries ?? [])].reverse();
+          for (const entry of initialEntries) {
+            const idNum = Number(entry['id'] ?? 0);
+            if (Number.isFinite(idNum) && idNum > lastId) lastId = idNum;
+            process.stdout.write(`${formatLine(entry)}\n`);
+          }
+        }
+
+        const controller = new AbortController();
+        const onSig = () => {
+          controller.abort();
+        };
+        process.once('SIGINT', onSig);
+        process.once('SIGTERM', onSig);
+        try {
+          await client.streamSse({
+            path: '/hub/api/v1/audit/stream',
+            query: lastId > 0 ? { sinceId: lastId } : undefined,
+            signal: controller.signal,
+            onEvent: (ev) => {
+              if (ev.event && ev.event !== 'audit') return;
+              try {
+                const parsed = JSON.parse(ev.data) as Record<string, unknown>;
+                const idNum = Number(parsed['id'] ?? 0);
+                if (Number.isFinite(idNum) && idNum <= lastId) return;
+                if (Number.isFinite(idNum) && idNum > lastId) lastId = idNum;
+                process.stdout.write(`${formatLine(parsed)}\n`);
+              } catch {
+                // ignore malformed SSE event payload
+              }
+            },
+          });
+        } finally {
+          process.off('SIGINT', onSig);
+          process.off('SIGTERM', onSig);
+        }
+        return 0;
+      }
+
       const res = await client.request<{ entries?: Array<Record<string, unknown>> }>({
         method: 'GET',
         path: '/hub/api/v1/audit',

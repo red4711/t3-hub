@@ -4,6 +4,10 @@ import QRCode from 'qrcode';
 import type { AuditLogger } from '../audit.ts';
 import { defaultDnsLookup, type DnsLookupFn } from '../auth/url-guard.ts';
 import type { HubConfig } from '../config.ts';
+import {
+  computeDeviceBlastRadius,
+  type DeviceBlastRadiusReport,
+} from '../core/blast-radius.ts';
 import type {
   DeviceRecord,
   DeviceSurface,
@@ -751,6 +755,16 @@ export class OnboardRoutes {
     };
   }
 
+  public async handleDeviceBlastRadius(deviceFilter?: string): Promise<DeviceBlastRadiusReport> {
+    return computeDeviceBlastRadius(
+      {
+        db: this.db,
+        fetchLiveSnapshots: (envs) => this.fetchLiveSnapshots(envs),
+      },
+      deviceFilter,
+    );
+  }
+
   public async handlePanicRevoke(
     actor: string,
     deviceId: string,
@@ -759,10 +773,12 @@ export class OnboardRoutes {
     revokedOnline: Array<{ envId: string; sessionId: string }>;
     queuedOfflineHosts: string[];
   }> {
-    const cleanId = deviceId.trim().toLowerCase();
-    if (!cleanId) {
+    const rawId = deviceId.trim();
+    if (!rawId) {
       throw new RedactedError('invalid_device_id', 'deviceId is required', 400);
     }
+    const matchedByLabel = this.db.getDeviceByLabel(rawId);
+    const cleanId = (matchedByLabel?.id ?? rawId).toLowerCase();
 
     const envs = this.db.listEnvironments();
     const revokedOnline: Array<{ envId: string; sessionId: string }> = [];
@@ -823,7 +839,12 @@ export class OnboardRoutes {
               : null;
           const clientLabel = typeof client?.['label'] === 'string' ? client['label'] : null;
           const suffix = extractDeviceIdFromLabel(clientLabel);
-          if (trackedIds.has(sid) || suffix === cleanId) {
+          if (
+            trackedIds.has(sid) ||
+            suffix === cleanId ||
+            sid === rawId ||
+            (clientLabel !== null && clientLabel.trim().toLowerCase() === cleanId)
+          ) {
             toRevoke.add(sid);
           }
         }

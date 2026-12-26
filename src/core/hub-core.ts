@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { AuditLogger } from '../audit.ts';
+import { AuditLogger, type AuditSubscriber } from '../audit.ts';
 import { AgentTokenService } from '../auth/agent-tokens.ts';
 import {
   classifyEnvironmentUrlTransport,
@@ -18,10 +18,12 @@ import type { HubConfig } from '../config.ts';
 import { assertValidBackupPassphrase, createBackupEnvelope } from './backup.ts';
 import { runCanary, type CanaryReport } from './canary.ts';
 import { runDoctor } from './doctor.ts';
+import { PROMETHEUS_CONTENT_TYPE, renderPrometheusMetrics } from './metrics.ts';
 import {
   HubDatabase,
   defaultPriorityForTransport,
   toEndpointDto,
+  type AuditLogRecord,
   type EgressZone,
   type EndpointApprovalStatus,
   type EndpointProbeStatus,
@@ -248,6 +250,22 @@ export class HubCore {
 
   public getSchemaDocument(): CatalogDocument {
     return this.registry.getSchemaDocument();
+  }
+
+  public subscribeAudit(listener: AuditSubscriber): () => void {
+    return this.audit.subscribe(listener);
+  }
+
+  public listAuditSince(sinceId: number, limit = 200): AuditLogRecord[] {
+    return this.audit.listSince(sinceId, limit);
+  }
+
+  public renderPrometheusMetrics(): string {
+    return renderPrometheusMetrics({
+      db: this.db,
+      reconciler: this.reconciler,
+      nowFn: this.nowFn,
+    });
   }
 
   public getUrlGuardOptions(): UrlGuardOptions {
@@ -898,6 +916,14 @@ export class HubCore {
     });
 
     this.registry.register({
+      descriptor: this.getRequiredDescriptor('device.blast_radius'),
+      handler: (_actor, input) =>
+        this.onboardRoutes.handleDeviceBlastRadius(
+          typeof input['device'] === 'string' ? input['device'] : undefined,
+        ),
+    });
+
+    this.registry.register({
       descriptor: this.getRequiredDescriptor('device.panic_revoke'),
       handler: (actor, input) => {
         const deviceId =
@@ -1101,6 +1127,14 @@ export class HubCore {
             actor,
           },
         ),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('hub.metrics'),
+      handler: () => ({
+        contentType: PROMETHEUS_CONTENT_TYPE,
+        metrics: this.renderPrometheusMetrics(),
+      }),
     });
 
     this.registry.register({

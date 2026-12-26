@@ -743,6 +743,38 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
     inputSchema: EMPTY_OBJECT_SCHEMA,
   },
   {
+    id: 'device.blast_radius',
+    summary: 'Compute per-device fleet blast radius',
+    description:
+      'Aggregates per-device access across all online and cached environments (roles, highest trust tier, protected flags, session IDs, last seen, and offline pending revocations), ranked by blast radius.',
+    scope: 'read',
+    mutating: false,
+    destructive: false,
+    supportsDryRun: false,
+    http: {
+      method: 'GET',
+      path: '/hub/api/v1/devices/blast-radius',
+      successStatus: 200,
+      queryParams: ['device'],
+    },
+    mcp: {
+      name: 'device_blast_radius',
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        device: { type: 'string', minLength: 1 },
+      },
+    },
+  },
+  {
     id: 'device.panic_revoke',
     summary: 'Panic-revoke device across fleet',
     description: 'Revokes all sessions for a device immediately on online hosts and queues offline hosts.',
@@ -1128,6 +1160,31 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
         envId: { type: 'string', minLength: 1 },
       },
     },
+  },
+  {
+    id: 'hub.metrics',
+    summary: 'Export Prometheus metrics',
+    description:
+      'Returns bounded-cardinality Prometheus exposition metrics (text/plain; version=0.0.4) covering hub health, environments, routes, mesh edges, expiring overrides, pending revocations, reconciler telemetry, DPoP expiry, and audit counts.',
+    scope: 'read',
+    mutating: false,
+    destructive: false,
+    supportsDryRun: false,
+    http: {
+      method: 'GET',
+      path: '/hub/api/v1/metrics',
+      successStatus: 200,
+    },
+    mcp: {
+      name: 'hub_metrics',
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    inputSchema: EMPTY_OBJECT_SCHEMA,
   },
   {
     id: 'canary.run',

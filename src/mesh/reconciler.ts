@@ -83,6 +83,8 @@ export interface ReconcileCycleResult {
 
 export interface ReconcilerStatus {
   running: boolean;
+  cyclesTotal: number;
+  lastDurationMs: number;
   lastCycle: ReconcileCycleResult | null;
   lastLivenessPingAt: string | null;
   lastDriftPingAt: string | null;
@@ -335,6 +337,7 @@ export class MeshReconciler {
     reject: (err: unknown) => void;
   } | null = null;
   private lastCycle: ReconcileCycleResult | null = null;
+  private cyclesTotal = 0;
   private lastLivenessPingMs = 0;
   private lastLivenessPingAt: string | null = null;
   private lastDriftPingAt: string | null = null;
@@ -558,6 +561,8 @@ export class MeshReconciler {
   public getStatus(): ReconcilerStatus {
     return {
       running: this.running,
+      cyclesTotal: this.cyclesTotal,
+      lastDurationMs: this.lastCycle?.durationMs ?? 0,
       lastCycle: this.lastCycle,
       lastLivenessPingAt: this.lastLivenessPingAt,
       lastDriftPingAt: this.lastDriftPingAt,
@@ -763,6 +768,7 @@ export class MeshReconciler {
 
     return cyclePromise.then(
       (result) => {
+        this.cyclesTotal += 1;
         this.lastCycle = result;
         this.drainPendingRerunOrFinalize(cyclePromise);
         return result;

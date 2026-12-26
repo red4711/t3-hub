@@ -568,6 +568,19 @@ export interface ApiRequestOptions {
   body?: Record<string, unknown>;
 }
 
+export interface SseEvent {
+  id?: string;
+  event?: string;
+  data: string;
+}
+
+export interface SseStreamOptions {
+  path: string;
+  query?: Record<string, string | number | boolean | undefined>;
+  signal?: AbortSignal;
+  onEvent: (ev: SseEvent) => void;
+}
+
 /**
  * Layer 2 — Pure HTTP / Unix-socket Control-Plane API Client.
  * Shared by `src/cli.ts` and `src/mcp.ts`. Zero imports from `src/core/`, `src/db.ts`, or `src/ui/`.
@@ -643,8 +656,9 @@ export class HubApiClient {
         res.on('end', () => {
           if (overflowed) return;
           const text = Buffer.concat(chunks).toString('utf8');
+          const contentType = String(res.headers['content-type'] ?? '');
           let json: unknown = null;
-          if (text.trim().length > 0) {
+          if (text.trim().length > 0 && !contentType.toLowerCase().startsWith('text/plain')) {
             try {
               json = JSON.parse(text);
             } catch {
@@ -653,6 +667,10 @@ export class HubApiClient {
           }
           const status = res.statusCode ?? 0;
           if (status >= 200 && status < 300) {
+            if (contentType.toLowerCase().startsWith('text/plain')) {
+              resolve({ contentType, metrics: text, text } as unknown as T);
+              return;
+            }
             resolve((json ?? {}) as T);
             return;
           }
@@ -747,6 +765,374 @@ export class HubApiClient {
       if (bodyStr !== undefined) {
         req.write(bodyStr);
       }
+      req.end();
+    });
+  }
+
+  public requestText(
+    opts: ApiRequestOptions & { accept?: string },
+  ): Promise<{ text: string; contentType: string }> {
+    const method = opts.method ?? 'GET';
+    const qs = new URLSearchParams();
+    if (opts.query) {
+      for (const [k, v] of Object.entries(opts.query)) {
+        if (v !== undefined) qs.set(k, String(v));
+      }
+    }
+    const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
+    const reqPath = `${opts.path}${querySuffix}`;
+
+    const headers: Record<string, string> = {
+      Accept: opts.accept ?? 'text/plain; charset=utf-8',
+      'User-Agent': 't3-hub-cli/0.1.0',
+    };
+    if (this.transport.kind === 'http' && this.transport.bearerToken) {
+      headers['Authorization'] = `Bearer ${this.transport.bearerToken}`;
+    }
+
+    return new Promise((resolve, reject) => {
+      let req: http.ClientRequest;
+
+      const onResponse = (res: http.IncomingMessage) => {
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let overflowed = false;
+
+        res.on('data', (chunk: Buffer) => {
+          if (overflowed) return;
+          totalBytes += chunk.byteLength;
+          if (totalBytes > MAX_CLIENT_RESPONSE_BYTES) {
+            overflowed = true;
+            res.destroy();
+            req.destroy();
+            reject(
+              new HubClientError(
+                'response_too_large',
+                `Hub response exceeded ${MAX_CLIENT_RESPONSE_BYTES} byte limit`,
+                5,
+              ),
+            );
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          if (overflowed) return;
+          const text = Buffer.concat(chunks).toString('utf8');
+          const contentType = String(res.headers['content-type'] ?? 'text/plain; charset=utf-8');
+          const status = res.statusCode ?? 0;
+          if (status >= 200 && status < 300) {
+            resolve({ text, contentType });
+            return;
+          }
+          let obj: Record<string, unknown> = {};
+          try {
+            const parsed = JSON.parse(text) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              obj = parsed as Record<string, unknown>;
+            }
+          } catch {
+            // non-JSON error body
+          }
+          const errCode = typeof obj['error'] === 'string' ? obj['error'] : `http_${status}`;
+          const errMsg =
+            typeof obj['message'] === 'string'
+              ? obj['message']
+              : typeof obj['reason'] === 'string'
+                ? `${errCode}: ${obj['reason']}`
+                : text
+                  ? redactString(text.slice(0, 240))
+                  : `HTTP ${status}`;
+          reject(new HubClientError(errCode, errMsg, httpStatusToExitCode(status), status, obj));
+        });
+      };
+
+      if (this.transport.kind === 'unix') {
+        req = http.request(
+          {
+            socketPath: this.transport.socketPath,
+            path: reqPath,
+            method,
+            headers: {
+              Host: 't3-hub.admin.local',
+              ...headers,
+            },
+            timeout: this.timeoutMs,
+          },
+          onResponse,
+        );
+      } else {
+        let targetUrl: URL;
+        try {
+          targetUrl = new URL(reqPath, `${this.transport.baseUrl}/`);
+        } catch (err) {
+          reject(
+            new HubClientError(
+              'invalid_hub_url',
+              `Invalid hub URL: ${sanitizeErrorMessage(err)}`,
+              2,
+            ),
+          );
+          return;
+        }
+        if (
+          this.transport.bearerToken &&
+          targetUrl.protocol !== 'https:' &&
+          !isLoopbackHost(targetUrl.hostname)
+        ) {
+          reject(
+            new HubClientError(
+              'insecure_http_bearer_forbidden',
+              `Refusing to send Authorization: Bearer over non-https:// URL (${targetUrl.origin}); use https:// (or loopback 127.0.0.1/::1/localhost for local testing)`,
+              2,
+            ),
+          );
+          return;
+        }
+        const transportMod = targetUrl.protocol === 'https:' ? https : http;
+        req = transportMod.request(targetUrl, { method, headers, timeout: this.timeoutMs }, onResponse);
+      }
+
+      req.on('timeout', () => {
+        req.destroy(new Error(`Request timed out after ${this.timeoutMs}ms`));
+      });
+      req.on('error', (err) => {
+        reject(
+          new HubClientError(
+            'transport_error',
+            `Hub request failed: ${sanitizeErrorMessage(err)}`,
+            5,
+          ),
+        );
+      });
+      req.end();
+    });
+  }
+
+  public streamSse(opts: SseStreamOptions): Promise<void> {
+    const qs = new URLSearchParams();
+    if (opts.query) {
+      for (const [k, v] of Object.entries(opts.query)) {
+        if (v !== undefined) qs.set(k, String(v));
+      }
+    }
+    const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
+    const reqPath = `${opts.path}${querySuffix}`;
+
+    const headers: Record<string, string> = {
+      Accept: 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'User-Agent': 't3-hub-cli/0.1.0',
+    };
+    if (this.transport.kind === 'http' && this.transport.bearerToken) {
+      headers['Authorization'] = `Bearer ${this.transport.bearerToken}`;
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      if (opts.signal?.aborted) {
+        resolve();
+        return;
+      }
+
+      let settled = false;
+      let req: http.ClientRequest | null = null;
+      let activeRes: http.IncomingMessage | null = null;
+
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        opts.signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        opts.signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      };
+
+      const onAbort = () => {
+        activeRes?.destroy();
+        req?.destroy();
+        finishResolve();
+      };
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const onResponse = (res: http.IncomingMessage) => {
+        activeRes = res;
+        const status = res.statusCode ?? 0;
+
+        if (status < 200 || status >= 300) {
+          const errChunks: Buffer[] = [];
+          let totalBytes = 0;
+          res.on('data', (chunk: Buffer) => {
+            totalBytes += chunk.byteLength;
+            if (totalBytes <= 64 * 1024) errChunks.push(chunk);
+          });
+          res.on('end', () => {
+            const text = Buffer.concat(errChunks).toString('utf8');
+            let obj: Record<string, unknown> = {};
+            try {
+              const parsed = JSON.parse(text) as unknown;
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                obj = parsed as Record<string, unknown>;
+              }
+            } catch {
+              // ignore non-JSON
+            }
+            const errCode = typeof obj['error'] === 'string' ? obj['error'] : `http_${status}`;
+            const errMsg =
+              typeof obj['message'] === 'string'
+                ? obj['message']
+                : typeof obj['reason'] === 'string'
+                  ? `${errCode}: ${obj['reason']}`
+                  : text
+                    ? redactString(text.slice(0, 240))
+                    : `HTTP ${status}`;
+            finishReject(
+              new HubClientError(errCode, errMsg, httpStatusToExitCode(status), status, obj),
+            );
+          });
+          return;
+        }
+
+        // Long-lived stream: disable idle timeout once connected
+        req?.setTimeout(0);
+        res.setTimeout(0);
+
+        let buffer = '';
+        let currentId: string | undefined;
+        let currentEvent: string | undefined;
+        let dataLines: string[] = [];
+
+        const dispatchEvent = () => {
+          if (dataLines.length > 0) {
+            opts.onEvent({
+              id: currentId,
+              event: currentEvent,
+              data: dataLines.join('\n'),
+            });
+          }
+          currentId = undefined;
+          currentEvent = undefined;
+          dataLines = [];
+        };
+
+        const processLine = (rawLine: string) => {
+          const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+          if (line === '') {
+            dispatchEvent();
+            return;
+          }
+          if (line.startsWith(':')) {
+            return; // SSE comment / keepalive
+          }
+          const colonIdx = line.indexOf(':');
+          const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+          let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+          if (value.startsWith(' ')) value = value.slice(1);
+
+          if (field === 'id') currentId = value;
+          else if (field === 'event') currentEvent = value;
+          else if (field === 'data') dataLines.push(value);
+        };
+
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          if (settled) return;
+          buffer += chunk;
+          let nlIdx = buffer.indexOf('\n');
+          while (nlIdx !== -1) {
+            const line = buffer.slice(0, nlIdx);
+            buffer = buffer.slice(nlIdx + 1);
+            processLine(line);
+            nlIdx = buffer.indexOf('\n');
+          }
+        });
+
+        res.on('end', () => {
+          if (buffer.length > 0) {
+            processLine(buffer);
+            buffer = '';
+          }
+          dispatchEvent();
+          finishResolve();
+        });
+        res.on('close', () => finishResolve());
+        res.on('error', (err) => {
+          if (opts.signal?.aborted) {
+            finishResolve();
+            return;
+          }
+          finishReject(
+            new HubClientError(
+              'transport_error',
+              `SSE stream error: ${sanitizeErrorMessage(err)}`,
+              5,
+            ),
+          );
+        });
+      };
+
+      if (this.transport.kind === 'unix') {
+        req = http.request(
+          {
+            socketPath: this.transport.socketPath,
+            path: reqPath,
+            method: 'GET',
+            headers: {
+              Host: 't3-hub.admin.local',
+              ...headers,
+            },
+          },
+          onResponse,
+        );
+      } else {
+        let targetUrl: URL;
+        try {
+          targetUrl = new URL(reqPath, `${this.transport.baseUrl}/`);
+        } catch (err) {
+          finishReject(
+            new HubClientError(
+              'invalid_hub_url',
+              `Invalid hub URL: ${sanitizeErrorMessage(err)}`,
+              2,
+            ),
+          );
+          return;
+        }
+        if (
+          this.transport.bearerToken &&
+          targetUrl.protocol !== 'https:' &&
+          !isLoopbackHost(targetUrl.hostname)
+        ) {
+          finishReject(
+            new HubClientError(
+              'insecure_http_bearer_forbidden',
+              `Refusing to send Authorization: Bearer over non-https:// URL (${targetUrl.origin}); use https:// (or loopback 127.0.0.1/::1/localhost for local testing)`,
+              2,
+            ),
+          );
+          return;
+        }
+        const transportMod = targetUrl.protocol === 'https:' ? https : http;
+        req = transportMod.request(targetUrl, { method: 'GET', headers }, onResponse);
+      }
+
+      req.on('error', (err) => {
+        if (opts.signal?.aborted) {
+          finishResolve();
+          return;
+        }
+        finishReject(
+          new HubClientError(
+            'transport_error',
+            `Hub SSE connection failed: ${sanitizeErrorMessage(err)}`,
+            5,
+          ),
+        );
+      });
       req.end();
     });
   }

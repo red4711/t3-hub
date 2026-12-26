@@ -2302,6 +2302,25 @@ export class HubDatabase {
       .all(limit) as unknown as AuditLogRecord[];
   }
 
+  public listAuditLogSince(sinceId: number, limit = 200): AuditLogRecord[] {
+    const safeLimit = Math.max(1, Math.min(Math.floor(limit), 200));
+    const safeSince = Number.isFinite(sinceId) ? Math.max(0, Math.floor(sinceId)) : 0;
+    return this.db
+      .prepare(`
+        SELECT * FROM (
+          SELECT * FROM audit_log WHERE id > ? ORDER BY id DESC LIMIT ?
+        ) ORDER BY id ASC
+      `)
+      .all(safeSince, safeLimit) as unknown as AuditLogRecord[];
+  }
+
+  public countAuditLog(): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS count FROM audit_log')
+      .get() as unknown as { count: number } | undefined;
+    return Number(row?.count ?? 0);
+  }
+
   // ---- Settings KV & Milestone 2 Seams ----
 
   public getSetting<T = unknown>(key: string): T | null {

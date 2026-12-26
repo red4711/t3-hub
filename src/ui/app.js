@@ -8,10 +8,13 @@
     environments: [],
     mesh: null,
     devices: null,
+    blastRadius: null,
     workers: null,
     tokens: [],
     doctor: null,
     audit: [],
+    auditLive: false,
+    auditEventSource: null,
     lastMintedLinks: [],
     wizardCollapsed: false,
     doctorWizardOpen: false,
@@ -1340,9 +1343,280 @@
     openDrawer(`Edge · ${edge.sourceLabel} → ${edge.targetLabel}`, wrap);
   }
 
+  function blastTierBadgeClass(tier) {
+    if (tier === 'core') return 'badge badge-danger';
+    if (tier === 'workstation') return 'badge badge-warn';
+    if (tier === 'worker' || tier === 'sandbox') return 'badge badge-info';
+    return 'badge badge-muted';
+  }
+
+  function renderBlastRadiusBadges(entry) {
+    const items = [
+      el('span', {
+        class: blastTierBadgeClass(entry.highestAccessTier),
+        text: (entry.highestAccessTier || 'none').toUpperCase(),
+      }),
+      el('span', {
+        class: 'badge badge-muted',
+        text: `${entry.hostCount} ${entry.hostCount === 1 ? 'host' : 'hosts'}`,
+      }),
+    ];
+    if (entry.protected) {
+      items.push(el('span', { class: 'badge badge-warn', text: 'protected' }));
+    }
+    if (entry.offlinePendingCount > 0) {
+      items.push(
+        el('span', {
+          class: 'badge badge-muted',
+          text: `${entry.offlinePendingCount} pending`,
+        }),
+      );
+    }
+    return el('div', { class: 'blast-badges' }, items);
+  }
+
+  function openDeviceBlastRadiusDrawer(entry) {
+    const wrap = el('div', {});
+
+    wrap.appendChild(
+      el('div', { class: 'drawer-section' }, [
+        el('h4', { text: 'Blast Radius Summary' }),
+        renderBlastRadiusBadges(entry),
+        el('p', {
+          class: 'hint',
+          text: `Key: ${entry.deviceId || entry.deviceKey} · Role: ${entry.role} · Sessions: ${(entry.sessionIds || []).length} · Last seen: ${entry.lastSeenAt || '—'}`,
+        }),
+      ]),
+    );
+
+    const envs = Array.isArray(entry.environments) ? entry.environments : [];
+    const envSection = el('div', { class: 'drawer-section' }, [
+      el('h4', { text: `Affected Environments (${envs.length})` }),
+    ]);
+
+    if (envs.length === 0) {
+      envSection.appendChild(
+        el('p', { class: 'hint', text: 'No active or pending sessions recorded for this device.' }),
+      );
+    } else {
+      envSection.appendChild(
+        el('div', { class: 'table-wrap' }, [
+          el('table', { class: 'data-table' }, [
+            el(
+              'thead',
+              {},
+              el('tr', {}, [
+                el('th', { text: 'Environment' }),
+                el('th', { text: 'Tier' }),
+                el('th', { text: 'State' }),
+                el('th', { text: 'Role' }),
+                el('th', { text: 'Protected' }),
+                el('th', { text: 'Sessions' }),
+                el('th', { text: 'Pending' }),
+              ]),
+            ),
+            el(
+              'tbody',
+              {},
+              envs.map((envRow) =>
+                el('tr', {}, [
+                  el('td', {}, el('strong', { text: envRow.envLabel })),
+                  el('td', {}, el('span', { class: blastTierBadgeClass(envRow.trustTier), text: envRow.trustTier })),
+                  el(
+                    'td',
+                    {},
+                    el('span', {
+                      class: envRow.online ? 'badge badge-ok' : 'badge badge-muted',
+                      text: `${envRow.online ? 'online' : 'offline'} (${envRow.source})`,
+                    }),
+                  ),
+                  el('td', { text: envRow.role }),
+                  el(
+                    'td',
+                    {},
+                    envRow.protected
+                      ? el('span', {
+                          class: 'badge badge-warn',
+                          text:
+                            (envRow.protectedReasons || []).length > 0
+                              ? `protected (${envRow.protectedReasons.join(', ')})`
+                              : 'protected',
+                        })
+                      : el('span', { class: 'hint', text: 'no' }),
+                  ),
+                  el(
+                    'td',
+                    {},
+                    (envRow.sessionIds || []).length > 0
+                      ? el('code', { text: envRow.sessionIds.join(', ') })
+                      : el('span', { class: 'hint', text: '—' }),
+                  ),
+                  el('td', { text: String(envRow.pendingRevocationCount || 0) }),
+                ]),
+              ),
+            ),
+          ]),
+        ]),
+      );
+    }
+    wrap.appendChild(envSection);
+
+    const revokeSection = el('div', { class: 'drawer-section' }, [
+      el('h4', { text: 'Incident Containment' }),
+    ]);
+
+    let includeProtectedCheckbox = null;
+    if (entry.protected) {
+      revokeSection.appendChild(
+        el('div', {
+          class: 'warning-banner',
+          text: `This device holds ${(entry.protectedSessionIds || []).length} protected session(s). Protected sessions are skipped unless explicitly confirmed below.`,
+        }),
+      );
+      includeProtectedCheckbox = el('input', { type: 'checkbox', id: 'blast-include-protected' });
+      revokeSection.appendChild(
+        el('label', { class: 'checkbox-item' }, [
+          includeProtectedCheckbox,
+          el('span', { text: 'Also unprotect and revoke protected sessions' }),
+        ]),
+      );
+    }
+
+    const revokeBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-danger',
+      text: 'Revoke This Device Everywhere',
+      onclick: async () => {
+        if (!state.auth.authenticated) {
+          showToast('Unlock with passkey first.', true);
+          return;
+        }
+        const includeProtected = Boolean(includeProtectedCheckbox && includeProtectedCheckbox.checked);
+        const promptMsg = includeProtected
+          ? `UNPROTECT and revoke "${entry.label}" everywhere, including protected sessions?`
+          : `Revoke "${entry.label}" across all ${entry.hostCount} host(s)?${entry.protected ? ' Protected sessions will be skipped.' : ''}`;
+        if (!window.confirm(promptMsg)) return;
+
+        try {
+          if (includeProtected) {
+            for (const envRow of envs) {
+              for (const sid of envRow.protectedSessionIds || []) {
+                await api(
+                  `/hub/api/v1/protected-sessions/${encodeURIComponent(envRow.envId)}/${encodeURIComponent(sid)}`,
+                  { method: 'DELETE' },
+                );
+              }
+            }
+          }
+
+          const targets = entry.deviceId
+            ? [entry.deviceId]
+            : entry.label
+              ? [entry.label]
+              : entry.sessionIds || [];
+
+          let totalRevoked = 0;
+          let totalQueued = 0;
+          for (const target of targets) {
+            const res = await api(`/hub/api/v1/devices/${encodeURIComponent(target)}/revoke`, {
+              method: 'POST',
+              body: {},
+            });
+            totalRevoked += (res.revokedOnline || []).length;
+            totalQueued += (res.queuedOfflineHosts || []).length;
+          }
+
+          showToast(
+            `Revoked ${totalRevoked} live session(s) for ${entry.label}; queued ${totalQueued} offline host(s).`,
+          );
+          closeDrawer();
+          await loadDevices();
+        } catch (err) {
+          showToast(`Revoke failed: ${err.message}`, true);
+        }
+      },
+    });
+
+    revokeSection.appendChild(el('div', { class: 'form-actions' }, [revokeBtn]));
+    wrap.appendChild(revokeSection);
+
+    openDrawer(`Blast Radius · ${entry.label}`, wrap);
+  }
+
   async function loadDevices() {
-    const data = await api('/hub/api/v1/devices');
+    const [data, blastData] = await Promise.all([
+      api('/hub/api/v1/devices'),
+      api('/hub/api/v1/devices/blast-radius').catch(() => ({ devices: [] })),
+    ]);
     state.devices = data;
+    state.blastRadius = blastData;
+
+    const blastDevices = Array.isArray(blastData && blastData.devices) ? blastData.devices : [];
+    const blastByDeviceId = new Map();
+    for (const b of blastDevices) {
+      if (b.deviceId) blastByDeviceId.set(b.deviceId, b);
+      blastByDeviceId.set(b.deviceKey, b);
+    }
+
+    const blastWrap = $('blast-radius-wrap');
+    if (blastWrap) {
+      if (blastDevices.length === 0) {
+        blastWrap.replaceChildren(
+          el('p', { class: 'hint', text: 'No devices or active fleet sessions observed yet.' }),
+        );
+      } else {
+        blastWrap.replaceChildren(
+          el('table', { class: 'data-table' }, [
+            el(
+              'thead',
+              {},
+              el('tr', {}, [
+                el('th', { text: 'Device' }),
+                el('th', { text: 'Blast Radius' }),
+                el('th', { text: 'Role' }),
+                el('th', { text: 'Sessions' }),
+                el('th', { text: 'Last Seen' }),
+                el('th', { text: 'Actions' }),
+              ]),
+            ),
+            el(
+              'tbody',
+              {},
+              blastDevices.map((entry) =>
+                el('tr', {}, [
+                  el('td', {}, [
+                    el('button', {
+                      type: 'button',
+                      class: 'blast-device-btn',
+                      text: entry.label,
+                      onclick: () => openDeviceBlastRadiusDrawer(entry),
+                    }),
+                    el('div', {
+                      class: 'hint',
+                      text: entry.deviceId || entry.deviceKey,
+                    }),
+                  ]),
+                  el('td', {}, renderBlastRadiusBadges(entry)),
+                  el('td', {}, el('code', { text: entry.role })),
+                  el('td', { text: String((entry.sessionIds || []).length) }),
+                  el('td', { text: entry.lastSeenAt || '—' }),
+                  el(
+                    'td',
+                    {},
+                    el('button', {
+                      type: 'button',
+                      class: 'btn btn-secondary btn-sm',
+                      text: 'Inspect',
+                      onclick: () => openDeviceBlastRadiusDrawer(entry),
+                    }),
+                  ),
+                ]),
+              ),
+            ),
+          ]),
+        );
+      }
+    }
 
     // Populate host checklist for onboard form
     const checklist = $('onboard-host-checklist');
@@ -1373,6 +1647,7 @@
       const thead = el('thead', {}, [
         el('tr', {}, [
           el('th', { text: 'Device' }),
+          el('th', { text: 'Blast Radius' }),
           el('th', { text: 'Coverage' }),
           ...hosts.map((h) => el('th', { text: h.label })),
           el('th', { text: 'Actions' }),
@@ -1381,12 +1656,27 @@
       const tbody = el(
         'tbody',
         {},
-        matrix.map((row) =>
-          el('tr', {}, [
+        matrix.map((row) => {
+          const blastEntry = blastByDeviceId.get(row.deviceId) || null;
+          return el('tr', {}, [
             el('td', {}, [
-              el('strong', { text: row.deviceLabel }),
+              blastEntry
+                ? el('button', {
+                    type: 'button',
+                    class: 'blast-device-btn',
+                    text: row.deviceLabel,
+                    onclick: () => openDeviceBlastRadiusDrawer(blastEntry),
+                  })
+                : el('strong', { text: row.deviceLabel }),
               el('div', { class: 'hint', text: `${row.surface} · ${row.defaultProfile}` }),
             ]),
+            el(
+              'td',
+              {},
+              blastEntry
+                ? renderBlastRadiusBadges(blastEntry)
+                : el('span', { class: 'badge badge-muted', text: '0 hosts' }),
+            ),
             el('td', { text: `${row.pairedCount} / ${row.totalEligibleHosts}` }),
             ...hosts.map((h) => {
               const cell = row.cells[h.id] || { status: 'missing' };
@@ -1402,6 +1692,14 @@
               'td',
               {},
               el('div', { class: 'actions' }, [
+                blastEntry
+                  ? el('button', {
+                      type: 'button',
+                      class: 'btn btn-secondary btn-sm',
+                      text: 'Blast Radius',
+                      onclick: () => openDeviceBlastRadiusDrawer(blastEntry),
+                    })
+                  : null,
                 row.missingEnvIds.length > 0
                   ? el('button', {
                       type: 'button',
@@ -1418,8 +1716,8 @@
                 }),
               ]),
             ),
-          ]),
-        ),
+          ]);
+        }),
       );
       covWrap.replaceChildren(el('table', { class: 'data-table' }, [thead, tbody]));
     }
@@ -1831,22 +2129,93 @@
     }
   }
 
+  function buildAuditRow(row) {
+    return el('tr', {}, [
+      el('td', { text: row.ts }),
+      el('td', { text: row.actor }),
+      el('td', {}, el('code', { text: row.action })),
+      el('td', {}, el('code', { text: row.target || '—' })),
+      el(
+        'td',
+        {},
+        el('span', {
+          class: row.outcome === 'ok' ? 'badge badge-ok' : 'badge badge-danger',
+          text: row.outcome,
+        }),
+      ),
+      el('td', {}, el('code', { text: row.detail_json })),
+    ]);
+  }
+
+  function updateAuditLiveButton() {
+    const btn = $('btn-audit-live');
+    if (!btn) return;
+    btn.textContent = state.auditLive ? 'Live: On' : 'Live: Off';
+    btn.setAttribute('aria-pressed', String(state.auditLive));
+    btn.classList.toggle('live-pill-active', state.auditLive);
+  }
+
+  function stopAuditLive() {
+    if (state.auditEventSource) {
+      try {
+        state.auditEventSource.close();
+      } catch {
+        // ignore
+      }
+      state.auditEventSource = null;
+    }
+    state.auditLive = false;
+    updateAuditLiveButton();
+  }
+
+  function startAuditLive() {
+    stopAuditLive();
+    if (typeof EventSource !== 'function') {
+      showToast('EventSource is not supported in this browser.', true);
+      return;
+    }
+    const maxId = state.audit.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
+    const streamUrl =
+      maxId > 0
+        ? `/hub/api/v1/audit/stream?sinceId=${encodeURIComponent(String(maxId))}`
+        : '/hub/api/v1/audit/stream';
+    const es = new EventSource(streamUrl);
+    state.auditEventSource = es;
+    state.auditLive = true;
+    updateAuditLiveButton();
+
+    es.addEventListener('audit', (ev) => {
+      try {
+        const row = JSON.parse(ev.data);
+        if (!row || typeof row !== 'object') return;
+        if (state.audit.some((existing) => existing.id === row.id)) return;
+        state.audit.unshift(row);
+        if (state.audit.length > 200) state.audit.length = 200;
+        const tbody = $('audit-tbody');
+        if (tbody) {
+          tbody.prepend(buildAuditRow(row));
+          while (tbody.children.length > 200) {
+            tbody.removeChild(tbody.lastChild);
+          }
+        }
+      } catch {
+        // ignore malformed SSE event
+      }
+    });
+
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED) {
+        stopAuditLive();
+        showToast('Live audit stream disconnected.', true);
+      }
+    };
+  }
+
   async function loadAudit() {
     const data = await api('/hub/api/v1/audit?limit=100');
     state.audit = data.entries || [];
     const tbody = $('audit-tbody');
-    tbody.replaceChildren(
-      ...state.audit.map((row) =>
-        el('tr', {}, [
-          el('td', { text: row.ts }),
-          el('td', { text: row.actor }),
-          el('td', {}, el('code', { text: row.action })),
-          el('td', {}, el('code', { text: row.target || '—' })),
-          el('td', {}, el('span', { class: row.outcome === 'ok' ? 'badge badge-ok' : 'badge badge-danger', text: row.outcome })),
-          el('td', {}, el('code', { text: row.detail_json })),
-        ]),
-      ),
-    );
+    tbody.replaceChildren(...state.audit.map((row) => buildAuditRow(row)));
   }
 
   // ---- Agent Tokens Tab ----
@@ -2263,6 +2632,9 @@
     if (state.activeTab === 'tokens' && tabName !== 'tokens') {
       clearTokenReveal();
     }
+    if (state.activeTab === 'audit' && tabName !== 'audit') {
+      stopAuditLive();
+    }
     state.activeTab = tabName;
     for (const btn of document.querySelectorAll('.tab')) {
       const isMatch = btn.getAttribute('data-tab') === tabName;
@@ -2644,6 +3016,14 @@
 
     // Audit
     $('btn-refresh-audit').addEventListener('click', () => void loadAudit());
+    const btnAuditLive = $('btn-audit-live');
+    if (btnAuditLive) {
+      btnAuditLive.addEventListener('click', () => {
+        if (state.auditLive) stopAuditLive();
+        else startAuditLive();
+      });
+    }
+    window.addEventListener('beforeunload', () => stopAuditLive());
   }
 
   async function init() {

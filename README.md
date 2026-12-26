@@ -100,6 +100,11 @@ t3-hub env route list core-main
 
 # Give one pair of hosts extra access for two hours, then let it fall back on its own.
 t3-hub mesh edge set ws-laptop core-main --access full-access --for 2h
+
+# Export Prometheus metrics, follow live audit events, or inspect per-device blast radius.
+t3-hub metrics
+t3-hub audit tail --limit 20 --follow
+t3-hub device blast-radius --human
 ```
 
 The `--for` override accepts `1m` to `7d`, or use `--expires-at <iso>` for an exact end time. When it expires, the hub clears it and drops the link back to the default for that trust tier.

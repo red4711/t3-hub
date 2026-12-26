@@ -180,6 +180,14 @@
       <div id="onboard-result" class="card hidden"></div>
 
       <div class="card">
+        <div class="card-header-row">
+          <h3>Per-Device Blast Radius</h3>
+        </div>
+        <p class="hint">Devices ranked by highest reachable trust tier (<code>CORE</code> first) and host reach. Click any device to inspect affected environments and revoke everywhere.</p>
+        <div id="blast-radius-wrap" class="table-wrap"></div>
+      </div>
+
+      <div class="card">
         <h3>Devices × Hosts Coverage Matrix</h3>
         <div id="coverage-matrix-wrap" class="table-wrap"></div>
       </div>
@@ -410,6 +418,7 @@
       <div class="panel-header">
         <h2>Audit Log (Scrubbed Local Cache)</h2>
         <div class="actions">
+          <button type="button" id="btn-audit-live" class="btn btn-ghost btn-sm live-pill" aria-pressed="false">Live: Off</button>
           <button type="button" id="btn-refresh-audit" class="btn btn-ghost">Refresh</button>
         </div>
       </div>

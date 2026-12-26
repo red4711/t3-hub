@@ -814,3 +814,41 @@ select {
   color: var(--muted);
   font-size: 0.83rem;
 }
+
+.live-pill {
+  border-radius: 999px;
+  padding-inline: 0.85rem;
+  font-weight: 600;
+}
+
+.live-pill-active {
+  border-color: var(--ok);
+  color: var(--ok);
+  background: rgba(52, 211, 153, 0.14);
+}
+
+.blast-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.blast-device-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: rgba(79, 140, 255, 0.45);
+  text-underline-offset: 3px;
+}
+
+.blast-device-btn:hover {
+  color: var(--accent);
+}
+

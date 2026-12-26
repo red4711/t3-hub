@@ -20,12 +20,15 @@ export interface AuditLoggerOptions {
   fetchFn?: WebhookFetchFn;
 }
 
+export type AuditSubscriber = (entry: AuditLogRecord) => void;
+
 export class AuditLogger {
   private readonly db: HubDatabase;
   private readonly webhookUrl: string | null;
   private readonly webhookTimeoutMs: number;
   private readonly fetchFn: WebhookFetchFn;
   private readonly pendingDeliveries = new Set<Promise<void>>();
+  private readonly subscribers = new Set<AuditSubscriber>();
 
   constructor(db: HubDatabase, opts: AuditLoggerOptions = {}) {
     this.db = db;
@@ -53,11 +56,33 @@ export class AuditLogger {
       });
     }
 
+    for (const listener of [...this.subscribers]) {
+      try {
+        listener(row);
+      } catch {
+        // Real-time subscriber failures must never disrupt request handling
+      }
+    }
+
     return row;
+  }
+
+  public subscribe(listener: AuditSubscriber): () => void {
+    this.subscribers.add(listener);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      this.subscribers.delete(listener);
+    };
   }
 
   public list(opts?: { limit?: number; beforeId?: number }): AuditLogRecord[] {
     return this.db.listAuditLog(opts);
+  }
+
+  public listSince(sinceId: number, limit = 200): AuditLogRecord[] {
+    return this.db.listAuditLogSince(sinceId, limit);
   }
 
   public async flushPending(): Promise<void> {

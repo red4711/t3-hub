@@ -22,7 +22,8 @@ import {
 } from './auth/whois.ts';
 import type { HubConfig } from './config.ts';
 import { HubCore } from './core/hub-core.ts';
-import type { HubDatabase, SanitizedEnvironmentDto } from './db.ts';
+import { PROMETHEUS_CONTENT_TYPE } from './core/metrics.ts';
+import type { AuditLogRecord, HubDatabase, SanitizedEnvironmentDto } from './db.ts';
 import type {
   HealthcheckFetchFn,
   MeshReconciler,
@@ -36,6 +37,8 @@ import type { WorkerRoutes, WorkerUrlResolverFn } from './routes/workers.ts';
 import type { T3Client } from './t3/client.ts';
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_SSE_CLIENTS = 16;
+const SSE_HEARTBEAT_INTERVAL_MS = 25_000;
 const UI_ROUTE_PATHS = new Set<string>([
   '/hub',
   '/hub/',
@@ -130,6 +133,10 @@ export class HubServer {
   public readonly serveUi: boolean;
 
   private readonly ownsCore: boolean;
+  private readonly activeSseClients = new Set<{
+    res: http.ServerResponse;
+    cleanup: (closingServer?: boolean) => void;
+  }>();
   private uiAdapterPromise: Promise<MountedUiAdapter> | null = null;
   private boundSocketPath: string | null = null;
   private boundAdminSocketPath: string | null = null;
@@ -337,6 +344,11 @@ export class HubServer {
   }
 
   public async close(): Promise<void> {
+    // Gracefully terminate all active SSE streams so server.close() never hangs
+    for (const client of [...this.activeSseClients]) {
+      client.cleanup(true);
+    }
+
     if (this.adminHttpServer.listening) {
       await new Promise<void>((resolve, reject) => {
         this.adminHttpServer.close((err) => (err ? reject(err) : resolve()));
@@ -1082,6 +1094,12 @@ export class HubServer {
       return;
     }
 
+    if (method === 'GET' && pathname === '/hub/api/v1/devices/blast-radius') {
+      const deviceParam = parsedUrl.searchParams.get('device')?.trim() || undefined;
+      await runOp('device.blast_radius', deviceParam ? { device: deviceParam } : {});
+      return;
+    }
+
     if (method === 'POST' && pathname === '/hub/api/v1/devices/panic-revoke') {
       await runOp('device.panic_revoke', await mergeBody());
       return;
@@ -1167,10 +1185,19 @@ export class HubServer {
       return;
     }
 
-    // ---- Doctor & Encrypted Backup Routes ----
+    // ---- Doctor, Metrics & Encrypted Backup Routes ----
     if (method === 'GET' && pathname === '/hub/api/v1/doctor') {
       const envIdParam = parsedUrl.searchParams.get('envId')?.trim() || undefined;
       await runOp('hub.doctor', envIdParam ? { envId: envIdParam } : {});
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/hub/api/v1/metrics') {
+      const { data } = await this.core.executeWithMeta<{
+        contentType: string;
+        metrics: string;
+      }>('hub.metrics', actor, {});
+      this.sendText(res, 200, data.metrics, data.contentType || PROMETHEUS_CONTENT_TYPE);
       return;
     }
 
@@ -1184,7 +1211,12 @@ export class HubServer {
       return;
     }
 
-    // ---- Audit Route ----
+    // ---- Audit Routes ----
+    if (method === 'GET' && pathname === '/hub/api/v1/audit/stream') {
+      this.handleAuditStream(req, res, parsedUrl, actor);
+      return;
+    }
+
     if (method === 'GET' && pathname === '/hub/api/v1/audit') {
       const limitParam = parsedUrl.searchParams.get('limit');
       const beforeParam = parsedUrl.searchParams.get('beforeId');
@@ -1282,6 +1314,131 @@ export class HubServer {
     for (const [k, v] of Object.entries(STRICT_SECURITY_HEADERS)) {
       res.setHeader(k, v);
     }
+  }
+
+  private handleAuditStream(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    parsedUrl: URL,
+    actor: Actor,
+  ): void {
+    // Enforce standard read scope (identical to audit.list / overview.get)
+    if (actor.kind === 'agent-token' && !(actor.scopes ?? []).includes('read')) {
+      throw new CoreError('FORBIDDEN', 'insufficient_scope', 'Audit stream requires scope "read"', 403);
+    }
+
+    if (this.activeSseClients.size >= MAX_SSE_CLIENTS) {
+      res.setHeader('Retry-After', '5');
+      this.sendJson(res, 429, {
+        error: 'sse_client_limit_reached',
+        coreCode: 'UPSTREAM_ERROR',
+        message: `Maximum concurrent audit stream clients (${MAX_SSE_CLIENTS}) reached`,
+      });
+      return;
+    }
+
+    const sinceRaw =
+      parsedUrl.searchParams.get('sinceId') ??
+      (typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'] : null);
+    let sinceId: number | null = null;
+    if (sinceRaw !== null && sinceRaw.trim() !== '') {
+      const parsed = Number.parseInt(sinceRaw.trim(), 10);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new CoreError('VALIDATION', 'invalid_since_id', 'sinceId must be a non-negative integer', 400);
+      }
+      sinceId = parsed;
+    }
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+    req.socket?.setTimeout(0);
+
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    let closed = false;
+    let replaying = true;
+    let lastSentId = sinceId ?? 0;
+    const buffered: AuditLogRecord[] = [];
+
+    const writeAuditEvent = (entry: AuditLogRecord) => {
+      if (closed || res.writableEnded || res.destroyed) return;
+      if (entry.id <= lastSentId) return;
+      lastSentId = entry.id;
+      res.write(`id: ${entry.id}\nevent: audit\ndata: ${JSON.stringify(entry)}\n\n`);
+    };
+
+    const unsubscribe = this.core.subscribeAudit((entry) => {
+      if (closed) return;
+      if (replaying) {
+        buffered.push(entry);
+        return;
+      }
+      writeAuditEvent(entry);
+    });
+
+    const heartbeat = setInterval(() => {
+      if (closed || res.writableEnded || res.destroyed) return;
+      res.write(': keepalive\n\n');
+    }, SSE_HEARTBEAT_INTERVAL_MS);
+    heartbeat.unref();
+
+    const clientEntry = {
+      res,
+      cleanup: (closingServer = false) => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        unsubscribe();
+        this.activeSseClients.delete(clientEntry);
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+        if (closingServer) {
+          res.socket?.end();
+        }
+      },
+    };
+    this.activeSseClients.add(clientEntry);
+
+    req.on('close', () => clientEntry.cleanup(false));
+    res.on('close', () => clientEntry.cleanup(false));
+    res.on('error', () => clientEntry.cleanup(false));
+
+    // Replay up to 200 recent rows when sinceId / Last-Event-ID is specified
+    if (sinceId !== null) {
+      const backlog = this.core.listAuditSince(sinceId, 200);
+      for (const entry of backlog) {
+        writeAuditEvent(entry);
+      }
+    } else {
+      // Flush an initial SSE comment so connected clients immediately see stream readiness
+      if (!closed && !res.writableEnded && !res.destroyed) {
+        res.write(': connected\n\n');
+      }
+    }
+
+    replaying = false;
+    for (const entry of buffered) {
+      writeAuditEvent(entry);
+    }
+    buffered.length = 0;
+  }
+
+  private sendText(
+    res: http.ServerResponse,
+    statusCode: number,
+    body: string,
+    contentType: string,
+  ): void {
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', Buffer.byteLength(body, 'utf8'));
+    res.end(body);
   }
 
   private sendJson(res: http.ServerResponse, statusCode: number, payload: unknown): void {
