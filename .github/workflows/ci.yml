@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Check the Web UI script syntax
+        run: node --check src/ui/app.js
+
+      - name: Check shell script syntax
+        run: bash -n deploy/quickstart.sh deploy/lxc/install-lxc.sh docker/t3-worker/entrypoint.sh
+
+      - name: Run the installer dry run
+        run: ./deploy/quickstart.sh --dry-run --tailnet example.ts.net --owner-login alice@example.com
+
+      # Integration tests need a local `t3` binary, so they do not run here.
+      # The unit, architecture-boundary, and hardening suites run on a stock runner.
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Check for tracked secrets and private network strings
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          import subprocess
+          import sys
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+
+          failures = []
+
+          # File names that must never be tracked. The shipped examples are fine:
+          # .env.example and deploy/lxc/t3-hub.env.example.
+          for path in tracked:
+              name = path.rsplit("/", 1)[-1]
+              if name in (".env.example", "t3-hub.env.example"):
+                  continue
+              if name == ".env" or name.startswith(".env."):
+                  failures.append(f"tracked env file: {path}")
+              elif name.endswith(".secret"):
+                  failures.append(f"tracked secret file: {path}")
+              elif re.search(r"\.db($|[.-])", name):
+                  failures.append(f"tracked database file: {path}")
+
+          # Content checks. Test files use private addresses and example
+          # hostnames as fixtures, so the address checks skip tests/. The
+          # remaining files are docs, deploy scripts, Docker files, and source,
+          # where a real tailnet name, LAN address, or personal login would be
+          # a leak. Documentation examples use example.ts.net, your-tailnet.ts.net,
+          # tail01234.ts.net, the 192.168.100.0/24 example subnet, and
+          # @example.com logins, and those stay allowed.
+          allowed_tailnets = ("example.ts.net", "your-tailnet.ts.net", "tail01234.ts.net")
+          tailnet_re = re.compile(r"(?:[A-Za-z0-9_-]+\.)+ts\.net")
+          lan_re = re.compile(
+              r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+              r"|192\.168\.\d{1,3}\.\d{1,3}"
+              r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})"
+              r"(?:/\d{1,2})?\b"
+          )
+          email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+          for path in tracked:
+              if path.startswith("tests/"):
+                  continue
+              try:
+                  with open(path, encoding="utf-8", errors="ignore") as handle:
+                      text = handle.read()
+              except OSError:
+                  continue
+              for host in tailnet_re.findall(text):
+                  if not host.endswith(allowed_tailnets):
+                      failures.append(f"non-example tailnet name in {path}: {host}")
+              for match in lan_re.finditer(text):
+                  address = match.group(0)
+                  # CIDR ranges in the URL guard are network definitions, not hosts.
+                  if "/" in address:
+                      continue
+                  # 192.168.100.0/24 is the documented example LAN subnet.
+                  if address.startswith("192.168.100."):
+                      continue
+                  failures.append(f"private LAN address in {path}: {address}")
+              for email in email_re.findall(text):
+                  if not email.endswith("@example.com"):
+                      failures.append(f"non-example email address in {path}: {email}")
+
+          if failures:
+              print("Leak check failed:")
+              for failure in sorted(set(failures)):
+                  print(f"  {failure}")
+              sys.exit(1)
+          print("Leak check passed: no tracked secrets or private network strings found.")
+          PYEOF
+
+  docker-lint:
+    name: Docker lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate the Compose files and check the Dockerfile
+        run: |
+          set -eu
+          dummy_dir="$(mktemp -d)"
+          trap 'rm -rf "$dummy_dir"' EXIT
+          printf '%s\n' \
+            'TS_AUTHKEY=tskey-auth-dummy-not-a-real-key' \
+            'T3_HUB_URL=https://t3-hub.example.ts.net' \
+            "T3_HUB_JOIN_TOKEN_SECRET_FILE=$dummy_dir/t3_hub_join_token.secret" \
+            > "$dummy_dir/worker.env"
+          printf '%s' 'dummy-not-a-real-join-token' > "$dummy_dir/t3_hub_join_token.secret"
+          chmod 0600 "$dummy_dir/t3_hub_join_token.secret"
+          docker compose --env-file "$dummy_dir/worker.env" -f docker/t3-worker/docker-compose.persistent.yml config -q
+          docker compose --env-file "$dummy_dir/worker.env" -f docker/t3-worker/docker-compose.ephemeral.yml config -q
+          docker buildx build --check docker/t3-worker
