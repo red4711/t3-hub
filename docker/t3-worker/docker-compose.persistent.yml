@@ -1,0 +1,106 @@
+# Long-lived (persistent) t3-worker Docker Compose profile.
+#
+# Preserves Tailscale node state, T3 Code userdata/environment-id, and /workspace
+# across container restarts. SIGTERM stops `t3 serve` cleanly without unlinking
+# from t3-hub.
+#
+# Usage:
+#   cp .env.example .env
+#   printf '%s' '<worker-join-token>' > ./t3_hub_join_token.secret
+#   chown 1000:1000 ./t3_hub_join_token.secret && chmod 0600 ./t3_hub_join_token.secret
+#   docker compose -f docker-compose.persistent.yml up -d --build
+
+services:
+  ts:
+    # H-11: Pin to an immutable @sha256:... digest via TAILSCALE_IMAGE in .env (e.g. via Renovate)
+    image: ${TAILSCALE_IMAGE:-tailscale/tailscale:v1.104.5}
+    hostname: ${T3_WORKER_NAME:-t3-worker}
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:?Set a reusable or single-use tag:t3-worker Tailscale auth key in .env}
+      - TS_EXTRA_ARGS=--advertise-tags=tag:t3-worker ${TS_EXTRA_FLAGS:-}
+      - TS_SERVE_CONFIG=/config/serve.json
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=${TS_USERSPACE:-true}
+      - TS_OUTBOUND_HTTP_PROXY_LISTEN=127.0.0.1:1055
+    volumes:
+      - ./serve.json:/config/serve.json:ro
+      - ts-state:/var/lib/tailscale
+    cap_add:
+      - NET_ADMIN
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_NODE_IMAGE: ${BASE_NODE_IMAGE:-node:22-bookworm-slim}
+        BASE_DEBIAN_IMAGE: ${BASE_DEBIAN_IMAGE:-debian:bookworm-slim}
+        T3_VERSION: ${T3_VERSION:-0.1.15}
+        T3_SHA256_X64: ${T3_SHA256_X64:-ea80913cdfb6c823614cac110dc86b32dc7a9fb3369cedacea029ef08414e7a4}
+        T3_SHA256_ARM64: ${T3_SHA256_ARM64:-e7dc5bb8d5fd0059fbca314810fd12e5e42b65f4222514059e6cd1b8c4670015}
+        T3_ALLOW_UNPINNED: ${T3_ALLOW_UNPINNED:-0}
+        INSTALL_CLAUDE: ${INSTALL_CLAUDE:-false}
+        CLAUDE_CODE_VERSION: ${CLAUDE_CODE_VERSION:-1.0.35}
+        INSTALL_CODEX: ${INSTALL_CODEX:-false}
+        CODEX_VERSION: ${CODEX_VERSION:-0.25.0}
+        INSTALL_OPENCODE: ${INSTALL_OPENCODE:-false}
+        OPENCODE_VERSION: ${OPENCODE_VERSION:-0.3.133}
+    image: ${T3_WORKER_IMAGE:-t3-worker:0.1.15}
+    network_mode: service:ts
+    depends_on:
+      - ts
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - T3_WORKER_NAME=${T3_WORKER_NAME:-t3-worker}
+      - T3_WORKER_LIFECYCLE=persistent
+      - T3_HUB_URL=${T3_HUB_URL:?Set https://t3-hub.example.ts.net in .env}
+      - T3_HUB_PROXY=${T3_HUB_PROXY:-http://127.0.0.1:1055}
+      - T3_PROVIDERS=${T3_PROVIDERS:-claude}
+      - T3CODE_HOME=/home/worker/.t3
+      - T3CODE_HOST=127.0.0.1
+      - T3CODE_PORT=3773
+      - T3CODE_TELEMETRY_ENABLED=false
+      - DO_NOT_TRACK=1
+      - T3CODE_NO_BROWSER=1
+    secrets:
+      - t3_hub_join_token
+    volumes:
+      - t3-data:/home/worker/.t3
+      - workspace:/workspace
+      # Provider credentials & optional host binaries (uncomment what you use; see README.md):
+      # Antigravity (MUST mount BOTH ~/.gemini and ~/.config/antigravity):
+      # - ${HOME}/.gemini:/home/worker/.gemini
+      # - ${HOME}/.config/antigravity:/home/worker/.config/antigravity
+      # - /path/to/agy:/home/worker/.local/bin/agy:ro
+      # Muse (XDG path ~/.config/muse, NOT ~/.muse):
+      # - ${HOME}/.config/muse:/home/worker/.config/muse
+      # - /path/to/muse:/home/worker/.local/bin/muse:ro
+      # Claude Code OAuth (or pass ANTHROPIC_API_KEY via Docker secret):
+      # - ${HOME}/.claude:/home/worker/.claude
+      # - ${HOME}/.claude.json:/home/worker/.claude.json
+      # Codex OAuth (or pass OPENAI_API_KEY via Docker secret):
+      # - ${HOME}/.codex:/home/worker/.codex
+      # OpenCode:
+      # - ${HOME}/.config/opencode:/home/worker/.config/opencode
+    deploy:
+      resources:
+        limits:
+          cpus: "${WORKER_CPUS:-4}"
+          memory: "${WORKER_MEM:-8G}"
+          pids: 512
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+volumes:
+  ts-state:
+  t3-data:
+  workspace:
+
+secrets:
+  t3_hub_join_token:
+    file: ${T3_HUB_JOIN_TOKEN_SECRET_FILE:-./t3_hub_join_token.secret}

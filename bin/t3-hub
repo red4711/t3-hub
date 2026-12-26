@@ -1,0 +1,22 @@
+#!/usr/bin/env node
+import { HubClientError } from '../src/client.ts';
+import { runCli } from '../src/cli.ts';
+import { redactString, sanitizeErrorMessage } from '../src/redact.ts';
+
+runCli(process.argv.slice(2))
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((err) => {
+    const exitCode = err instanceof HubClientError ? err.exitCode : 1;
+    const errorCode = err instanceof HubClientError ? err.errorCode : 'internal_error';
+    const message = redactString(
+      err instanceof Error ? err.message : sanitizeErrorMessage(err),
+    );
+    if (!process.stdout.isTTY) {
+      process.stderr.write(`${JSON.stringify({ error: errorCode, message, exitCode })}\n`);
+    } else {
+      process.stderr.write(`Error [${errorCode}]: ${message}\n`);
+    }
+    process.exitCode = exitCode;
+  });

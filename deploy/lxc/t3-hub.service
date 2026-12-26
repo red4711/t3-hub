@@ -1,0 +1,61 @@
+[Unit]
+Description=t3-hub Control Plane for T3 Code Environments
+Documentation=https://github.com/your-org/t3-hub
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+# H-42: Bound crash/migration restart loops cleanly
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=t3hub
+Group=t3hub
+WorkingDirectory=/opt/t3-hub
+EnvironmentFile=/etc/t3-hub/t3-hub.env
+ExecStart=/usr/bin/node /opt/t3-hub/src/index.ts
+
+# Runtime Unix sockets (/run/t3-hub/hub.sock & local-only /run/t3-hub/admin.sock, both 0600 via UMask=0077)
+# NEVER expose admin.sock via tailscale serve!
+# SQLite state (/var/lib/t3-hub/hub.db, 0600)
+RuntimeDirectory=t3-hub
+RuntimeDirectoryMode=0750
+StateDirectory=t3-hub
+StateDirectoryMode=0700
+
+# Encrypted 32-byte AES-256-GCM master key (exposed read-only at $CREDENTIALS_DIRECTORY/master.key)
+LoadCredentialEncrypted=master.key:/etc/credstore.encrypted/t3-hub-master.key
+
+# Optional one-time passkey bootstrap token (H-10):
+# NEVER uncomment a hard LoadCredentialEncrypted=bootstrap.token line in this main unit
+# (deleting the token file later causes 243/CREDENTIALS on restart).
+# Instead, install-lxc.sh manages an optional drop-in at:
+#   /etc/systemd/system/t3-hub.service.d/bootstrap.conf
+# Remove both the cred file and drop-in after registering your first passkey, then daemon-reload.
+
+# Strict systemd sandboxing (SPEC v2 Section 2.1 / A9)
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=t3-hub
+
+[Install]
+WantedBy=multi-user.target

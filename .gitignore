@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.db
+*.db.*
+*.db-shm
+*.db-wal
+*.sock
+*.log
+*.secret
+.env
+.env.*
+!.env.example
+coverage/
+tmp/

@@ -1,0 +1,16 @@
+#!/usr/bin/env node
+import { formatBackupCliError, runBackupCli } from '../src/backup-cli.ts';
+
+runBackupCli(process.argv.slice(2))
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((err) => {
+    const { exitCode, errorCode, message } = formatBackupCliError(err);
+    if (!process.stdout.isTTY) {
+      process.stderr.write(`${JSON.stringify({ error: errorCode, message, exitCode })}\n`);
+    } else {
+      process.stderr.write(`Error [${errorCode}]: ${message}\n`);
+    }
+    process.exitCode = exitCode;
+  });

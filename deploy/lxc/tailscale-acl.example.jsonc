@@ -1,0 +1,72 @@
+// Tailscale ACL policy snippet for t3-hub + t3-worker fleet (SPEC v2 Section 2.3)
+//
+// Replace `example.ts.net` with your tailnet MagicDNS suffix.
+// IMPORTANT:
+//   - Tag ONLY headless servers (`tag:t3-hub`, `tag:t3-host`, `tag:t3-worker`).
+//   - NEVER tag owner laptops/desktops: keep them untagged in `autogroup:owner`
+//     on node MagicDNS `:7443` so owner login + WebAuthn access stay intact.
+{
+  "tagOwners": {
+    "tag:t3-hub": ["autogroup:owner"],
+    "tag:t3-host": ["autogroup:owner"],
+    "tag:t3-worker": ["autogroup:owner"]
+  },
+  "autoApprovers": {
+    "services": {
+      "svc:t3-hub": ["tag:t3-hub"],
+      "svc:t3": ["tag:t3-host"]
+    }
+  },
+  "grants": [
+    // 1. Owner human devices -> t3-hub control plane (with admin app capability)
+    {
+      "src": ["autogroup:owner"],
+      "dst": ["svc:t3-hub"],
+      "ip": ["tcp:443"],
+      "app": {
+        "t3-hub.example.ts.net/cap/admin": [{}]
+      }
+    },
+
+    // 2. Docker workers -> t3-hub ONLY for /hub/api/v1/workers/{join,leave}
+    //    (Route-level WhoIs authZ in t3-hub blocks tag:t3-worker from all owner endpoints.)
+    {
+      "src": ["tag:t3-worker"],
+      "dst": ["svc:t3-hub"],
+      "ip": ["tcp:443"]
+    },
+
+    // 2b. Optional: Scoped remote orchestrator agent -> t3-hub API with WhoIs-bound `t3h_` Bearer token
+    //     Without a valid node-bound `t3h_` token, t3-hub denies all requests with 403 tagged_node_forbidden.
+    // {
+    //   "src": ["tag:t3-agent"],
+    //   "dst": ["svc:t3-hub"],
+    //   "ip": ["tcp:443"]
+    // },
+
+    // 3. t3-hub LXC -> all managed T3 hosts (tagged servers, owner workstations, Docker workers)
+    {
+      "src": ["tag:t3-hub"],
+      "dst": ["svc:t3", "tag:t3-host", "tag:t3-worker", "autogroup:owner"],
+      "ip": ["tcp:443", "tcp:7443"]
+    },
+
+    // 4. Owner human devices -> all T3 hosts (direct data plane + workstation mesh)
+    {
+      "src": ["autogroup:owner"],
+      "dst": ["svc:t3", "tag:t3-host", "tag:t3-worker", "autogroup:owner"],
+      "ip": ["tcp:443", "tcp:7443"]
+    },
+
+    // 5. Tagged T3 servers -> peer servers, owner workstations, and Docker workers
+    {
+      "src": ["tag:t3-host"],
+      "dst": ["svc:t3", "tag:t3-host", "tag:t3-worker", "autogroup:owner"],
+      "ip": ["tcp:443", "tcp:7443"]
+    }
+
+    // Security invariant: `tag:t3-worker` has ZERO outbound grants to `svc:t3`,
+    // `tag:t3-host`, or `autogroup:owner`. Even a rooted worker container cannot
+    // open lateral connections to core servers or owner workstations.
+  ]
+}

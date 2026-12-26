@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>t3-hub · Fleet Control Plane</title>
+  <link rel="stylesheet" href="/hub/assets/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <h1>t3-hub</h1>
+      <span class="badge badge-muted">Control Plane</span>
+    </div>
+    <div class="auth-bar" id="auth-bar">
+      <span id="owner-label" class="owner-label">Checking identity…</span>
+      <span id="auth-pill" class="badge badge-warn">Locked</span>
+      <button type="button" id="btn-unlock" class="btn btn-primary btn-sm">Unlock Passkey</button>
+      <button type="button" id="btn-bootstrap-passkey" class="btn btn-secondary btn-sm hidden">Register First Passkey</button>
+      <button type="button" id="btn-logout" class="btn btn-ghost btn-sm hidden">Lock</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Control plane sections">
+    <button type="button" class="tab active" data-tab="overview" role="tab" aria-selected="true">Overview</button>
+    <button type="button" class="tab" data-tab="environments" role="tab" aria-selected="false">Environments</button>
+    <button type="button" class="tab" data-tab="mesh" role="tab" aria-selected="false">Mesh</button>
+    <button type="button" class="tab" data-tab="devices" role="tab" aria-selected="false">Devices</button>
+    <button type="button" class="tab" data-tab="workers" role="tab" aria-selected="false">Workers</button>
+    <button type="button" class="tab" data-tab="tokens" role="tab" aria-selected="false">Tokens</button>
+    <button type="button" class="tab" data-tab="doctor" role="tab" aria-selected="false">Doctor</button>
+    <button type="button" class="tab" data-tab="audit" role="tab" aria-selected="false">Audit Log</button>
+  </nav>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <main class="container">
+    <!-- TAB 1: OVERVIEW -->
+    <section id="panel-overview" class="panel active">
+      <div id="onboarding-wizard" class="card wizard-card hidden"></div>
+      <div class="panel-header">
+        <h2>Fleet Overview</h2>
+        <div class="actions">
+          <button type="button" id="btn-quick-onboard" class="btn btn-primary">Pair New Device</button>
+          <button type="button" id="btn-quick-enroll" class="btn btn-secondary">Enroll Host</button>
+          <button type="button" id="btn-quick-worker" class="btn btn-secondary">Mint Worker Token</button>
+          <button type="button" id="btn-quick-reconcile" class="btn btn-secondary">Reconcile Now</button>
+        </div>
+      </div>
+      <div id="overview-cards" class="stat-grid"></div>
+      <div id="overview-alerts" class="card-stack"></div>
+    </section>
+
+    <!-- TAB 2: ENVIRONMENTS -->
+    <section id="panel-environments" class="panel">
+      <div class="panel-header">
+        <h2>Environments</h2>
+        <div class="actions">
+          <button type="button" id="btn-toggle-enroll" class="btn btn-primary">Pull-Enroll Host</button>
+          <button type="button" id="btn-refresh-envs" class="btn btn-ghost">Refresh</button>
+        </div>
+      </div>
+
+      <form id="form-enroll" class="card form-card hidden">
+        <h3>Lane 1 Pull-Enroll Host (HTTPS-Only Transport Profiles)</h3>
+        <p id="enroll-transport-hint" class="hint">Run <code>t3 auth pairing create --ttl 5m --label "t3-hub" --json</code> on the host and paste its HTTPS origin and pairing code. Enrolled hosts land <strong>quarantined</strong> until approved.</p>
+        <div class="form-grid">
+          <label>
+            <span>Transport Profile</span>
+            <select name="transportProfile" id="enroll-transport-profile">
+              <option value="tailnet">tailnet (*.ts.net · all tiers)</option>
+              <option value="t3-relay">t3-relay (*.t3coderelay.com · capped workstation/sandbox)</option>
+              <option value="public-https">public-https (allowlisted public HTTPS)</option>
+              <option value="lan-https">lan-https (allowlisted LAN HTTPS IP)</option>
+            </select>
+          </label>
+          <label>
+            <span>Primary HTTPS Origin</span>
+            <input type="url" name="url" id="enroll-url" placeholder="https://host.example.ts.net:7443" required>
+          </label>
+          <label>
+            <span>One-Time Pairing Code</span>
+            <input type="password" name="pairingCode" id="enroll-code" autocomplete="off" required>
+          </label>
+          <label>
+            <span>Unique Label (optional)</span>
+            <input type="text" name="label" id="enroll-label" placeholder="workstation-main">
+          </label>
+          <label>
+            <span>Lifecycle</span>
+            <select name="lifecycle" id="enroll-lifecycle">
+              <option value="persistent">persistent</option>
+              <option value="ephemeral">ephemeral</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Enroll (Quarantined)</button>
+          <button type="button" id="btn-cancel-enroll" class="btn btn-ghost">Cancel</button>
+        </div>
+      </form>
+
+      <div class="card table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Label</th>
+              <th>Transport</th>
+              <th>Tier</th>
+              <th>Lifecycle</th>
+              <th>Status</th>
+              <th>Version</th>
+              <th>Primary URL</th>
+              <th>DPoP Window</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="env-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 3: MESH -->
+    <section id="panel-mesh" class="panel">
+      <div class="panel-header">
+        <h2>N × N Directed Mesh Matrix</h2>
+        <div class="actions">
+          <button type="button" id="btn-mesh-reconcile" class="btn btn-primary">Reconcile Now</button>
+          <button type="button" id="btn-mesh-force-relink" class="btn btn-danger">Force Re-link All</button>
+          <button type="button" id="btn-refresh-mesh" class="btn btn-ghost">Refresh</button>
+        </div>
+      </div>
+      <p class="hint">Rows are <strong>Source</strong> environments; columns are <strong>Target</strong> environments. Click any cell to inspect state, target session ID, or set an audited per-edge access override.</p>
+      <div id="mesh-matrix-wrap" class="card table-wrap"></div>
+    </section>
+
+    <!-- TAB 4: DEVICES -->
+    <section id="panel-devices" class="panel">
+      <div class="panel-header">
+        <h2>Human Devices &amp; Fleet Sessions</h2>
+        <div class="actions">
+          <button type="button" id="btn-toggle-onboard" class="btn btn-primary">Pair New Device</button>
+          <button type="button" id="btn-lockdown-preview" class="btn btn-danger">Safe Lockdown</button>
+          <button type="button" id="btn-refresh-devices" class="btn btn-ghost">Refresh</button>
+        </div>
+      </div>
+
+      <form id="form-onboard" class="card form-card hidden">
+        <h3>Pair New Human Device (2-Min Auto-Revoke)</h3>
+        <div class="form-grid">
+          <label>
+            <span>Device Name</span>
+            <input type="text" name="deviceName" id="onboard-device-name" placeholder="Laptop or Phone" required maxlength="60">
+          </label>
+          <label>
+            <span>Device Surface</span>
+            <select name="deviceClass" id="onboard-surface">
+              <option value="desktop">Desktop (t3code://pair)</option>
+              <option value="mobile">Mobile (QR / Copy / Nitro)</option>
+              <option value="browser">Browser (/pair#token)</option>
+            </select>
+          </label>
+          <label>
+            <span>Scope Profile</span>
+            <select name="scopeProfile" id="onboard-profile">
+              <option value="operate">operate (shell-equivalent on full-access hosts)</option>
+              <option value="full">full (16 scopes · host admin)</option>
+              <option value="read-only">read-only (strictly restricted)</option>
+            </select>
+          </label>
+        </div>
+        <div id="onboard-host-checklist" class="checkbox-row"></div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Mint 2-Min Pairing Codes</button>
+          <button type="button" id="btn-cancel-onboard" class="btn btn-ghost">Cancel</button>
+        </div>
+      </form>
+
+      <div id="onboard-result" class="card hidden"></div>
+
+      <div class="card">
+        <h3>Devices × Hosts Coverage Matrix</h3>
+        <div id="coverage-matrix-wrap" class="table-wrap"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header-row">
+          <h3>Protected Sessions Allowlist</h3>
+        </div>
+        <p class="hint">Sessions listed here (e.g. Hermes Agent <code>mcp-client</code>) are strictly preserved during Safe Lockdown.</p>
+        <form id="form-protected" class="inline-form">
+          <select id="protected-env-id" required></select>
+          <input type="text" id="protected-session-id" placeholder="Session ID" required>
+          <input type="text" id="protected-reason" placeholder="Reason (e.g. Hermes MCP client)" required>
+          <button type="submit" class="btn btn-secondary btn-sm">Protect Session</button>
+        </form>
+        <div id="protected-list" class="table-wrap"></div>
+      </div>
+
+      <div class="card">
+        <h3>Live Fleet Sessions</h3>
+        <div id="sessions-table-wrap" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 5: WORKERS -->
+    <section id="panel-workers" class="panel">
+      <div class="panel-header">
+        <h2>Lane 2 Docker Workers (WhoIs-Verified)</h2>
+        <div class="actions">
+          <button type="button" id="btn-refresh-workers" class="btn btn-ghost">Refresh</button>
+        </div>
+      </div>
+
+      <form id="form-worker-token" class="card form-card">
+        <h3>Mint Worker Join Token</h3>
+        <p class="hint">Workers authenticate via Tailscale <code>WhoIs</code> (<code>tag:t3-worker</code>). Hub derives URLs strictly as <code>https://&lt;Node.Name&gt;:7443</code> and enforces inbound-only edges by default.</p>
+        <div class="form-grid">
+          <label>
+            <span>Trust Tier</span>
+            <select id="worker-tier">
+              <option value="worker">worker (strict inbound-only)</option>
+              <option value="sandbox">sandbox</option>
+            </select>
+          </label>
+          <label>
+            <span>Lifecycle</span>
+            <select id="worker-lifecycle">
+              <option value="ephemeral">ephemeral (auto-reap)</option>
+              <option value="persistent">persistent</option>
+            </select>
+          </label>
+          <label>
+            <span>Inbound from Core</span>
+            <select id="worker-inbound-core">
+              <option value="full-access">full-access</option>
+              <option value="auto">auto</option>
+              <option value="approval-required">approval-required</option>
+              <option value="read-only">read-only</option>
+            </select>
+          </label>
+          <label>
+            <span>Inbound from Workstation</span>
+            <select id="worker-inbound-ws">
+              <option value="auto">auto</option>
+              <option value="approval-required">approval-required</option>
+              <option value="read-only">read-only</option>
+              <option value="none">none</option>
+            </select>
+          </label>
+          <label>
+            <span>Outbound Access</span>
+            <select id="worker-outbound">
+              <option value="none">none (recommended)</option>
+              <option value="read-only">read-only</option>
+            </select>
+          </label>
+          <label>
+            <span>TTL (minutes)</span>
+            <input type="number" id="worker-ttl" min="1" max="1440" value="60">
+          </label>
+          <label>
+            <span>Max Uses</span>
+            <input type="number" id="worker-max-uses" min="1" max="100" value="1">
+          </label>
+          <label>
+            <span>Auto-Reap Grace (min)</span>
+            <input type="number" id="worker-reap-min" min="1" max="1440" value="15">
+          </label>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Mint Join Token</button>
+        </div>
+      </form>
+
+      <div id="worker-token-output" class="card hidden"></div>
+
+      <div class="card">
+        <h3>Active Worker Join Tokens</h3>
+        <div id="worker-tokens-wrap" class="table-wrap"></div>
+      </div>
+
+      <div class="card">
+        <h3>Joined Workers</h3>
+        <div id="workers-list-wrap" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 6: AGENT API TOKENS -->
+    <section id="panel-tokens" class="panel">
+      <div class="panel-header">
+        <h2>Scoped Agent API Tokens (Tailscale WhoIs-Bound)</h2>
+        <div class="actions">
+          <button type="button" id="btn-refresh-tokens" class="btn btn-ghost">Refresh</button>
+        </div>
+      </div>
+
+      <form id="form-agent-token" class="card form-card">
+        <h3>Mint Scoped Agent Token (<code>t3h_</code>)</h3>
+        <p class="hint">Every agent token is bound to a Tailscale caller identity via <code>WhoIs</code> and stored only as a keyed HMAC-SHA256 hash. Non-tailnet enrollments still require owner passkey or local-admin auth.</p>
+        <div class="form-grid">
+          <label>
+            <span>Unique Label</span>
+            <input type="text" id="token-label" placeholder="orchestrator-agent" required maxlength="80">
+          </label>
+          <label>
+            <span>Caller Binding Type</span>
+            <select id="token-binding-type">
+              <option value="stable_id">Tailscale Node StableID (recommended)</option>
+              <option value="tag">Tailscale Tag (tag:...)</option>
+              <option value="owner_login">Untagged Owner Login</option>
+            </select>
+          </label>
+          <label>
+            <span>Caller Binding Value</span>
+            <input type="text" id="token-binding-value" placeholder="n1234567890CNTRL" required maxlength="200">
+          </label>
+          <label>
+            <span>Scope Preset</span>
+            <select id="token-preset">
+              <option value="orchestrator">orchestrator (read, env:write, mesh:operate, worker:manage)</option>
+              <option value="readonly">readonly (read)</option>
+              <option value="incident-responder">incident-responder (read, security:revoke, security:lockdown)</option>
+              <option value="custom">custom (select scopes below)</option>
+            </select>
+          </label>
+          <label>
+            <span>Expiry (TTL)</span>
+            <select id="token-ttl">
+              <option value="24h">24 hours</option>
+              <option value="7d">7 days</option>
+              <option value="30d">30 days</option>
+              <option value="90d" selected>90 days (default)</option>
+              <option value="365d">365 days</option>
+              <option value="never">Never</option>
+            </select>
+          </label>
+        </div>
+        <p id="token-binding-hint" class="hint">Find node StableID on the agent host via: <code>tailscale status --json | jq -r .Self.ID</code></p>
+        <div id="token-scopes-grid" class="checkbox-row"></div>
+        <div id="token-privileged-warning" class="warning-banner hidden">Privileged scope selected: grants human onboarding, fleet revocation, lockdown, or token admin authority.</div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Mint Agent Token</button>
+        </div>
+      </form>
+
+      <div id="token-reveal-banner" class="card token-reveal hidden"></div>
+
+      <div class="card">
+        <h3>Agent API Tokens</h3>
+        <div id="tokens-table-wrap" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 7: DOCTOR & ENCRYPTED BACKUP -->
+    <section id="panel-doctor" class="panel">
+      <div class="panel-header">
+        <div class="doctor-title-row">
+          <h2>Fleet Doctor &amp; Maintenance</h2>
+          <span id="doctor-overall-badge" class="badge badge-muted">NOT RUN</span>
+        </div>
+        <div class="actions">
+          <button type="button" id="btn-toggle-wizard" class="btn btn-ghost">Setup Checklist</button>
+          <select id="doctor-env-filter" aria-label="Filter diagnostics by environment">
+            <option value="">All environments</option>
+          </select>
+          <button type="button" id="btn-run-doctor" class="btn btn-primary">Run Doctor</button>
+        </div>
+      </div>
+
+      <div id="doctor-onboarding-wizard" class="card wizard-card hidden"></div>
+
+      <p class="hint">Read-only fleet diagnostics across storage integrity, master-key canary, passkey/bootstrap hygiene, Tailscale LocalAPI, environments, multi-route health, mesh edges, and pending revocations.</p>
+      <div id="doctor-summary-grid" class="stat-grid"></div>
+      <div id="doctor-canary-section" class="card doctor-canary-card">
+        <div class="card-header-row">
+          <h3>T3 Upgrade Compatibility Canary</h3>
+        </div>
+        <p class="hint">Run a safe 5-check upgrade probe (descriptor, version allowlist, DPoP HTTP, Effect WS RPC, ephemeral pairing round-trip with immediate revocation) against any active environment without touching live mesh edges.</p>
+        <div id="doctor-canary-actions" class="canary-env-actions"></div>
+        <div id="doctor-canary-output" class="hidden"></div>
+      </div>
+      <div id="doctor-checks-wrap" class="card-stack"></div>
+
+      <div class="card doctor-backup-card">
+        <h3>Download Encrypted Backup (<code>t3-hub-backup-v1</code>)</h3>
+        <p class="hint">Creates a passphrase-encrypted SQLite <code>VACUUM INTO</code> snapshot bundled with the 32-byte master key (<code>scrypt</code> + <code>AES-256-GCM</code> with canonical AAD). Requires an unlocked owner passkey session. Verify or restore offline with <code>t3-hub-backup verify</code> / <code>t3-hub-backup restore</code>.</p>
+        <form id="form-backup-create" class="form-card">
+          <div class="form-grid">
+            <label>
+              <span>Backup Passphrase (min 16 characters)</span>
+              <input type="password" id="backup-passphrase" minlength="16" autocomplete="new-password" required>
+            </label>
+            <label>
+              <span>Confirm Backup Passphrase</span>
+              <input type="password" id="backup-passphrase-confirm" minlength="16" autocomplete="new-password" required>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button type="submit" id="btn-download-backup" class="btn btn-primary">Download Encrypted Backup</button>
+          </div>
+        </form>
+        <div id="backup-receipt" class="info-banner hidden"></div>
+      </div>
+    </section>
+
+    <!-- TAB 8: AUDIT LOG -->
+    <section id="panel-audit" class="panel">
+      <div class="panel-header">
+        <h2>Audit Log (Scrubbed Local Cache)</h2>
+        <div class="actions">
+          <button type="button" id="btn-refresh-audit" class="btn btn-ghost">Refresh</button>
+        </div>
+      </div>
+      <div class="card table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Actor</th>
+              <th>Action</th>
+              <th>Target</th>
+              <th>Outcome</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- LAYER 2: SLIDE-OVER DETAIL DRAWER -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="drawer" class="drawer hidden" aria-label="Detail inspector">
+    <div class="drawer-header">
+      <h3 id="drawer-title">Details</h3>
+      <button type="button" id="btn-drawer-close" class="btn btn-ghost btn-sm" aria-label="Close drawer">Close</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- PASSKEY BOOTSTRAP MODAL -->
+  <div id="bootstrap-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="bootstrap-title">
+    <div class="modal-card">
+      <h3 id="bootstrap-title">Register First Owner Passkey</h3>
+      <p class="hint">Enter the one-time bootstrap token configured on the hub host, then verify with Touch ID / Face ID / YubiKey.</p>
+      <form id="form-bootstrap-passkey">
+        <label>
+          <span>Bootstrap Token</span>
+          <input type="password" id="bootstrap-token-input" autocomplete="off" required>
+        </label>
+        <label>
+          <span>Passkey Label</span>
+          <input type="text" id="bootstrap-label-input" value="Owner Passkey" maxlength="80">
+        </label>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Register Passkey</button>
+          <button type="button" id="btn-bootstrap-cancel" class="btn btn-ghost">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/hub/assets/app.js" defer></script>
+</body>
+</html>

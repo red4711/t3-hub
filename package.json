@@ -1,0 +1,39 @@
+{
+  "name": "t3-hub",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Self-hosted Tailscale control plane for managing T3 Code environments",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "files": [
+    "src/",
+    "bin/",
+    "LICENSE",
+    "README.md"
+  ],
+  "bin": {
+    "t3-hub": "./bin/t3-hub",
+    "t3-hub-backup": "./bin/t3-hub-backup"
+  },
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "test:unit": "node --test tests/crypto.test.ts tests/url-guard.test.ts tests/whois.test.ts tests/webauthn-auth.test.ts tests/db.test.ts tests/redact.test.ts tests/server-security.test.ts tests/mesh-policy.test.ts tests/reconciler-workers-ui.test.ts",
+    "test:integration": "node --test tests/scratch-t3.integration.test.ts tests/m2-e2e-3host.integration.test.ts tests/worker-entrypoint.integration.test.ts"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^13.1.2",
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/qrcode": "^1.5.6",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.8.3"
+  }
+}
