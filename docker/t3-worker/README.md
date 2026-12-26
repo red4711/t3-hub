@@ -1,6 +1,6 @@
-# `t3-worker` — Hardened T3 Code Docker Worker
+# t3-worker: T3 Code Docker worker
 
-[MIT-NC (MIT Non-Commercial)](../../LICENSE)-licensed container and Docker Compose template for running isolated, non-root `t3 serve` agent workers that auto-enroll into [`t3-hub`](../../README.md) over Tailscale with zero manual UI clicks and zero secrets baked into the image.
+Container and Docker Compose templates for a non-root `t3 serve` worker that joins [t3-hub](../../README.md) over Tailscale on its own. No secrets or tailnet-specific settings go into the image. Licensed under [MIT-NC](../../LICENSE).
 
 ## Quickstart
 
@@ -25,49 +25,49 @@ Set `T3_HUB_URL`, `TS_AUTHKEY` (scoped to `tag:t3-worker`), `T3_WORKER_NAME`, an
 
 ### 3. Launch a Profile
 
-**Long-lived worker (persistent named volumes):**
+Long-lived worker, on named volumes:
 
 ```bash
 docker compose -f docker-compose.persistent.yml up -d --build
 ```
 
-**Throwaway worker (ephemeral `tmpfs`, read-only rootfs, auto-leave on `SIGTERM`):**
+Throwaway worker, on `tmpfs` with a read-only root filesystem:
 
 ```bash
 docker compose -f docker-compose.ephemeral.yml up --build
 ```
 
-On shutdown (`Ctrl-C` or `docker compose -f docker-compose.ephemeral.yml down`), the ephemeral worker calls `POST /hub/api/v1/workers/:id/leave` so `t3-hub` unlinks all inbound peer edges cleanly before exiting.
+On shutdown (`Ctrl-C` or `docker compose -f docker-compose.ephemeral.yml down`), the ephemeral worker calls `POST /hub/api/v1/workers/:id/leave`. The hub then unlinks its inbound peer edges before the container exits.
 
 ---
 
-## Persistent vs. Ephemeral Profiles
+## Persistent and ephemeral profiles
 
-| Dimension | `docker-compose.persistent.yml` | `docker-compose.ephemeral.yml` |
+| | Persistent | Ephemeral |
 | --- | --- | --- |
-| **Tailscale Auth Key** | Non-ephemeral `tag:t3-worker` key | **Ephemeral** `tag:t3-worker` key (`--ephemeral`) |
-| **Tailscale State** | Named volume `ts-state` | `tmpfs` (64 MB) — vanishes on stop |
-| **`T3CODE_HOME`** | Named volume `t3-data` (preserves `environment-id` & `settings.json`) | `tmpfs` (1 GB, `0700`) — fresh `environment-id` per run |
-| **`/workspace`** | Named volume `workspace` (or host bind mount) | `tmpfs` (4 GB) |
-| **Root Filesystem** | Standard non-root | `read_only: true` |
-| **`SIGTERM` Behavior** | Stops `t3 serve` cleanly; hub marks offline until restart | Calls `/workers/:id/leave` (≤5s timeout), unlinks inbound edges, exits `0` |
-| **Crash Recovery** | Reconnects on restart (`restart: unless-stopped`) | Hub auto-reaps after `reap_after_minutes` (default `15m`) |
+| Tailscale auth key | Non-ephemeral `tag:t3-worker` key | Ephemeral `tag:t3-worker` key (`--ephemeral`) |
+| Tailscale state | Named volume `ts-state` | `tmpfs` (64 MB), gone on stop |
+| `T3CODE_HOME` | Named volume `t3-data`, keeps `environment-id` and `settings.json` | `tmpfs` (1 GB, `0700`), fresh `environment-id` per run |
+| `/workspace` | Named volume `workspace`, or a host bind mount | `tmpfs` (4 GB) |
+| Root filesystem | Writable, non-root | `read_only: true` |
+| On `SIGTERM` | Stops `t3 serve`; hub marks it offline until restart | Calls `/workers/:id/leave` (5s timeout), unlinks inbound edges, exits `0` |
+| Crash recovery | Reconnects on restart (`restart: unless-stopped`) | Hub reaps it after `reap_after_minutes` (default `15m`) |
 
 ---
 
-## Security Model
+## Security
 
-- **Sidecar isolation & userspace outbound proxy:** Only the official `tailscale/tailscale` sidecar holds `NET_ADMIN` and `TS_AUTHKEY`. It enables `TS_OUTBOUND_HTTP_PROXY_LISTEN=127.0.0.1:1055`, and `entrypoint.sh` routes hub join/leave/health requests through `T3_HUB_PROXY` (`http://127.0.0.1:1055`) so MagicDNS resolves and WhoIs reports the worker's `tag:t3-worker` node identity in userspace mode. The `worker` container shares the sidecar's network namespace via `network_mode: service:ts` and runs as **UID `1000` / GID `1000`** with `cap_drop: [ALL]` and `no-new-privileges:true`.
-- **Zero SSRF / URL spoofing:** `entrypoint.sh` never sends a URL to `t3-hub`. `t3-hub` verifies `tag:t3-worker` via Tailscale `WhoIs` and derives the worker URL strictly as `https://<WhoIs.Node.Name>:7443`.
-- **Inbound-only delegation:** Default worker join tokens enforce `worker → * = none`, and the recommended Tailscale ACL (`deploy/lxc/tailscale-acl.example.jsonc`) grants `tag:t3-worker` zero outbound access to core servers or owner workstations.
-- **Zero leaked credentials in `docker logs` or subprocesses:** `entrypoint.sh` reads the join token and scrubs `T3_HUB_JOIN_TOKEN` via `env -u T3_HUB_JOIN_TOKEN` *before* spawning `t3 serve`, pipes all `t3 serve` output through [`scrub-logs.mjs`](./scrub-logs.mjs) (stripping startup `Token:`, `Pairing URL:`, `App link:`, `/pair#token=`, `t3code://pair`, `t3w_*` join tokens, and the terminal QR block), and revokes only its own join/startup pairing link IDs after enrollment so concurrent hub peer-link tokens are never disturbed.
-- **Pinned & verified `t3` binary:** `Dockerfile` downloads `t3` `v0.1.15` from GitHub Releases and verifies its SHA-256 digest against both upstream `SHA256SUMS` and the pinned digest in `Dockerfile`.
+- Only the `tailscale/tailscale` sidecar holds `NET_ADMIN` and `TS_AUTHKEY`. It sets `TS_OUTBOUND_HTTP_PROXY_LISTEN=127.0.0.1:1055`, and `entrypoint.sh` sends hub join, leave, and health requests through `T3_HUB_PROXY` (`http://127.0.0.1:1055`). MagicDNS then resolves in userspace mode and `WhoIs` reports the worker `tag:t3-worker` node. The worker container shares the sidecar network namespace (`network_mode: service:ts`) and runs as UID 1000 / GID 1000 with `cap_drop: [ALL]` and `no-new-privileges:true`.
+- The worker never sends its own URL to the hub. The hub checks `tag:t3-worker` with Tailscale `WhoIs` and derives the worker URL as `https://<WhoIs.Node.Name>:7443`.
+- Workers get no outbound peer access by default. Join tokens set `worker -> * = none`, and the ACL in [../../deploy/lxc/tailscale-acl.example.jsonc](../../deploy/lxc/tailscale-acl.example.jsonc) gives `tag:t3-worker` no outbound access to core servers or workstations.
+- Credentials stay out of `docker logs` and child processes. `entrypoint.sh` removes `T3_HUB_JOIN_TOKEN` from the environment (`env -u T3_HUB_JOIN_TOKEN`) before it starts `t3 serve`, and pipes `t3 serve` output through [scrub-logs.mjs](./scrub-logs.mjs). The scrubber strips startup `Token:`, `Pairing URL:`, `App link:`, `/pair#token=`, `t3code://pair`, `t3w_*` join tokens, and the terminal QR block. After enrollment the worker revokes only its own join and startup pairing links.
+- The `t3` binary is pinned and checked. `Dockerfile` defaults to `T3_VERSION=0.1.15` and verifies the download SHA-256 against both the upstream `SHA256SUMS` file and the digest pinned in the `Dockerfile`. To use another T3 Code release, set `T3_VERSION` and the matching `T3_SHA256_X64` or `T3_SHA256_ARM64`. The hub allowlist (`0.1.15,0.1.16,0.1.17` by default) still decides whether the hub will manage that version.
 
 ---
 
-## Provider Mount Recipes (Zero Secrets in Image)
+## Provider mounts
 
-Never bake API keys or OAuth credentials into the image. Enable the matching provider name in `T3_PROVIDERS` (comma-separated) so `entrypoint.sh` pre-seeds `$T3CODE_HOME/userdata/settings.json` on first boot, then mount only the required credentials/binaries at runtime.
+Do not bake API keys or OAuth credentials into the image. Set the provider name in `T3_PROVIDERS` (comma-separated) so `entrypoint.sh` seeds `$T3CODE_HOME/userdata/settings.json` on first boot, then mount the credentials and binaries the provider needs at runtime.
 
 ### 1. Antigravity (`agy`)
 
@@ -104,12 +104,7 @@ volumes:
 
 1. Build with `INSTALL_CLAUDE=true` in `.env` (installs `@anthropic-ai/claude-code`).
 2. Set `T3_PROVIDERS=claude`.
-3. Provide credentials via **either** API key or OAuth bind mount:
-
-**Option A — API Key (recommended for ephemeral workers):**
-Add `ANTHROPIC_API_KEY` via a Docker secret or env file.
-
-**Option B — OAuth credentials (mount RW if CLI refreshes tokens):**
+3. Give it credentials in one of two ways. For an API key, pass `ANTHROPIC_API_KEY` by Docker secret or env file. This suits ephemeral workers. For OAuth, mount these paths read-write if the CLI refreshes tokens:
 
 ```yaml
 volumes:
@@ -147,4 +142,4 @@ For advanced provider options, mount a JSON file containing a `providerInstances
 
 ## License
 
-[MIT-NC (MIT Non-Commercial)](../../LICENSE) — free for personal, educational, research, and non-commercial use; commercial use requires separate written permission.
+[MIT-NC (MIT Non-Commercial)](../../LICENSE). Free for personal, educational, research, and non-commercial use. Commercial use requires separate written permission.
