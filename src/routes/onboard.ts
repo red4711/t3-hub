@@ -588,6 +588,8 @@ export class OnboardRoutes {
       environmentId: string;
       label: string;
       trustTier: string;
+      transportClass: string;
+      routeCount: number;
       status: string;
       online: boolean;
     }>;
@@ -740,14 +742,21 @@ export class OnboardRoutes {
 
     return {
       devices,
-      hosts: eligibleHosts.map((e) => ({
-        id: e.id,
-        environmentId: e.environment_id,
-        label: e.label,
-        trustTier: e.trust_tier,
-        status: e.status,
-        online: e.online === 1,
-      })),
+      hosts: eligibleHosts.map((e) => {
+        const approvedRoutes = this.db
+          .listEnvironmentEndpoints(e.id)
+          .filter((ep) => ep.approval_status === 'approved').length;
+        return {
+          id: e.id,
+          environmentId: e.environment_id,
+          label: e.label,
+          trustTier: e.trust_tier,
+          transportClass: e.transport_class,
+          routeCount: Math.max(1, approvedRoutes),
+          status: e.status,
+          online: e.online === 1,
+        };
+      }),
       coverageMatrix,
       sessions,
       protectedSessions: protectedList,

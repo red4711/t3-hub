@@ -170,9 +170,28 @@
             </select>
           </label>
         </div>
-        <div id="onboard-host-checklist" class="checkbox-row"></div>
-        <div class="form-actions">
-          <button type="submit" class="btn btn-primary">Mint 2-Min Pairing Codes</button>
+        <div class="onboard-picker" id="onboard-host-picker">
+          <div class="onboard-picker-toolbar" id="onboard-picker-toolbar">
+            <div class="onboard-preset-group" role="group" aria-label="Host selection presets">
+              <button type="button" id="btn-onboard-preset-online" class="btn btn-secondary btn-sm">Select all online (0)</button>
+              <button type="button" id="btn-onboard-preset-core" class="btn btn-ghost btn-sm">Core only (0)</button>
+              <button type="button" id="btn-onboard-preset-workstations" class="btn btn-ghost btn-sm">Workstations (0)</button>
+              <button type="button" id="btn-onboard-preset-workers" class="btn btn-ghost btn-sm">Workers (0)</button>
+              <button type="button" id="btn-onboard-preset-clear" class="btn btn-ghost btn-sm">Clear</button>
+            </div>
+            <div class="onboard-filter-row">
+              <input type="search" id="onboard-host-filter" class="onboard-filter-input" placeholder="Filter by name, tier, or transport..." aria-label="Filter target hosts">
+              <label class="checkbox-item onboard-ineligible-toggle">
+                <input type="checkbox" id="onboard-show-ineligible">
+                <span>Show offline / quarantined</span>
+              </label>
+            </div>
+          </div>
+          <div id="onboard-host-checklist" class="onboard-host-list" role="group" aria-label="Target hosts"></div>
+        </div>
+        <div class="form-actions onboard-form-actions">
+          <button type="submit" id="btn-onboard-mint" class="btn btn-primary">Mint 2-Min Pairing Codes</button>
+          <span id="onboard-selection-summary" class="badge badge-info">Selected: 0 / 0 eligible</span>
           <button type="button" id="btn-cancel-onboard" class="btn btn-ghost">Cancel</button>
         </div>
       </form>
@@ -292,6 +311,86 @@
       <div class="card">
         <h3>Joined Workers</h3>
         <div id="workers-list-wrap" class="table-wrap"></div>
+      </div>
+
+      <div class="card" id="card-workspace-recipes">
+        <h3>Workspace Recipes (Owner-Approved)</h3>
+        <p class="hint">Declarative worker templates defining trust tier, allowlisted providers, HTTPS repositories, and TTL. External pool agents pull these recipes; Layer 1 never executes Docker.</p>
+        <form id="form-recipe-create" class="form-card">
+          <div class="form-grid">
+            <label>
+              <span>Recipe Name</span>
+              <input type="text" id="recipe-name" placeholder="claude-ephemeral" required maxlength="64">
+            </label>
+            <label>
+              <span>Trust Tier</span>
+              <select id="recipe-tier">
+                <option value="worker">worker</option>
+                <option value="sandbox">sandbox</option>
+              </select>
+            </label>
+            <label>
+              <span>Lifecycle</span>
+              <select id="recipe-ephemeral">
+                <option value="true">ephemeral</option>
+                <option value="false">persistent</option>
+              </select>
+            </label>
+            <label>
+              <span>TTL (seconds)</span>
+              <input type="number" id="recipe-ttl" min="60" max="86400" value="3600">
+            </label>
+            <label>
+              <span>Description (optional)</span>
+              <input type="text" id="recipe-description" placeholder="Short purpose summary" maxlength="280">
+            </label>
+            <label>
+              <span>HTTPS Repo URLs (comma-separated)</span>
+              <input type="text" id="recipe-repos" placeholder="https://github.com/org/repo.git">
+            </label>
+          </div>
+          <div id="recipe-providers-grid" class="checkbox-row"></div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Create Recipe</button>
+          </div>
+        </form>
+        <div id="recipes-table-wrap" class="table-wrap"></div>
+      </div>
+
+      <div class="card" id="card-worker-pools">
+        <h3>Declarative Worker Pools</h3>
+        <p class="hint">Configure bounded warm worker pools (<code>0 &lt;= minIdle &lt;= maxTotal &lt;= 64</code>). External pool agents post observed counts to receive declarative <code>scaleIntent</code>.</p>
+        <form id="form-pool-create" class="form-card">
+          <div class="form-grid">
+            <label>
+              <span>Pool Name</span>
+              <input type="text" id="pool-name" placeholder="default-workers" required maxlength="64">
+            </label>
+            <label>
+              <span>Workspace Recipe</span>
+              <select id="pool-recipe-id" required></select>
+            </label>
+            <label>
+              <span>Min Idle</span>
+              <input type="number" id="pool-min-idle" min="0" max="64" value="1">
+            </label>
+            <label>
+              <span>Max Total</span>
+              <input type="number" id="pool-max-total" min="0" max="64" value="4">
+            </label>
+            <label>
+              <span>Initial State</span>
+              <select id="pool-enabled">
+                <option value="true">enabled</option>
+                <option value="false">disabled</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Create Pool</button>
+          </div>
+        </form>
+        <div id="pools-table-wrap" class="table-wrap"></div>
       </div>
     </section>
 

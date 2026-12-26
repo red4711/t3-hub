@@ -65,6 +65,8 @@ Commands:
   device list|coverage|blast-radius [<device>]|revoke|panic-revoke
   session list|protect|unprotect|protected list|revoke|lockdown
   worker list|token-list|token-create|token-revoke (or worker token list|mint|revoke)
+  recipe list|create|delete
+  pool list|create|scale|heartbeat|delete
   token list|create|mint|revoke
   audit tail|list [--limit <1..200>] [--before-id <n>] [--follow|-f] [--human]
   mcp [--read-only] [--allow-destructive] [--allow-local-admin]
@@ -268,6 +270,23 @@ export async function runCli(argv: string[]): Promise<number> {
       strict: { type: 'boolean' },
       out: { type: 'string' },
       'passphrase-file': { type: 'string' },
+
+      // Recipe & Worker Pool flags
+      name: { type: 'string' },
+      description: { type: 'string' },
+      providers: { type: 'string' },
+      repos: { type: 'string' },
+      'ttl-seconds': { type: 'string' },
+      ephemeral: { type: 'boolean' },
+      persistent: { type: 'boolean' },
+      recipe: { type: 'string' },
+      'min-idle': { type: 'string' },
+      'max-total': { type: 'string' },
+      enabled: { type: 'boolean' },
+      disabled: { type: 'boolean' },
+      running: { type: 'string' },
+      idle: { type: 'string' },
+      node: { type: 'string' },
     },
   });
 
@@ -1773,6 +1792,236 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     throw new HubClientError('unknown_subcommand', `Unknown worker subcommand "${sub ?? ''}"`, 2);
+  }
+
+  // ---- Workspace Recipe commands ----
+  if (cmd === 'recipe') {
+    if (!sub || sub === 'list') {
+      const res = await client.request<{ recipes?: Array<Record<string, unknown>> }>({
+        method: 'GET',
+        path: '/hub/api/v1/recipes',
+      });
+      const recipes = res.recipes ?? [];
+      outputResult(res, {
+        ...outOpts,
+        quietValues: recipes.map((r) => String(r['id'])),
+        tableLines: formatTable(
+          ['ID', 'NAME', 'TIER', 'EPHEMERAL', 'PROVIDERS', 'REPOS', 'TTL'],
+          recipes.map((r) => [
+            String(r['id']),
+            String(r['name']),
+            String(r['trustTier']),
+            r['ephemeral'] ? 'yes' : 'no',
+            Array.isArray(r['providers']) ? (r['providers'] as string[]).join(',') : '',
+            Array.isArray(r['repos']) ? String((r['repos'] as string[]).length) : '0',
+            `${String(r['ttlSeconds'])}s`,
+          ]),
+        ),
+      });
+      return 0;
+    }
+
+    if (sub === 'create') {
+      const name = asString(v['name']) ?? pos[2];
+      if (!name) {
+        throw new HubClientError(
+          'missing_argument',
+          'Usage: t3-hub recipe create --name <name> [--tier worker|sandbox] [--description <text>] [--providers <csv>] [--repos <csv>] [--ttl-seconds <n>] [--persistent|--ephemeral]',
+          2,
+        );
+      }
+      const providersCsv = asString(v['providers']);
+      const reposCsv = asString(v['repos']);
+      const ttlSeconds = asInt(v['ttl-seconds'], 'ttl-seconds');
+      const body: Record<string, unknown> = {
+        name,
+        ...(asString(v['description']) ? { description: asString(v['description']) } : {}),
+        ...(asString(v['tier']) ? { trustTier: asString(v['tier']) } : {}),
+        ...(v['persistent'] === true
+          ? { ephemeral: false }
+          : v['ephemeral'] === true
+            ? { ephemeral: true }
+            : {}),
+        ...(providersCsv
+          ? { providers: providersCsv.split(',').map((s) => s.trim()).filter(Boolean) }
+          : {}),
+        ...(reposCsv ? { repos: reposCsv.split(',').map((s) => s.trim()).filter(Boolean) } : {}),
+        ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+      const res = await client.request<Record<string, unknown>>({
+        method: 'POST',
+        path: '/hub/api/v1/recipes',
+        body,
+      });
+      const rec = res['recipe'] as Record<string, unknown> | undefined;
+      outputResult(res, {
+        ...outOpts,
+        quietValues: [String(rec?.['id'] ?? res['target'] ?? '')],
+      });
+      return 0;
+    }
+
+    if (sub === 'delete') {
+      const idOrName = pos[2];
+      if (!idOrName) {
+        throw new HubClientError('missing_argument', 'Usage: t3-hub recipe delete <id-or-name> --yes', 2);
+      }
+      requireYes(yes, dryRun, `recipe delete ${idOrName}`);
+      const res = await client.request<Record<string, unknown>>({
+        method: 'DELETE',
+        path: `/hub/api/v1/recipes/${encodeURIComponent(idOrName)}`,
+        body: dryRun ? { dryRun: true } : {},
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
+    throw new HubClientError('unknown_subcommand', `Unknown recipe subcommand "${sub}"`, 2);
+  }
+
+  // ---- Worker Pool commands ----
+  if (cmd === 'pool') {
+    if (!sub || sub === 'list') {
+      const res = await client.request<{ pools?: Array<Record<string, unknown>> }>({
+        method: 'GET',
+        path: '/hub/api/v1/pools',
+      });
+      const pools = res.pools ?? [];
+      outputResult(res, {
+        ...outOpts,
+        quietValues: pools.map((p) => String(p['id'])),
+        tableLines: formatTable(
+          ['ID', 'NAME', 'RECIPE', 'ENABLED', 'BOUNDS', 'OBSERVED', 'INTENT'],
+          pools.map((p) => {
+            const recipe = p['recipe'] as Record<string, unknown> | null | undefined;
+            const intent = p['scaleIntent'] as Record<string, unknown> | undefined;
+            const delta = Number(intent?.['desiredDelta'] ?? 0);
+            const action = String(intent?.['action'] ?? 'hold');
+            const intentText =
+              action === 'hold' ? 'hold' : `${action} ${delta > 0 ? `+${delta}` : String(delta)}`;
+            return [
+              String(p['id']),
+              String(p['name']),
+              String(recipe?.['name'] ?? p['recipeId']),
+              p['enabled'] ? 'yes' : 'no',
+              `${String(p['minIdle'])}..${String(p['maxTotal'])}`,
+              `${String(p['observedRunning'])}r/${String(p['observedIdle'])}i`,
+              intentText,
+            ];
+          }),
+        ),
+      });
+      return 0;
+    }
+
+    if (sub === 'create') {
+      const name = asString(v['name']) ?? pos[2];
+      const recipeId = asString(v['recipe']);
+      if (!name || !recipeId) {
+        throw new HubClientError(
+          'missing_argument',
+          'Usage: t3-hub pool create --name <name> --recipe <id-or-name> [--min-idle <n>] [--max-total <n>] [--disabled]',
+          2,
+        );
+      }
+      const minIdle = asInt(v['min-idle'], 'min-idle');
+      const maxTotal = asInt(v['max-total'], 'max-total');
+      const body: Record<string, unknown> = {
+        name,
+        recipeId,
+        ...(minIdle !== undefined ? { minIdle } : {}),
+        ...(maxTotal !== undefined ? { maxTotal } : {}),
+        ...(v['disabled'] === true
+          ? { enabled: false }
+          : v['enabled'] === true
+            ? { enabled: true }
+            : {}),
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+      const res = await client.request<Record<string, unknown>>({
+        method: 'POST',
+        path: '/hub/api/v1/pools',
+        body,
+      });
+      const pool = res['pool'] as Record<string, unknown> | undefined;
+      outputResult(res, {
+        ...outOpts,
+        quietValues: [String(pool?.['id'] ?? res['target'] ?? '')],
+      });
+      return 0;
+    }
+
+    if (sub === 'scale') {
+      const idOrName = pos[2];
+      if (!idOrName) {
+        throw new HubClientError(
+          'missing_argument',
+          'Usage: t3-hub pool scale <id-or-name> [--min-idle <n>] [--max-total <n>] [--enabled|--disabled]',
+          2,
+        );
+      }
+      const minIdle = asInt(v['min-idle'], 'min-idle');
+      const maxTotal = asInt(v['max-total'], 'max-total');
+      const body: Record<string, unknown> = {
+        ...(minIdle !== undefined ? { minIdle } : {}),
+        ...(maxTotal !== undefined ? { maxTotal } : {}),
+        ...(v['disabled'] === true
+          ? { enabled: false }
+          : v['enabled'] === true
+            ? { enabled: true }
+            : {}),
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+      const res = await client.request<Record<string, unknown>>({
+        method: 'PATCH',
+        path: `/hub/api/v1/pools/${encodeURIComponent(idOrName)}`,
+        body,
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
+    if (sub === 'heartbeat') {
+      const idOrName = pos[2];
+      const observedRunning = asInt(v['running'], 'running');
+      const observedIdle = asInt(v['idle'], 'idle');
+      if (!idOrName || observedRunning === undefined || observedIdle === undefined) {
+        throw new HubClientError(
+          'missing_argument',
+          'Usage: t3-hub pool heartbeat <id-or-name> --running <n> --idle <n> [--node <name>]',
+          2,
+        );
+      }
+      const res = await client.request<Record<string, unknown>>({
+        method: 'POST',
+        path: `/hub/api/v1/pools/${encodeURIComponent(idOrName)}/heartbeat`,
+        body: {
+          observedRunning,
+          observedIdle,
+          ...(asString(v['node']) ? { agentNode: asString(v['node']) } : {}),
+        },
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
+    if (sub === 'delete') {
+      const idOrName = pos[2];
+      if (!idOrName) {
+        throw new HubClientError('missing_argument', 'Usage: t3-hub pool delete <id-or-name> --yes', 2);
+      }
+      requireYes(yes, dryRun, `pool delete ${idOrName}`);
+      const res = await client.request<Record<string, unknown>>({
+        method: 'DELETE',
+        path: `/hub/api/v1/pools/${encodeURIComponent(idOrName)}`,
+        body: dryRun ? { dryRun: true } : {},
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
+    throw new HubClientError('unknown_subcommand', `Unknown pool subcommand "${sub}"`, 2);
   }
 
   // ---- Path 1 Agent Token commands ----

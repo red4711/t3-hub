@@ -339,6 +339,68 @@ export interface WorkerJoinTokenRecord {
 
 export type AgentTokenBindingType = 'stable_id' | 'tag' | 'owner_login';
 
+export type WorkspaceRecipeTrustTier = 'worker' | 'sandbox';
+
+export interface WorkspaceRecipeRecord {
+  id: string;
+  name: string;
+  description: string | null;
+  trust_tier: WorkspaceRecipeTrustTier;
+  ephemeral: number;
+  providers_json: string;
+  repos_json: string;
+  ttl_seconds: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceRecipeDto {
+  id: string;
+  name: string;
+  description: string | null;
+  trustTier: WorkspaceRecipeTrustTier;
+  ephemeral: boolean;
+  providers: string[];
+  repos: string[];
+  ttlSeconds: number;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkerPoolRecord {
+  id: string;
+  name: string;
+  recipe_id: string;
+  min_idle: number;
+  max_total: number;
+  enabled: number;
+  observed_running: number;
+  observed_idle: number;
+  last_agent_heartbeat_at: string | null;
+  last_agent_node: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkerPoolDto {
+  id: string;
+  name: string;
+  recipeId: string;
+  minIdle: number;
+  maxTotal: number;
+  enabled: boolean;
+  observedRunning: number;
+  observedIdle: number;
+  lastAgentHeartbeatAt: string | null;
+  lastAgentNode: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AgentTokenRecord {
   id: string;
   label: string;
@@ -599,6 +661,39 @@ CREATE TABLE IF NOT EXISTS settings_kv (
   key                    TEXT PRIMARY KEY,
   value_json             TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS workspace_recipes (
+  id                     TEXT PRIMARY KEY,
+  name                   TEXT UNIQUE NOT NULL,
+  description            TEXT,
+  trust_tier             TEXT NOT NULL CHECK (trust_tier IN ('worker','sandbox')),
+  ephemeral              INTEGER NOT NULL DEFAULT 1,
+  providers_json         TEXT NOT NULL DEFAULT '[]',
+  repos_json             TEXT NOT NULL DEFAULT '[]',
+  ttl_seconds            INTEGER NOT NULL DEFAULT 3600,
+  created_by             TEXT NOT NULL,
+  created_at             TEXT NOT NULL,
+  updated_at             TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_pools (
+  id                     TEXT PRIMARY KEY,
+  name                   TEXT UNIQUE NOT NULL,
+  recipe_id              TEXT NOT NULL REFERENCES workspace_recipes(id) ON DELETE RESTRICT,
+  min_idle               INTEGER NOT NULL DEFAULT 0,
+  max_total              INTEGER NOT NULL DEFAULT 4,
+  enabled                INTEGER NOT NULL DEFAULT 1,
+  observed_running       INTEGER NOT NULL DEFAULT 0,
+  observed_idle          INTEGER NOT NULL DEFAULT 0,
+  last_agent_heartbeat_at TEXT,
+  last_agent_node        TEXT,
+  created_by             TEXT NOT NULL,
+  created_at             TEXT NOT NULL,
+  updated_at             TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_pools_recipe
+  ON worker_pools(recipe_id);
 `;
 
 function safeParseJson<T>(raw: string, fallback: T): T {
@@ -809,7 +904,43 @@ export function toSanitizedEnvironmentDto(
   };
 }
 
-export const CURRENT_SCHEMA_VERSION = 19;
+export function toWorkspaceRecipeDto(row: WorkspaceRecipeRecord): WorkspaceRecipeDto {
+  const providers = safeParseJson<string[]>(row.providers_json, []);
+  const repos = safeParseJson<string[]>(row.repos_json, []);
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description ?? null,
+    trustTier: row.trust_tier,
+    ephemeral: row.ephemeral === 1,
+    providers: Array.isArray(providers) ? providers : [],
+    repos: Array.isArray(repos) ? repos : [],
+    ttlSeconds: row.ttl_seconds,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function toWorkerPoolDto(row: WorkerPoolRecord): WorkerPoolDto {
+  return {
+    id: row.id,
+    name: row.name,
+    recipeId: row.recipe_id,
+    minIdle: row.min_idle,
+    maxTotal: row.max_total,
+    enabled: row.enabled === 1,
+    observedRunning: row.observed_running,
+    observedIdle: row.observed_idle,
+    lastAgentHeartbeatAt: row.last_agent_heartbeat_at ?? null,
+    lastAgentNode: row.last_agent_node ?? null,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export const CURRENT_SCHEMA_VERSION = 20;
 
 export class HubDatabase {
   public readonly db: DatabaseSync;
@@ -3112,5 +3243,192 @@ export class HubDatabase {
 
   public toAgentTokenDto(row: AgentTokenRecord, nowMs = Date.now()): SanitizedAgentTokenDto {
     return toSanitizedAgentTokenDto(row, nowMs);
+  }
+
+  // ---- Workspace Recipes & Worker Pools (Stage 22, v0.3 Declarative Pools) ----
+
+  public insertWorkspaceRecipe(input: {
+    id?: string;
+    name: string;
+    description?: string | null;
+    trustTier: WorkspaceRecipeTrustTier;
+    ephemeral: boolean;
+    providers: readonly string[];
+    repos: readonly string[];
+    ttlSeconds: number;
+    createdBy: string;
+    nowIso?: string;
+  }): WorkspaceRecipeRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const now = input.nowIso ?? new Date().toISOString();
+    this.db
+      .prepare(`
+        INSERT INTO workspace_recipes (
+          id, name, description, trust_tier, ephemeral,
+          providers_json, repos_json, ttl_seconds,
+          created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        input.name,
+        input.description ?? null,
+        input.trustTier,
+        input.ephemeral ? 1 : 0,
+        JSON.stringify([...input.providers]),
+        JSON.stringify([...input.repos]),
+        input.ttlSeconds,
+        input.createdBy,
+        now,
+        now,
+      );
+    this.enforcePermissions();
+    const row = this.getWorkspaceRecipeById(id);
+    if (!row) throw new Error('Failed to load newly inserted workspace recipe');
+    return row;
+  }
+
+  public listWorkspaceRecipes(): WorkspaceRecipeRecord[] {
+    return this.db
+      .prepare('SELECT * FROM workspace_recipes ORDER BY name ASC, created_at ASC')
+      .all() as unknown as WorkspaceRecipeRecord[];
+  }
+
+  public getWorkspaceRecipeById(id: string): WorkspaceRecipeRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM workspace_recipes WHERE id = ?')
+      .get(id) as unknown as WorkspaceRecipeRecord | undefined;
+    return row ?? null;
+  }
+
+  public getWorkspaceRecipeByName(name: string): WorkspaceRecipeRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM workspace_recipes WHERE name = ?')
+      .get(name) as unknown as WorkspaceRecipeRecord | undefined;
+    return row ?? null;
+  }
+
+  public countWorkerPoolsByRecipeId(recipeId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM worker_pools WHERE recipe_id = ?')
+      .get(recipeId) as unknown as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  public deleteWorkspaceRecipe(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM workspace_recipes WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  public insertWorkerPool(input: {
+    id?: string;
+    name: string;
+    recipeId: string;
+    minIdle: number;
+    maxTotal: number;
+    enabled: boolean;
+    createdBy: string;
+    nowIso?: string;
+  }): WorkerPoolRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const now = input.nowIso ?? new Date().toISOString();
+    this.db
+      .prepare(`
+        INSERT INTO worker_pools (
+          id, name, recipe_id, min_idle, max_total, enabled,
+          observed_running, observed_idle, last_agent_heartbeat_at, last_agent_node,
+          created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, ?, ?, ?)
+      `)
+      .run(
+        id,
+        input.name,
+        input.recipeId,
+        input.minIdle,
+        input.maxTotal,
+        input.enabled ? 1 : 0,
+        input.createdBy,
+        now,
+        now,
+      );
+    this.enforcePermissions();
+    const row = this.getWorkerPoolById(id);
+    if (!row) throw new Error('Failed to load newly inserted worker pool');
+    return row;
+  }
+
+  public listWorkerPools(): WorkerPoolRecord[] {
+    return this.db
+      .prepare('SELECT * FROM worker_pools ORDER BY name ASC, created_at ASC')
+      .all() as unknown as WorkerPoolRecord[];
+  }
+
+  public getWorkerPoolById(id: string): WorkerPoolRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM worker_pools WHERE id = ?')
+      .get(id) as unknown as WorkerPoolRecord | undefined;
+    return row ?? null;
+  }
+
+  public getWorkerPoolByName(name: string): WorkerPoolRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM worker_pools WHERE name = ?')
+      .get(name) as unknown as WorkerPoolRecord | undefined;
+    return row ?? null;
+  }
+
+  public updateWorkerPoolScale(
+    id: string,
+    patch: {
+      minIdle: number;
+      maxTotal: number;
+      enabled: boolean;
+      updatedAt?: string;
+    },
+  ): WorkerPoolRecord {
+    const now = patch.updatedAt ?? new Date().toISOString();
+    this.db
+      .prepare(`
+        UPDATE worker_pools
+        SET min_idle = ?, max_total = ?, enabled = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(patch.minIdle, patch.maxTotal, patch.enabled ? 1 : 0, now, id);
+    this.enforcePermissions();
+    const row = this.getWorkerPoolById(id);
+    if (!row) throw new Error('Failed to load updated worker pool');
+    return row;
+  }
+
+  public recordWorkerPoolHeartbeat(
+    id: string,
+    input: {
+      observedRunning: number;
+      observedIdle: number;
+      agentNode: string | null;
+      heartbeatAt?: string;
+    },
+  ): WorkerPoolRecord {
+    const now = input.heartbeatAt ?? new Date().toISOString();
+    this.db
+      .prepare(`
+        UPDATE worker_pools
+        SET observed_running = ?,
+            observed_idle = ?,
+            last_agent_heartbeat_at = ?,
+            last_agent_node = ?,
+            updated_at = ?
+        WHERE id = ?
+      `)
+      .run(input.observedRunning, input.observedIdle, now, input.agentNode, now, id);
+    this.enforcePermissions();
+    const row = this.getWorkerPoolById(id);
+    if (!row) throw new Error('Failed to load updated worker pool');
+    return row;
+  }
+
+  public deleteWorkerPool(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM worker_pools WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
   }
 }

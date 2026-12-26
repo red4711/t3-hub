@@ -61,7 +61,7 @@ On shutdown (`Ctrl-C` or `docker compose -f docker-compose.ephemeral.yml down`),
 - The worker never sends its own URL to the hub. The hub checks `tag:t3-worker` with Tailscale `WhoIs` and derives the worker URL as `https://<WhoIs.Node.Name>:7443`.
 - Workers get no outbound peer access by default. Join tokens set `worker -> * = none`, and the ACL in [../../deploy/lxc/tailscale-acl.example.jsonc](../../deploy/lxc/tailscale-acl.example.jsonc) gives `tag:t3-worker` no outbound access to core servers or workstations.
 - Credentials stay out of `docker logs` and child processes. `entrypoint.sh` removes `T3_HUB_JOIN_TOKEN` from the environment (`env -u T3_HUB_JOIN_TOKEN`) before it starts `t3 serve`, and pipes `t3 serve` output through [scrub-logs.mjs](./scrub-logs.mjs). The scrubber strips startup `Token:`, `Pairing URL:`, `App link:`, `/pair#token=`, `t3code://pair`, `t3w_*` join tokens, and the terminal QR block. After enrollment the worker revokes only its own join and startup pairing links.
-- The `t3` binary is pinned and checked. `Dockerfile` defaults to `T3_VERSION=0.1.15` and verifies the download SHA-256 against both the upstream `SHA256SUMS` file and the digest pinned in the `Dockerfile`. To use another T3 Code release, set `T3_VERSION` and the matching `T3_SHA256_X64` or `T3_SHA256_ARM64`. The hub allowlist (`0.1.15,0.1.16,0.1.17` by default) still decides whether the hub will manage that version.
+- The `t3` binary is pinned and checked. `Dockerfile` defaults to `T3_VERSION=0.1.15` and verifies the download SHA-256 against both the upstream `SHA256SUMS` file and the digest pinned in the `Dockerfile`. To use another T3 Code release (such as `0.1.17`+), set `T3_VERSION` and the matching `T3_SHA256_AMD64` (or `T3_SHA256_X64`) and `T3_SHA256_ARM64` build args. The hub allowlist (`0.1.15,0.1.16,0.1.17` by default) still decides whether the hub will manage that version.
 
 ---
 
@@ -100,10 +100,10 @@ volumes:
   - ${HOME}/.local/bin/muse:/home/worker/.local/bin/muse:ro
 ```
 
-### 3. Claude Code (`claude`)
+### 3. Claude Code (`claudeAgent`)
 
 1. Build with `INSTALL_CLAUDE=true` in `.env` (installs `@anthropic-ai/claude-code`).
-2. Set `T3_PROVIDERS=claude`.
+2. Set `T3_PROVIDERS=claudeAgent` (or `T3_PROVIDERS=claude`, which maps to the `"claudeAgent"` provider driver in T3 Code v0.1.15–0.1.17+).
 3. Give it credentials in one of two ways. For an API key, pass `ANTHROPIC_API_KEY` by Docker secret or env file. This suits ephemeral workers. For OAuth, mount these paths read-write if the CLI refreshes tokens:
 
 ```yaml

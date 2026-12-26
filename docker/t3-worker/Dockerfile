@@ -16,6 +16,8 @@ FROM ${BASE_DEBIAN_IMAGE}
 
 ARG T3_VERSION=0.1.15
 ARG T3_SHA256_X64=ea80913cdfb6c823614cac110dc86b32dc7a9fb3369cedacea029ef08414e7a4
+# Alias for amd64 (takes precedence over T3_SHA256_X64 when set, e.g. for T3_VERSION=0.1.17+)
+ARG T3_SHA256_AMD64=
 ARG T3_SHA256_ARM64=e7dc5bb8d5fd0059fbca314810fd12e5e42b65f4222514059e6cd1b8c4670015
 # H-11: Build FAILS if T3_VERSION lacks a matching pinned SHA256 digest unless T3_ALLOW_UNPINNED=1
 ARG T3_ALLOW_UNPINNED=0
@@ -65,12 +67,12 @@ RUN apt-get update \
 RUN set -eu; \
     dpkg_arch="$(dpkg --print-architecture)"; \
     case "$dpkg_arch" in \
-      amd64) t3_arch="x64"; pinned_sha="${T3_SHA256_X64}" ;; \
+      amd64) t3_arch="x64"; pinned_sha="${T3_SHA256_AMD64:-${T3_SHA256_X64}}" ;; \
       arm64) t3_arch="arm64"; pinned_sha="${T3_SHA256_ARM64}" ;; \
       *) echo "Unsupported architecture: ${dpkg_arch}" >&2; exit 1 ;; \
     esac; \
     if [ "${T3_ALLOW_UNPINNED}" != "1" ] && [ -z "${pinned_sha}" ]; then \
-      echo "ERROR: Missing pinned T3_SHA256_${t3_arch} digest for T3_VERSION=${T3_VERSION} (pass matching digest ARG or set T3_ALLOW_UNPINNED=1)" >&2; \
+      echo "ERROR: Missing pinned T3_SHA256_AMD64/T3_SHA256_X64 or T3_SHA256_ARM64 digest for T3_VERSION=${T3_VERSION} (pass matching digest ARG or set T3_ALLOW_UNPINNED=1)" >&2; \
       exit 1; \
     fi; \
     archive="t3-${T3_VERSION}-linux-${t3_arch}.tar.gz"; \

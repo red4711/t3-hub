@@ -128,8 +128,8 @@ seed_settings_if_needed() {
         muse)
           instances_json="$(printf '%s' "$instances_json" | jq '. + {"muse-worker":{"driver":"muse","displayName":"Muse Worker","enabled":true,"config":{}}}')"
           ;;
-        claude)
-          instances_json="$(printf '%s' "$instances_json" | jq '. + {"claude-worker":{"driver":"claude","displayName":"Claude Code Worker","enabled":true,"config":{}}}')"
+        claude|claudeagent)
+          instances_json="$(printf '%s' "$instances_json" | jq '. + {"claude-worker":{"driver":"claudeAgent","displayName":"Claude Code Worker","enabled":true,"config":{}}}')"
           ;;
         codex)
           instances_json="$(printf '%s' "$instances_json" | jq '. + {"codex-worker":{"driver":"codex","displayName":"Codex Worker","enabled":true,"config":{}}}')"

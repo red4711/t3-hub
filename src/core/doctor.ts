@@ -17,6 +17,7 @@ import {
 } from '../mesh/policy.ts';
 import { CoreError, type Actor } from '../ops/types.ts';
 import { redactString, sanitizeErrorMessage } from '../redact.ts';
+import { POOL_HEARTBEAT_STALE_MS, computePoolScaleIntent } from './pools.ts';
 
 export type DoctorStatus = 'pass' | 'warn' | 'fail';
 
@@ -26,7 +27,8 @@ export type DoctorCategory =
   | 'auth'
   | 'environment'
   | 'route'
-  | 'mesh';
+  | 'mesh'
+  | 'pool';
 
 export interface DoctorCheck {
   id: string;
@@ -917,6 +919,69 @@ function runMeshAndRevocationChecks(
   }
 }
 
+function runWorkerPoolChecks(
+  db: HubDatabase,
+  nowMs: number,
+  checks: DoctorCheck[],
+): void {
+  const pools = db.listWorkerPools();
+  if (pools.length === 0) return;
+
+  for (const pool of pools) {
+    const checkId = `pool.${pool.name}.heartbeat`;
+    if (pool.enabled !== 1) {
+      checks.push(
+        makeCheck({
+          id: checkId,
+          category: 'pool',
+          status: 'pass',
+          target: pool.name,
+          summary: `Worker pool "${pool.name}" is disabled`,
+          detail: `enabled=false, observedRunning=${pool.observed_running}, observedIdle=${pool.observed_idle}`,
+        }),
+      );
+      continue;
+    }
+
+    const intent = computePoolScaleIntent(pool);
+    if (!pool.last_agent_heartbeat_at) {
+      checks.push(
+        makeCheck({
+          id: checkId,
+          category: 'pool',
+          status: 'warn',
+          target: pool.name,
+          summary: `Worker pool "${pool.name}" has no external pool agent heartbeat yet`,
+          detail: `minIdle=${pool.min_idle}, maxTotal=${pool.max_total}, desiredDelta=${intent.desiredDelta}, lastAgentHeartbeatAt=none`,
+          remediation: `Start an external pool agent posting to POST /hub/api/v1/pools/${pool.id}/heartbeat or disable pool "${pool.name}"`,
+        }),
+      );
+      continue;
+    }
+
+    const hbMs = Date.parse(pool.last_agent_heartbeat_at);
+    const ageMs = Number.isNaN(hbMs) ? Number.POSITIVE_INFINITY : Math.max(0, nowMs - hbMs);
+    const stale = ageMs > POOL_HEARTBEAT_STALE_MS;
+    checks.push(
+      makeCheck({
+        id: checkId,
+        category: 'pool',
+        status: stale ? 'warn' : 'pass',
+        target: pool.name,
+        summary: stale
+          ? `Worker pool "${pool.name}" agent heartbeat is stale (${formatDurationShort(ageMs)} old)`
+          : `Worker pool "${pool.name}" agent heartbeat is fresh (${formatDurationShort(ageMs)} ago)`,
+        detail: `agentNode=${pool.last_agent_node ?? 'unknown'}, lastAgentHeartbeatAt=${pool.last_agent_heartbeat_at}, observed=${pool.observed_running} running / ${pool.observed_idle} idle, desiredDelta=${intent.desiredDelta}`,
+        ...(stale
+          ? {
+              remediation: `Inspect external pool agent (${pool.last_agent_node ?? 'unknown'}) and verify connectivity to POST /hub/api/v1/pools/${pool.id}/heartbeat`,
+            }
+          : {}),
+      }),
+    );
+  }
+}
+
 /**
  * Layer 1 read-only diagnostic runner (`hub.doctor`).
  * Performs ZERO external network probes and emits ZERO secrets.
@@ -949,6 +1014,9 @@ export async function runDoctor(
   runAuthChecks(deps.config, deps.db, nowMs, checks);
   runEnvironmentAndRouteChecks(deps.config, deps.db, targetEnvs, isOwner, nowMs, checks);
   runMeshAndRevocationChecks(deps.db, allEnvs, scopedEnvId, nowMs, checks);
+  if (!scopedEnvId) {
+    runWorkerPoolChecks(deps.db, nowMs, checks);
+  }
 
   let pass = 0;
   let warn = 0;

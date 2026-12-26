@@ -10,6 +10,12 @@
     devices: null,
     blastRadius: null,
     workers: null,
+    recipes: [],
+    pools: [],
+    onboardSelectedIds: new Set(),
+    onboardFilter: '',
+    onboardShowIneligible: false,
+    onboardInitialized: false,
     tokens: [],
     doctor: null,
     audit: [],
@@ -45,6 +51,8 @@
     readonly: ['read'],
     'incident-responder': ['read', 'security:revoke', 'security:lockdown'],
   };
+
+  const RECIPE_PROVIDERS = ['antigravity', 'muse', 'claudeAgent', 'codex', 'opencode'];
 
   // ---- DOM helpers ----
   const $ = (id) => document.getElementById(id);
@@ -1618,18 +1626,9 @@
       }
     }
 
-    // Populate host checklist for onboard form
-    const checklist = $('onboard-host-checklist');
-    checklist.replaceChildren(
-      ...(data.hosts || []).map((h) => {
-        const chk = el('input', { type: 'checkbox', value: h.id });
-        chk.checked = h.online && h.status === 'active';
-        return el('label', { class: 'checkbox-item' }, [
-          chk,
-          el('span', { text: `${h.label}${h.online ? '' : ' (offline)'}` }),
-        ]);
-      }),
-    );
+    // Populate scalable host picker for onboard form (preserving selection across filter/refresh)
+    syncOnboardHostSelection(data.hosts || []);
+    renderOnboardHostPicker();
 
     // Populate protected env select
     const protSel = $('protected-env-id');
@@ -2029,9 +2028,224 @@
     }
   }
 
+  function isOnboardHostEligible(host) {
+    return Boolean(host.online) && host.status !== 'quarantined' && host.status !== 'decommissioning';
+  }
+
+  function syncOnboardHostSelection(hosts) {
+    const eligibleIds = new Set(hosts.filter(isOnboardHostEligible).map((h) => h.id));
+    if (!state.onboardInitialized) {
+      state.onboardSelectedIds = new Set(eligibleIds);
+      state.onboardInitialized = true;
+      return;
+    }
+    for (const id of [...state.onboardSelectedIds]) {
+      if (!eligibleIds.has(id)) {
+        state.onboardSelectedIds.delete(id);
+      }
+    }
+  }
+
+  function updateOnboardSelectionSummary(eligibleCount) {
+    const selectedCount = state.onboardSelectedIds.size;
+    const summary = $('onboard-selection-summary');
+    if (summary) {
+      summary.textContent = `Selected: ${selectedCount} / ${eligibleCount} eligible`;
+      summary.className = selectedCount > 0 ? 'badge badge-info' : 'badge badge-warn';
+    }
+    const mintBtn = $('btn-onboard-mint');
+    if (mintBtn) {
+      mintBtn.disabled = selectedCount === 0;
+    }
+  }
+
+  function renderOnboardHostPicker() {
+    const hosts = (state.devices && state.devices.hosts) || [];
+    const eligible = hosts.filter(isOnboardHostEligible);
+    const coreEligible = eligible.filter((h) => h.trustTier === 'core');
+    const wsEligible = eligible.filter((h) => h.trustTier === 'workstation');
+    const workerEligible = eligible.filter(
+      (h) => h.trustTier === 'worker' || h.trustTier === 'sandbox',
+    );
+
+    const btnAll = $('btn-onboard-preset-online');
+    if (btnAll) btnAll.textContent = `Select all online (${eligible.length})`;
+    const btnCore = $('btn-onboard-preset-core');
+    if (btnCore) btnCore.textContent = `Core only (${coreEligible.length})`;
+    const btnWs = $('btn-onboard-preset-workstations');
+    if (btnWs) btnWs.textContent = `Workstations (${wsEligible.length})`;
+    const btnWorkers = $('btn-onboard-preset-workers');
+    if (btnWorkers) btnWorkers.textContent = `Workers (${workerEligible.length})`;
+
+    const checklist = $('onboard-host-checklist');
+    if (!checklist) return;
+
+    const query = (state.onboardFilter || '').trim().toLowerCase();
+    const visibleHosts = hosts.filter((h) => {
+      const ok = isOnboardHostEligible(h);
+      if (!ok && !state.onboardShowIneligible) return false;
+      if (!query) return true;
+      const haystack = `${h.label || ''} ${h.trustTier || ''} ${h.transportClass || 'tailnet'} ${h.status || ''}`.toLowerCase();
+      return haystack.includes(query);
+    });
+
+    // Sort eligible hosts first, then alphabetically by label
+    visibleHosts.sort((a, b) => {
+      const aElig = isOnboardHostEligible(a) ? 0 : 1;
+      const bElig = isOnboardHostEligible(b) ? 0 : 1;
+      if (aElig !== bElig) return aElig - bElig;
+      return String(a.label || '').localeCompare(String(b.label || ''));
+    });
+
+    if (visibleHosts.length === 0) {
+      checklist.replaceChildren(
+        el('p', {
+          class: 'hint',
+          text:
+            hosts.length === 0
+              ? 'No enrolled hosts available yet.'
+              : 'No hosts match the current filter.',
+        }),
+      );
+    } else {
+      checklist.replaceChildren(
+        ...visibleHosts.map((h) => {
+          const eligibleHost = isOnboardHostEligible(h);
+          const checked = eligibleHost && state.onboardSelectedIds.has(h.id);
+          const chk = el('input', {
+            type: 'checkbox',
+            value: h.id,
+          });
+          chk.checked = checked;
+          chk.disabled = !eligibleHost;
+          chk.addEventListener('change', () => {
+            if (!eligibleHost) return;
+            if (chk.checked) {
+              state.onboardSelectedIds.add(h.id);
+              rowNode.classList.add('onboard-host-row-selected');
+            } else {
+              state.onboardSelectedIds.delete(h.id);
+              rowNode.classList.remove('onboard-host-row-selected');
+            }
+            updateOnboardSelectionSummary(eligible.length);
+          });
+
+          const routeCount = typeof h.routeCount === 'number' && h.routeCount > 0 ? h.routeCount : 1;
+          const transportLabel = h.transportClass || 'tailnet';
+          const routeBadgeText = `${transportLabel} · ${routeCount} ${routeCount === 1 ? 'route' : 'routes'}`;
+
+          const badges = [
+            el('span', { class: 'badge badge-muted', text: h.trustTier || 'worker' }),
+            el('span', { class: 'badge badge-info', text: routeBadgeText }),
+          ];
+          if (!eligibleHost) {
+            badges.push(
+              el('span', {
+                class: h.status === 'quarantined' ? 'badge badge-danger' : 'badge badge-warn',
+                text: h.status === 'quarantined' ? 'quarantined' : 'offline',
+              }),
+            );
+          }
+
+          const rowClasses = [
+            'onboard-host-row',
+            checked ? 'onboard-host-row-selected' : '',
+            eligibleHost ? '' : 'onboard-host-row-disabled',
+          ]
+            .filter(Boolean)
+            .join(' ');
+
+          const rowNode = el('label', { class: rowClasses }, [
+            el('span', { class: 'onboard-host-main' }, [
+              chk,
+              el('span', {
+                class: h.online ? 'host-dot host-dot-online' : 'host-dot host-dot-offline',
+                'aria-hidden': 'true',
+              }),
+              el('span', { class: 'onboard-host-label', text: h.label }),
+            ]),
+            el('span', { class: 'onboard-host-badges' }, badges),
+          ]);
+          return rowNode;
+        }),
+      );
+    }
+
+    updateOnboardSelectionSummary(eligible.length);
+  }
+
+  function applyOnboardHostPreset(mode) {
+    const hosts = (state.devices && state.devices.hosts) || [];
+    const eligible = hosts.filter(isOnboardHostEligible);
+    if (mode === 'clear') {
+      state.onboardSelectedIds = new Set();
+    } else if (mode === 'online') {
+      state.onboardSelectedIds = new Set(eligible.map((h) => h.id));
+    } else if (mode === 'core') {
+      state.onboardSelectedIds = new Set(
+        eligible.filter((h) => h.trustTier === 'core').map((h) => h.id),
+      );
+    } else if (mode === 'workstations') {
+      state.onboardSelectedIds = new Set(
+        eligible.filter((h) => h.trustTier === 'workstation').map((h) => h.id),
+      );
+    } else if (mode === 'workers') {
+      state.onboardSelectedIds = new Set(
+        eligible
+          .filter((h) => h.trustTier === 'worker' || h.trustTier === 'sandbox')
+          .map((h) => h.id),
+      );
+    }
+    renderOnboardHostPicker();
+  }
+
+  function renderRecipeProviderCheckboxes() {
+    const grid = $('recipe-providers-grid');
+    if (!grid) return;
+    grid.replaceChildren(
+      ...RECIPE_PROVIDERS.map((prov) => {
+        const chk = el('input', { type: 'checkbox', value: prov, class: 'recipe-provider-chk' });
+        if (prov === 'claudeAgent') chk.checked = true;
+        return el('label', { class: 'checkbox-item' }, [chk, el('code', { text: prov })]);
+      }),
+    );
+  }
+
+  function renderScaleIntentBadge(intent) {
+    if (!intent) {
+      return el('span', { class: 'badge badge-muted pool-intent-badge', text: 'hold' });
+    }
+    const delta = Number(intent.desiredDelta || 0);
+    if (intent.action === 'scale_up') {
+      return el('span', {
+        class: 'badge badge-ok pool-intent-badge',
+        text: `scale_up +${delta}`,
+        title: intent.reason || '',
+      });
+    }
+    if (intent.action === 'scale_down') {
+      return el('span', {
+        class: 'badge badge-warn pool-intent-badge',
+        text: `scale_down ${delta}`,
+        title: intent.reason || '',
+      });
+    }
+    return el('span', {
+      class: 'badge badge-muted pool-intent-badge',
+      text: 'hold',
+      title: intent.reason || '',
+    });
+  }
+
   async function loadWorkers() {
-    const data = await api('/hub/api/v1/workers/tokens');
+    const [data, recipesRes, poolsRes] = await Promise.all([
+      api('/hub/api/v1/workers/tokens'),
+      api('/hub/api/v1/recipes').catch(() => ({ recipes: [] })),
+      api('/hub/api/v1/pools').catch(() => ({ pools: [] })),
+    ]);
     state.workers = data;
+    state.recipes = recipesRes.recipes || [];
+    state.pools = poolsRes.pools || [];
 
     const tokWrap = $('worker-tokens-wrap');
     const tokens = data.tokens || [];
@@ -2126,6 +2340,176 @@
           ),
         ]),
       );
+    }
+
+    // Workspace Recipes table & pool recipe selector
+    const recipeSelect = $('pool-recipe-id');
+    if (recipeSelect) {
+      const prevVal = recipeSelect.value;
+      if (state.recipes.length === 0) {
+        recipeSelect.replaceChildren(el('option', { value: '', text: 'Create a recipe first' }));
+      } else {
+        recipeSelect.replaceChildren(
+          ...state.recipes.map((r) =>
+            el('option', { value: r.id, text: `${r.name} (${r.trustTier})` }),
+          ),
+        );
+        if (prevVal && state.recipes.some((r) => r.id === prevVal)) {
+          recipeSelect.value = prevVal;
+        }
+      }
+    }
+
+    const recWrap = $('recipes-table-wrap');
+    if (recWrap) {
+      if (state.recipes.length === 0) {
+        recWrap.replaceChildren(el('p', { class: 'hint', text: 'No workspace recipes created yet.' }));
+      } else {
+        recWrap.replaceChildren(
+          el('table', { class: 'data-table' }, [
+            el(
+              'thead',
+              {},
+              el('tr', {}, [
+                el('th', { text: 'Name' }),
+                el('th', { text: 'Tier / Lifecycle' }),
+                el('th', { text: 'Providers' }),
+                el('th', { text: 'Repos' }),
+                el('th', { text: 'TTL' }),
+                el('th', { text: '' }),
+              ]),
+            ),
+            el(
+              'tbody',
+              {},
+              state.recipes.map((r) =>
+                el('tr', {}, [
+                  el('td', {}, [
+                    el('strong', { text: r.name }),
+                    r.description ? el('div', { class: 'hint', text: r.description }) : null,
+                  ]),
+                  el('td', { text: `${r.trustTier} · ${r.ephemeral ? 'ephemeral' : 'persistent'}` }),
+                  el('td', {}, el('code', { text: (r.providers || []).join(', ') || '—' })),
+                  el('td', { text: String((r.repos || []).length) }),
+                  el('td', { text: `${r.ttlSeconds}s` }),
+                  el(
+                    'td',
+                    {},
+                    el('button', {
+                      type: 'button',
+                      class: 'btn btn-danger btn-sm',
+                      text: 'Delete',
+                      onclick: async () => {
+                        if (!confirm(`Delete workspace recipe "${r.name}"?`)) return;
+                        try {
+                          await api(`/hub/api/v1/recipes/${encodeURIComponent(r.id)}`, {
+                            method: 'DELETE',
+                          });
+                          showToast(`Deleted recipe "${r.name}".`);
+                          await loadWorkers();
+                        } catch (err) {
+                          showToast(err.message, true);
+                        }
+                      },
+                    }),
+                  ),
+                ]),
+              ),
+            ),
+          ]),
+        );
+      }
+    }
+
+    // Declarative Worker Pools table
+    const poolsWrap = $('pools-table-wrap');
+    if (poolsWrap) {
+      if (state.pools.length === 0) {
+        poolsWrap.replaceChildren(el('p', { class: 'hint', text: 'No worker pools configured yet.' }));
+      } else {
+        poolsWrap.replaceChildren(
+          el('table', { class: 'data-table' }, [
+            el(
+              'thead',
+              {},
+              el('tr', {}, [
+                el('th', { text: 'Pool' }),
+                el('th', { text: 'Recipe' }),
+                el('th', { text: 'Bounds' }),
+                el('th', { text: 'Observed' }),
+                el('th', { text: 'Scale Intent' }),
+                el('th', { text: 'Last Heartbeat' }),
+                el('th', { text: 'Actions' }),
+              ]),
+            ),
+            el(
+              'tbody',
+              {},
+              state.pools.map((p) =>
+                el('tr', {}, [
+                  el('td', {}, [
+                    el('strong', { text: p.name }),
+                    el('div', {}, [
+                      el('span', {
+                        class: p.enabled ? 'badge badge-ok' : 'badge badge-muted',
+                        text: p.enabled ? 'enabled' : 'disabled',
+                      }),
+                    ]),
+                  ]),
+                  el('td', { text: (p.recipe && p.recipe.name) || p.recipeId }),
+                  el('td', { text: `minIdle ${p.minIdle} / max ${p.maxTotal}` }),
+                  el('td', { text: `${p.observedRunning} running · ${p.observedIdle} idle` }),
+                  el('td', {}, renderScaleIntentBadge(p.scaleIntent)),
+                  el('td', {}, [
+                    el('code', { text: p.lastAgentHeartbeatAt || 'never' }),
+                    p.lastAgentNode ? el('div', { class: 'hint', text: p.lastAgentNode }) : null,
+                  ]),
+                  el(
+                    'td',
+                    {},
+                    el('div', { class: 'actions' }, [
+                      el('button', {
+                        type: 'button',
+                        class: 'btn btn-secondary btn-sm',
+                        text: p.enabled ? 'Disable' : 'Enable',
+                        onclick: async () => {
+                          try {
+                            await api(`/hub/api/v1/pools/${encodeURIComponent(p.id)}`, {
+                              method: 'PATCH',
+                              body: { enabled: !p.enabled },
+                            });
+                            showToast(`${p.enabled ? 'Disabled' : 'Enabled'} pool "${p.name}".`);
+                            await loadWorkers();
+                          } catch (err) {
+                            showToast(err.message, true);
+                          }
+                        },
+                      }),
+                      el('button', {
+                        type: 'button',
+                        class: 'btn btn-danger btn-sm',
+                        text: 'Delete',
+                        onclick: async () => {
+                          if (!confirm(`Delete worker pool "${p.name}"?`)) return;
+                          try {
+                            await api(`/hub/api/v1/pools/${encodeURIComponent(p.id)}`, {
+                              method: 'DELETE',
+                            });
+                            showToast(`Deleted pool "${p.name}".`);
+                            await loadWorkers();
+                          } catch (err) {
+                            showToast(err.message, true);
+                          }
+                        },
+                      }),
+                    ]),
+                  ),
+                ]),
+              ),
+            ),
+          ]),
+        );
+      }
     }
   }
 
@@ -2798,15 +3182,33 @@
     });
 
     // Devices
-    $('btn-toggle-onboard').addEventListener('click', () => $('form-onboard').classList.toggle('hidden'));
+    $('btn-toggle-onboard').addEventListener('click', () => {
+      $('form-onboard').classList.toggle('hidden');
+      renderOnboardHostPicker();
+    });
     $('btn-cancel-onboard').addEventListener('click', () => $('form-onboard').classList.add('hidden'));
+    $('btn-onboard-preset-online').addEventListener('click', () => applyOnboardHostPreset('online'));
+    $('btn-onboard-preset-core').addEventListener('click', () => applyOnboardHostPreset('core'));
+    $('btn-onboard-preset-workstations').addEventListener('click', () => applyOnboardHostPreset('workstations'));
+    $('btn-onboard-preset-workers').addEventListener('click', () => applyOnboardHostPreset('workers'));
+    $('btn-onboard-preset-clear').addEventListener('click', () => applyOnboardHostPreset('clear'));
+    $('onboard-host-filter').addEventListener('input', (ev) => {
+      state.onboardFilter = ev.target.value || '';
+      renderOnboardHostPicker();
+    });
+    $('onboard-show-ineligible').addEventListener('change', (ev) => {
+      state.onboardShowIneligible = Boolean(ev.target.checked);
+      renderOnboardHostPicker();
+    });
     $('btn-refresh-devices').addEventListener('click', () => void loadDevices());
     $('btn-lockdown-preview').addEventListener('click', () => void openLockdownDrawer());
     $('form-onboard').addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      const selectedIds = [...document.querySelectorAll('#onboard-host-checklist input[type="checkbox"]:checked')].map(
-        (c) => c.value,
-      );
+      const selectedIds = [...state.onboardSelectedIds];
+      if (selectedIds.length === 0) {
+        showToast('Select at least one eligible online host.', true);
+        return;
+      }
       try {
         const res = await api('/hub/api/v1/onboard/mint', {
           method: 'POST',
@@ -2814,7 +3216,7 @@
             deviceName: $('onboard-device-name').value.trim(),
             deviceClass: $('onboard-surface').value,
             scopeProfile: $('onboard-profile').value,
-            environmentIds: selectedIds.length > 0 ? selectedIds : undefined,
+            environmentIds: selectedIds,
           },
         });
         $('form-onboard').classList.add('hidden');
@@ -2885,6 +3287,74 @@
         showToast(err.message, true);
       }
     });
+
+    renderRecipeProviderCheckboxes();
+    const formRecipeCreate = $('form-recipe-create');
+    if (formRecipeCreate) {
+      formRecipeCreate.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const providers = [
+          ...document.querySelectorAll('#recipe-providers-grid input[type="checkbox"]:checked'),
+        ].map((c) => c.value);
+        const reposRaw = ($('recipe-repos').value || '').trim();
+        const repos = reposRaw
+          ? reposRaw
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+        try {
+          await api('/hub/api/v1/recipes', {
+            method: 'POST',
+            body: {
+              name: $('recipe-name').value.trim(),
+              description: $('recipe-description').value.trim() || null,
+              trustTier: $('recipe-tier').value,
+              ephemeral: $('recipe-ephemeral').value === 'true',
+              providers,
+              repos,
+              ttlSeconds: Number.parseInt($('recipe-ttl').value, 10) || 3600,
+            },
+          });
+          $('recipe-name').value = '';
+          $('recipe-description').value = '';
+          $('recipe-repos').value = '';
+          showToast('Created workspace recipe.');
+          await loadWorkers();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    const formPoolCreate = $('form-pool-create');
+    if (formPoolCreate) {
+      formPoolCreate.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const recipeId = $('pool-recipe-id').value;
+        if (!recipeId) {
+          showToast('Create a workspace recipe first.', true);
+          return;
+        }
+        try {
+          await api('/hub/api/v1/pools', {
+            method: 'POST',
+            body: {
+              name: $('pool-name').value.trim(),
+              recipeId,
+              minIdle: Number.parseInt($('pool-min-idle').value, 10) || 0,
+              maxTotal: Number.parseInt($('pool-max-total').value, 10) || 4,
+              enabled: $('pool-enabled').value === 'true',
+            },
+          });
+          $('pool-name').value = '';
+          showToast('Created worker pool.');
+          await loadWorkers();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
 
     // Agent Tokens
     renderTokenScopeCheckboxes(AGENT_SCOPE_PRESETS.orchestrator);

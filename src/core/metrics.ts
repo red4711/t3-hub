@@ -1,6 +1,7 @@
 import type { HubDatabase } from '../db.ts';
 import type { MeshReconciler } from '../mesh/reconciler.ts';
 import { redactString } from '../redact.ts';
+import { computePoolScaleIntent } from './pools.ts';
 
 export const PROMETHEUS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
 
@@ -91,6 +92,7 @@ export function renderPrometheusMetrics(deps: PrometheusMetricsDeps): string {
   const pendingOpen = deps.db.listPendingActions(true).length;
   const recStatus = deps.reconciler.getStatus();
   const auditTotal = deps.db.countAuditLog();
+  const pools = deps.db.listWorkerPools();
 
   const lines: string[] = [];
 
@@ -273,6 +275,28 @@ export function renderPrometheusMetrics(deps: PrometheusMetricsDeps): string {
   // 9. Audit log row total
   pushHeader('t3_hub_audit_events_total', 'Total rows currently stored in the local audit log.', 'gauge');
   lines.push(`t3_hub_audit_events_total ${Math.max(0, Math.floor(auditTotal))}`);
+
+  // 10. Declarative worker pools & per-pool scale intent delta
+  pushHeader(
+    't3_hub_worker_pools_total',
+    'Total configured declarative worker pools.',
+    'gauge',
+  );
+  lines.push(`t3_hub_worker_pools_total ${pools.length}`);
+
+  pushHeader(
+    't3_hub_worker_pool_desired_delta',
+    'Declarative desired worker count delta computed for each worker pool.',
+    'gauge',
+  );
+  const sortedPools = [...pools].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  for (const pool of sortedPools) {
+    const poolLabel = sanitizeEnvLabel(pool.name, pool.id);
+    const intent = computePoolScaleIntent(pool);
+    lines.push(
+      `t3_hub_worker_pool_desired_delta${formatLabels({ pool: poolLabel })} ${formatMetricNumber(intent.desiredDelta)}`,
+    );
+  }
 
   return `${lines.join('\n')}\n`;
 }

@@ -77,7 +77,7 @@ services:
       - /home/worker:size=512m,uid=1000,gid=1000,mode=0700
       - /home/worker/.t3:size=1g,uid=1000,gid=1000,mode=0700
       - /workspace:size=4g,uid=1000,gid=1000,mode=0755
-    volumes:
+    # volumes:
       # Provider credentials & optional host binaries (prefer :ro where OAuth refresh is not needed):
       # Antigravity (MUST mount BOTH ~/.gemini and ~/.config/antigravity):
       # - ${HOME}/.gemini:/home/worker/.gemini:ro

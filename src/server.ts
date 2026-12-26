@@ -1166,6 +1166,52 @@ export class HubServer {
       return;
     }
 
+    // ---- v0.3 Declarative Workspace Recipes & Worker Pools Routes ----
+    if (method === 'GET' && pathname === '/hub/api/v1/recipes') {
+      await runOp('recipe.list');
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/hub/api/v1/recipes') {
+      await runOp('recipe.create', await mergeBody(), 201);
+      return;
+    }
+
+    const recipeDelMatch = /^\/hub\/api\/v1\/recipes\/([^/]+)$/.exec(pathname);
+    if (method === 'DELETE' && recipeDelMatch?.[1]) {
+      await runOp('recipe.delete', await mergeBody({ id: decodePathParam(recipeDelMatch[1]) }));
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/hub/api/v1/pools') {
+      await runOp('pool.list');
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/hub/api/v1/pools') {
+      await runOp('pool.create', await mergeBody(), 201);
+      return;
+    }
+
+    const poolHeartbeatMatch = /^\/hub\/api\/v1\/pools\/([^/]+)\/heartbeat$/.exec(pathname);
+    if (method === 'POST' && poolHeartbeatMatch?.[1]) {
+      await runOp('pool.heartbeat', await mergeBody({ id: decodePathParam(poolHeartbeatMatch[1]) }));
+      return;
+    }
+
+    const poolItemMatch = /^\/hub\/api\/v1\/pools\/([^/]+)$/.exec(pathname);
+    if (poolItemMatch?.[1]) {
+      const poolId = decodePathParam(poolItemMatch[1]);
+      if (method === 'PATCH') {
+        await runOp('pool.scale', await mergeBody({ id: poolId }));
+        return;
+      }
+      if (method === 'DELETE') {
+        await runOp('pool.delete', await mergeBody({ id: poolId }));
+        return;
+      }
+    }
+
     // ---- Path 1 Agent API Token Management Routes ----
     if (method === 'GET' && pathname === '/hub/api/v1/tokens') {
       const incRaw = parsedUrl.searchParams.get('includeRevoked');

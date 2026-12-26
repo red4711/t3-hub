@@ -19,6 +19,7 @@ import { assertValidBackupPassphrase, createBackupEnvelope } from './backup.ts';
 import { runCanary, type CanaryReport } from './canary.ts';
 import { runDoctor } from './doctor.ts';
 import { PROMETHEUS_CONTENT_TYPE, renderPrometheusMetrics } from './metrics.ts';
+import { PoolService, computePoolScaleIntent } from './pools.ts';
 import {
   HubDatabase,
   defaultPriorityForTransport,
@@ -122,6 +123,7 @@ export class HubCore {
   public readonly onboardRoutes: OnboardRoutes;
   public readonly meshRoutes: MeshRoutes;
   public readonly workerRoutes: WorkerRoutes;
+  public readonly poolService: PoolService;
   public readonly agentTokens: AgentTokenService;
   public readonly registry: OperationRegistry;
 
@@ -201,6 +203,11 @@ export class HubCore {
       reconciler: this.reconciler,
       dnsLookup: this.dnsLookup,
       workerUrlResolver: deps.workerUrlResolver,
+    });
+    this.poolService = new PoolService({
+      db: this.db,
+      audit: this.audit,
+      nowFn: this.nowFn,
     });
     this.agentTokens = new AgentTokenService({
       config: this.config,
@@ -1057,6 +1064,132 @@ export class HubCore {
           valid: true,
           target: existing.id,
           plan: { summary: `Revoke worker join token ${existing.id}`, warnings: [] },
+        };
+      },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('recipe.list'),
+      handler: () => this.poolService.listRecipes(),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('recipe.create'),
+      handler: (actor, input) => this.poolService.createRecipe(actor, input),
+      dryRunHandler: (actor, input) => {
+        const validated = this.poolService.planCreateRecipe(actor, input);
+        return {
+          dryRun: true,
+          operationId: 'recipe.create',
+          valid: true,
+          target: validated.name,
+          plan: {
+            summary: `Create workspace recipe "${validated.name}" (${validated.trustTier})`,
+            changes: validated as unknown as Record<string, unknown>,
+            warnings: [],
+          },
+        };
+      },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('recipe.delete'),
+      handler: (actor, input) => this.poolService.deleteRecipe(actor, String(input['id'])),
+      dryRunHandler: (actor, input) => {
+        const existing = this.poolService.planDeleteRecipe(actor, String(input['id']));
+        return {
+          dryRun: true,
+          operationId: 'recipe.delete',
+          valid: true,
+          target: existing.id,
+          plan: {
+            summary: `Delete workspace recipe "${existing.name}" (${existing.id})`,
+            warnings: ['Destructive operation: permanently removes this workspace recipe'],
+          },
+        };
+      },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('pool.list'),
+      handler: () => this.poolService.listPools(),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('pool.create'),
+      handler: (actor, input) => this.poolService.createPool(actor, input),
+      dryRunHandler: (actor, input) => {
+        const plan = this.poolService.planCreatePool(actor, input);
+        return {
+          dryRun: true,
+          operationId: 'pool.create',
+          valid: true,
+          target: plan.name,
+          plan: {
+            summary: `Create worker pool "${plan.name}" using recipe "${plan.recipe.name}" (minIdle=${plan.minIdle}, maxTotal=${plan.maxTotal})`,
+            changes: {
+              name: plan.name,
+              recipeId: plan.recipe.id,
+              minIdle: plan.minIdle,
+              maxTotal: plan.maxTotal,
+              enabled: plan.enabled,
+            },
+            warnings: [],
+          },
+        };
+      },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('pool.scale'),
+      handler: (actor, input) => this.poolService.scalePool(actor, input),
+      dryRunHandler: (actor, input) => {
+        const plan = this.poolService.planScalePool(actor, input);
+        const nextIntent = computePoolScaleIntent({
+          enabled: plan.nextEnabled,
+          minIdle: plan.nextMinIdle,
+          maxTotal: plan.nextMaxTotal,
+          observedRunning: plan.existing.observed_running,
+          observedIdle: plan.existing.observed_idle,
+        });
+        return {
+          dryRun: true,
+          operationId: 'pool.scale',
+          valid: true,
+          target: plan.existing.id,
+          plan: {
+            summary: `Update pool "${plan.existing.name}" (minIdle=${plan.nextMinIdle}, maxTotal=${plan.nextMaxTotal}, enabled=${plan.nextEnabled})`,
+            changes: {
+              minIdle: plan.nextMinIdle,
+              maxTotal: plan.nextMaxTotal,
+              enabled: plan.nextEnabled,
+              scaleIntent: nextIntent,
+            },
+            warnings: [],
+          },
+        };
+      },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('pool.heartbeat'),
+      handler: (actor, input) => this.poolService.heartbeatPool(actor, input),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('pool.delete'),
+      handler: (actor, input) => this.poolService.deletePool(actor, String(input['id'])),
+      dryRunHandler: (actor, input) => {
+        const existing = this.poolService.planDeletePool(actor, String(input['id']));
+        return {
+          dryRun: true,
+          operationId: 'pool.delete',
+          valid: true,
+          target: existing.id,
+          plan: {
+            summary: `Delete worker pool "${existing.name}" (${existing.id})`,
+            warnings: ['Destructive operation: removes pool definition from hub'],
+          },
         };
       },
     });

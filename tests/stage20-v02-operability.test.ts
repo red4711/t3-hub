@@ -451,8 +451,8 @@ describe('stage20: v0.2 Standalone Operability — Time-Boxed Elevations, canary
     rawDb.close();
     const migratedDb = new HubDatabase(legacyDbPath, crypto.randomBytes(32));
     try {
-      assert.equal(CURRENT_SCHEMA_VERSION, 19);
-      assert.equal(migratedDb.getSchemaVersion(), 19);
+      assert.ok(CURRENT_SCHEMA_VERSION >= 19);
+      assert.equal(migratedDb.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
       const cols = migratedDb.db
         .prepare('PRAGMA table_info(mesh_edges)')
         .all() as unknown as Array<{ name: string }>;
