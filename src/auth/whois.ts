@@ -69,11 +69,136 @@ export function extractRightmostForwardedIp(
   return normalizeCandidateIp(rightmost);
 }
 
+interface CanonicalIp {
+  family: 4 | 6;
+  key: string;
+  addrForWhoIs: string;
+}
+
+function parseIpv6ToWords(ip: string): number[] | null {
+  if (!net.isIPv6(ip)) return null;
+  let work = ip.toLowerCase();
+
+  // Convert embedded IPv4 tail (e.g. ::ffff:100.64.0.1, 64:ff9b::100.64.0.1) to two 16-bit hex groups
+  if (work.includes('.')) {
+    const lastColon = work.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const ipv4Part = work.slice(lastColon + 1);
+    if (!net.isIPv4(ipv4Part)) return null;
+    const octets = ipv4Part.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+      return null;
+    }
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    work = `${work.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = work.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseGroups = (segment: string): number[] | null => {
+    if (segment === '') return [];
+    const parts = segment.split(':');
+    const out: number[] = [];
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+      out.push(Number.parseInt(part, 16));
+    }
+    return out;
+  };
+
+  let words: number[];
+  if (doubleColonParts.length === 2) {
+    const left = parseGroups(doubleColonParts[0]!);
+    const right = parseGroups(doubleColonParts[1]!);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    words = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    const all = parseGroups(doubleColonParts[0]!);
+    if (!all || all.length !== 8) return null;
+    words = all;
+  }
+
+  return words.length === 8 ? words : null;
+}
+
+function canonicalizeIp(rawIp: string, allowBrackets = true): CanonicalIp | null {
+  let token = rawIp.trim();
+  if (!token) return null;
+
+  if (allowBrackets && token.startsWith('[') && token.endsWith(']')) {
+    const inner = token.slice(1, -1);
+    if (!net.isIPv6(inner)) return null;
+    token = inner;
+  }
+
+  const family = net.isIP(token);
+  if (family === 4) {
+    const octets = token.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+      return null;
+    }
+    const ipv4 = octets.join('.');
+    return { family: 4, key: `4:${ipv4}`, addrForWhoIs: ipv4 };
+  }
+
+  if (family === 6) {
+    const words = parseIpv6ToWords(token);
+    if (!words) return null;
+    // Unmap IPv4-mapped IPv6 (::ffff:0:0/96) to canonical IPv4
+    const isIpv4Mapped =
+      words[0] === 0 &&
+      words[1] === 0 &&
+      words[2] === 0 &&
+      words[3] === 0 &&
+      words[4] === 0 &&
+      words[5] === 0xffff;
+    if (isIpv4Mapped) {
+      const a = (words[6]! >> 8) & 0xff;
+      const b = words[6]! & 0xff;
+      const c = (words[7]! >> 8) & 0xff;
+      const d = words[7]! & 0xff;
+      const ipv4 = `${a}.${b}.${c}.${d}`;
+      return { family: 4, key: `4:${ipv4}`, addrForWhoIs: ipv4 };
+    }
+    const expanded = words.map((w) => w.toString(16).padStart(4, '0')).join(':');
+    return { family: 6, key: `6:${expanded}`, addrForWhoIs: token };
+  }
+
+  return null;
+}
+
+/**
+ * Parses an AllowedIPs entry ONLY if it is an exact host prefix (/32 for IPv4, /128 for IPv6).
+ * Rejects all broader CIDR prefixes (e.g. /0, /10, /24, /64) and non-CIDR tokens.
+ */
+function parseExactHostPrefix(cidr: string): CanonicalIp | null {
+  const trimmed = cidr.trim();
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx <= 0 || trimmed.lastIndexOf('/') !== slashIdx) return null;
+
+  const ipPart = trimmed.slice(0, slashIdx);
+  const prefixLen = trimmed.slice(slashIdx + 1);
+  if (!/^\d+$/.test(prefixLen)) return null;
+
+  const rawFamily = net.isIP(ipPart);
+  if (rawFamily === 4 && prefixLen !== '32') return null;
+  if (rawFamily === 6 && prefixLen !== '128') return null;
+  if (rawFamily !== 4 && rawFamily !== 6) return null;
+
+  return canonicalizeIp(ipPart, false);
+}
+
 export function formatWhoIsAddrParam(peerIp: string): string {
-  const family = net.isIP(peerIp);
-  if (family === 4) return `${peerIp}:1`;
-  if (family === 6) return `[${peerIp}]:1`;
-  throw new RedactedError('invalid_peer_ip', 'Invalid peer IP address for WhoIs lookup', 400);
+  const canonical = canonicalizeIp(peerIp, true);
+  if (!canonical) {
+    throw new RedactedError('invalid_peer_ip', 'Invalid peer IP address for WhoIs lookup', 400);
+  }
+  if (canonical.family === 4) return `${canonical.addrForWhoIs}:1`;
+  return `[${canonical.addrForWhoIs}]:1`;
 }
 
 interface RawTailscaleWhoIs {
@@ -88,6 +213,129 @@ interface RawTailscaleWhoIs {
   CapMap?: Record<string, unknown[]> | null;
 }
 
+interface RawTailscaleStatusNode {
+  ID?: string;
+  DNSName?: string;
+  HostName?: string;
+  UserID?: number | string;
+  Tags?: string[] | null;
+  AllowedIPs?: string[] | null;
+}
+
+interface RawTailscaleStatusUser {
+  LoginName?: string;
+  DisplayName?: string;
+}
+
+interface RawTailscaleStatus {
+  Self?: RawTailscaleStatusNode | null;
+  Peer?: Record<string, RawTailscaleStatusNode | null> | null;
+  User?: Record<string, RawTailscaleStatusUser | null> | null;
+}
+
+const WHOIS_MAX_BYTES = 256 * 1024;
+const STATUS_MAX_BYTES = 4 * 1024 * 1024;
+
+function normalizeNodeName(rawName: unknown): string {
+  if (typeof rawName !== 'string') return '';
+  return rawName.trim().toLowerCase().replace(/\.$/, '');
+}
+
+function nodeHasExactHostPrefix(node: RawTailscaleStatusNode, targetKey: string): boolean {
+  if (!Array.isArray(node.AllowedIPs)) return false;
+  for (const entry of node.AllowedIPs) {
+    if (typeof entry !== 'string') continue;
+    const parsed = parseExactHostPrefix(entry);
+    if (parsed && parsed.key === targetKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves a Tailscale Service (svc:*) VIP from /localapi/v0/status by matching ONLY
+ * exact host prefixes (/32 IPv4, /128 IPv6) in Self.AllowedIPs / Peer[].AllowedIPs.
+ * Fails closed (returns null) if zero or >1 distinct node IDs match, or if a matching
+ * node lacks a valid StableID. Always returns an empty capMap so status fallback can
+ * never grant inbound admin capabilities.
+ */
+function resolveFromTailscaleStatus(
+  status: RawTailscaleStatus,
+  peerIp: string,
+  target: CanonicalIp,
+): WhoIsResult | null {
+  if (!status || typeof status !== 'object' || Array.isArray(status)) {
+    return null;
+  }
+
+  const candidates: RawTailscaleStatusNode[] = [];
+  if (status.Self && typeof status.Self === 'object' && !Array.isArray(status.Self)) {
+    candidates.push(status.Self);
+  }
+  if (status.Peer && typeof status.Peer === 'object' && !Array.isArray(status.Peer)) {
+    for (const peer of Object.values(status.Peer)) {
+      if (peer && typeof peer === 'object' && !Array.isArray(peer)) {
+        candidates.push(peer);
+      }
+    }
+  }
+
+  const matchedById = new Map<string, RawTailscaleStatusNode>();
+  for (const node of candidates) {
+    if (!nodeHasExactHostPrefix(node, target.key)) continue;
+    const nodeId = typeof node.ID === 'string' ? node.ID.trim() : '';
+    if (!nodeId) {
+      // Unidentifiable node advertises this host prefix -> fail closed
+      return null;
+    }
+    if (!matchedById.has(nodeId)) {
+      matchedById.set(nodeId, node);
+      if (matchedById.size > 1) {
+        // Ambiguous / HA multi-node match -> fail closed
+        return null;
+      }
+    }
+  }
+
+  if (matchedById.size !== 1) {
+    return null;
+  }
+
+  const first = matchedById.entries().next();
+  if (first.done) {
+    return null;
+  }
+  const [nodeStableId, matchedNode] = first.value;
+  const nodeName = normalizeNodeName(matchedNode.DNSName || matchedNode.HostName);
+  const nodeTags = Array.isArray(matchedNode.Tags)
+    ? matchedNode.Tags.filter((t): t is string => typeof t === 'string')
+    : [];
+
+  let userLogin: string | null = null;
+  if (
+    status.User &&
+    typeof status.User === 'object' &&
+    !Array.isArray(status.User) &&
+    matchedNode.UserID !== undefined &&
+    matchedNode.UserID !== null
+  ) {
+    const userEntry = status.User[String(matchedNode.UserID)];
+    if (userEntry && typeof userEntry.LoginName === 'string' && userEntry.LoginName.trim()) {
+      userLogin = userEntry.LoginName.trim().toLowerCase();
+    }
+  }
+
+  return {
+    peerIp,
+    nodeStableId,
+    nodeName,
+    nodeTags,
+    userLogin,
+    capMap: {},
+  };
+}
+
 export class TailscaleLocalApiWhoIs implements WhoIsProvider {
   private readonly socketPath: string;
   private readonly timeoutMs: number;
@@ -97,11 +345,24 @@ export class TailscaleLocalApiWhoIs implements WhoIsProvider {
     this.timeoutMs = timeoutMs;
   }
 
-  public lookup(peerIp: string): Promise<WhoIsResult | null> {
-    const addrParam = formatWhoIsAddrParam(peerIp);
-    const reqPath = `/localapi/v0/whois?addr=${encodeURIComponent(addrParam)}`;
+  private requestLocalApi(
+    reqPath: string,
+    maxBytes: number,
+    label: string,
+  ): Promise<{ statusCode: number; body: string }> {
+    return new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      let settled = false;
+      const doneResolve = (val: { statusCode: number; body: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      const doneReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
 
-    return new Promise<WhoIsResult | null>((resolve, reject) => {
       const req = http.request(
         {
           socketPath: this.socketPath,
@@ -118,76 +379,110 @@ export class TailscaleLocalApiWhoIs implements WhoIsProvider {
           let totalBytes = 0;
           res.on('data', (chunk: Buffer) => {
             totalBytes += chunk.byteLength;
-            if (totalBytes > 256 * 1024) {
-              req.destroy(new Error('WhoIs response exceeded 256KB'));
+            if (totalBytes > maxBytes) {
+              req.destroy(new Error(`${label} response exceeded ${maxBytes} bytes`));
               return;
             }
             chunks.push(chunk);
           });
+          res.on('error', (err) => {
+            doneReject(err);
+          });
           res.on('end', () => {
-            if (res.statusCode === 404) {
-              resolve(null);
-              return;
-            }
-            if (res.statusCode !== 200) {
-              reject(
-                new RedactedError(
-                  'whois_http_error',
-                  `Tailscale LocalAPI WhoIs returned HTTP ${res.statusCode}`,
-                  502,
-                ),
-              );
-              return;
-            }
-            try {
-              const raw = JSON.parse(Buffer.concat(chunks).toString('utf8')) as RawTailscaleWhoIs;
-              const nodeName = (raw.Node?.Name ?? '').trim().toLowerCase().replace(/\.$/, '');
-              const nodeStableId = (raw.Node?.StableID ?? '').trim();
-              const nodeTags = Array.isArray(raw.Node?.Tags)
-                ? raw.Node.Tags.filter((t): t is string => typeof t === 'string')
-                : [];
-              const userLogin = raw.UserProfile?.LoginName
-                ? raw.UserProfile.LoginName.trim().toLowerCase()
-                : null;
-              const capMap =
-                raw.CapMap && typeof raw.CapMap === 'object'
-                  ? raw.CapMap
-                  : {};
-              resolve({
-                peerIp,
-                nodeStableId,
-                nodeName,
-                nodeTags,
-                userLogin,
-                capMap,
-              });
-            } catch (err) {
-              reject(
-                new RedactedError(
-                  'whois_parse_error',
-                  `Failed to parse Tailscale WhoIs JSON: ${sanitizeErrorMessage(err)}`,
-                  502,
-                ),
-              );
-            }
+            doneResolve({
+              statusCode: res.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
           });
         },
       );
 
       req.on('timeout', () => {
-        req.destroy(new Error('Tailscale LocalAPI WhoIs timed out'));
+        req.destroy(new Error(`Tailscale LocalAPI ${label} timed out`));
       });
       req.on('error', (err) => {
-        reject(
-          new RedactedError(
-            'whois_socket_error',
-            `Tailscale LocalAPI WhoIs error: ${sanitizeErrorMessage(err)}`,
-            502,
-          ),
-        );
+        doneReject(err);
       });
       req.end();
     });
+  }
+
+  private async lookupServiceVipFromStatus(
+    peerIp: string,
+    target: CanonicalIp,
+  ): Promise<WhoIsResult | null> {
+    try {
+      const res = await this.requestLocalApi('/localapi/v0/status', STATUS_MAX_BYTES, 'Status');
+      if (res.statusCode !== 200) {
+        return null;
+      }
+      const parsed = JSON.parse(res.body) as RawTailscaleStatus;
+      return resolveFromTailscaleStatus(parsed, peerIp, target);
+    } catch {
+      return null;
+    }
+  }
+
+  public lookup(peerIp: string): Promise<WhoIsResult | null> {
+    const target = canonicalizeIp(peerIp, true);
+    if (!target) {
+      throw new RedactedError('invalid_peer_ip', 'Invalid peer IP address for WhoIs lookup', 400);
+    }
+    const addrParam =
+      target.family === 4 ? `${target.addrForWhoIs}:1` : `[${target.addrForWhoIs}]:1`;
+    const reqPath = `/localapi/v0/whois?addr=${encodeURIComponent(addrParam)}`;
+
+    return (async (): Promise<WhoIsResult | null> => {
+      let res: { statusCode: number; body: string };
+      try {
+        res = await this.requestLocalApi(reqPath, WHOIS_MAX_BYTES, 'WhoIs');
+      } catch (err) {
+        throw new RedactedError(
+          'whois_socket_error',
+          `Tailscale LocalAPI WhoIs error: ${sanitizeErrorMessage(err)}`,
+          502,
+        );
+      }
+
+      if (res.statusCode === 404) {
+        return this.lookupServiceVipFromStatus(peerIp, target);
+      }
+
+      if (res.statusCode !== 200) {
+        throw new RedactedError(
+          'whois_http_error',
+          `Tailscale LocalAPI WhoIs returned HTTP ${res.statusCode}`,
+          502,
+        );
+      }
+
+      try {
+        const raw = JSON.parse(res.body) as RawTailscaleWhoIs;
+        const nodeName = normalizeNodeName(raw.Node?.Name);
+        const nodeStableId = (raw.Node?.StableID ?? '').trim();
+        const nodeTags = Array.isArray(raw.Node?.Tags)
+          ? raw.Node.Tags.filter((t): t is string => typeof t === 'string')
+          : [];
+        const userLogin = raw.UserProfile?.LoginName
+          ? raw.UserProfile.LoginName.trim().toLowerCase()
+          : null;
+        const capMap = raw.CapMap && typeof raw.CapMap === 'object' ? raw.CapMap : {};
+        return {
+          peerIp,
+          nodeStableId,
+          nodeName,
+          nodeTags,
+          userLogin,
+          capMap,
+        };
+      } catch (err) {
+        throw new RedactedError(
+          'whois_parse_error',
+          `Failed to parse Tailscale WhoIs JSON: ${sanitizeErrorMessage(err)}`,
+          502,
+        );
+      }
+    })();
   }
 }
 
