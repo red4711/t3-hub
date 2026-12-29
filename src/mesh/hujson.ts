@@ -189,8 +189,11 @@ export function stripHuJsonToJson(rawSource: string): string {
   }
 
   // Second pass: remove trailing commas before `}` or `]` outside strings, replacing `,` with `' '`.
+  // P2-2: Only strip a comma that immediately follows a value/closing delimiter — NEVER a lone
+  // leading comma like `[,]` or `{,}` or double comma `[1,,]`!
   let inString = false;
   let escaped = false;
+  let lastNonWs = '';
   for (let idx = 0; idx < len; idx += 1) {
     const c = chars[idx]!;
     if (inString) {
@@ -200,6 +203,7 @@ export function stripHuJsonToJson(rawSource: string): string {
         escaped = true;
       } else if (c === '"') {
         inString = false;
+        lastNonWs = '"';
       }
       continue;
     }
@@ -207,30 +211,45 @@ export function stripHuJsonToJson(rawSource: string): string {
       inString = true;
       continue;
     }
-    if (c === ',') {
-      let look = idx + 1;
-      while (look < len) {
-        const lc = chars[look]!;
-        if (lc === ' ' || lc === '\t' || lc === '\n' || lc === '\r') {
-          look += 1;
-          continue;
-        }
-        if (lc === '}' || lc === ']') {
-          chars[idx] = ' ';
-        }
-        break;
-      }
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+      continue;
     }
+    if (c === ',') {
+      const precededByDelimiter =
+        lastNonWs === '' || lastNonWs === '{' || lastNonWs === '[' || lastNonWs === ',' || lastNonWs === ':';
+      if (!precededByDelimiter) {
+        let look = idx + 1;
+        while (look < len) {
+          const lc = chars[look]!;
+          if (lc === ' ' || lc === '\t' || lc === '\n' || lc === '\r') {
+            look += 1;
+            continue;
+          }
+          if (lc === '}' || lc === ']') {
+            chars[idx] = ' ';
+          }
+          break;
+        }
+      }
+      lastNonWs = chars[idx] === ' ' ? lastNonWs : ',';
+      continue;
+    }
+    lastNonWs = c;
   }
 
   return chars.join('');
 }
+
+const MAX_LOCATOR_DEPTH = 64;
+const VALID_JSON_ESCAPES = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']);
 
 /**
  * Deterministic lightweight JSON parser used ONLY on the error path when native
  * `JSON.parse` fails (modern V8 omits byte offsets from `SyntaxError.message`).
  * Because `stripHuJsonToJson` preserves exact 1:1 offsets, returning the failing
  * offset gives exact `(line, col)` in the original raw HuJSON source.
+ * Bounded recursion depth (MAX_LOCATOR_DEPTH) prevents RangeError stack overflow on
+ * deeply nested adversarial inputs (P2-2).
  */
 function locateJsonSyntaxErrorOffset(jsonText: string): number {
   const len = jsonText.length;
@@ -250,6 +269,15 @@ function locateJsonSyntaxErrorOffset(jsonText: string): number {
     while (i < len) {
       const c = jsonText[i]!;
       if (c === '\\') {
+        const esc = jsonText[i + 1];
+        if (!esc) return false;
+        if (esc === 'u') {
+          const hex = jsonText.slice(i + 2, i + 6);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return false;
+          i += 6;
+          continue;
+        }
+        if (!VALID_JSON_ESCAPES.has(esc)) return false;
         i += 2;
         continue;
       }
@@ -263,7 +291,8 @@ function locateJsonSyntaxErrorOffset(jsonText: string): number {
     return false;
   };
 
-  const parseValue = (): boolean => {
+  const parseValue = (depth: number): boolean => {
+    if (depth > MAX_LOCATOR_DEPTH) return false;
     skipWs();
     if (i >= len) return false;
     const ch = jsonText[i]!;
@@ -280,7 +309,7 @@ function locateJsonSyntaxErrorOffset(jsonText: string): number {
         skipWs();
         if (jsonText[i] !== ':') return false;
         i += 1;
-        if (!parseValue()) return false;
+        if (!parseValue(depth + 1)) return false;
         skipWs();
         if (jsonText[i] === ',') {
           i += 1;
@@ -302,7 +331,7 @@ function locateJsonSyntaxErrorOffset(jsonText: string): number {
         return true;
       }
       while (i < len) {
-        if (!parseValue()) return false;
+        if (!parseValue(depth + 1)) return false;
         skipWs();
         if (jsonText[i] === ',') {
           i += 1;
@@ -337,7 +366,7 @@ function locateJsonSyntaxErrorOffset(jsonText: string): number {
     return false;
   };
 
-  if (!parseValue()) return i;
+  if (!parseValue(0)) return i;
   skipWs();
   return i;
 }

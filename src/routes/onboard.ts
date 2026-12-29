@@ -34,11 +34,11 @@ import type {
 import {
   applyLegacyOnboardPolicyToPolicy,
   canonicalizePolicyJson,
+  CLIENT_PROFILE_RANK,
+  compileDeviceEnvAccess,
   DEVICE_POLICY_PRESETS,
   extractLegacyOnboardPolicy,
-  synthesizeInitialPolicyDocument,
 } from '../mesh/policy-compiler.ts';
-import { cloneDefaultTierMatrix } from '../mesh/policy.ts';
 import {
   getAttributedLivePeerSessionIds,
   type MeshReconciler,
@@ -693,6 +693,17 @@ export class OnboardRoutes {
         );
       }
 
+      // P0-3: Fail closed when active meshing policy is corrupted!
+      const initialLoadedPolicy = this.db.loadActiveCompiledPolicy();
+      if (!initialLoadedPolicy.ok) {
+        throw new CoreError(
+          'CONFLICT',
+          'policy_corrupted',
+          `Active meshing policy failed to compile (fail-closed): ${initialLoadedPolicy.error}`,
+          409,
+        );
+      }
+
       let device: DeviceRecord;
       if (existingDevice) {
         const fresh = this.db.getDeviceById(existingDevice.id);
@@ -788,7 +799,17 @@ export class OnboardRoutes {
           let envBecameIneligible: string | null = null;
 
           for (const ep of approvedEndpoints) {
-            // Pre-mint re-check of device revocation, freeze state, and host eligibility
+            // Pre-mint re-check of policy integrity, clientConsent, device revocation, freeze state, and host eligibility
+            const preLoadedPolicy = this.db.loadActiveCompiledPolicy();
+            if (!preLoadedPolicy.ok) {
+              await revokeMintedOnRace([...mintedForRollback, ...envMintedRollback]);
+              throw new CoreError(
+                'CONFLICT',
+                'policy_corrupted',
+                `Active meshing policy failed to compile (fail-closed): ${preLoadedPolicy.error}`,
+                409,
+              );
+            }
             const preDevice = this.db.getDeviceById(device.id);
             const preEnv = this.db.getEnvironmentById(env.id);
             if (
@@ -816,13 +837,32 @@ export class OnboardRoutes {
               break;
             }
 
+            // P0-2 / P0-3: Enforce compiled host clientConsent & H-16 caps on onboard.mint
+            const preMintTrace = compileDeviceEnvAccess({
+              policy: preLoadedPolicy.policy,
+              device: preDevice,
+              env: preEnv,
+              tagsByEnvId: this.db.getEnvironmentTagsMap(),
+              frozen: this.db.getReconcileFrozen(),
+              explicitEnvIds: new Set([preEnv.id]),
+              scopeProfileOverride: scopeProfile,
+            });
+            if (preMintTrace.desiredProfile === 'none') {
+              await revokeMintedOnRace(envMintedRollback);
+              envBecameIneligible = preMintTrace.skippedReason ?? 'host_client_consent_denied';
+              break;
+            }
+            const mintedProfile = preMintTrace.desiredProfile;
+            const envScopes = [...SCOPE_PROFILES[mintedProfile]];
+
             const pt = await this.t3Client.createPairingToken(controlUrl, auth, {
               label: device.label,
-              scopes,
+              scopes: envScopes,
             });
 
-            // Post-mint race check: if concurrent revocation/freeze/quarantine fired while
+            // Post-mint race check: if concurrent revocation/freeze/quarantine/policy-corruption/downgrade fired while
             // createPairingToken was in flight, revoke newly minted links and fail closed (409)!
+            const postLoadedPolicy = this.db.loadActiveCompiledPolicy();
             const postDevice = this.db.getDeviceById(device.id);
             const postEnv = this.db.getEnvironmentById(env.id);
             const postFrozen = this.db.getReconcileFrozen().deviceFanout;
@@ -831,13 +871,54 @@ export class OnboardRoutes {
               postEnv.status === 'quarantined' ||
               postEnv.status === 'decommissioning' ||
               postEnv.status === 'needs_reauth';
+            const postPolicyBlocked =
+              !postLoadedPolicy.ok ||
+              (postDevice &&
+                postEnv &&
+                (() => {
+                  const postTrace = compileDeviceEnvAccess({
+                    policy: postLoadedPolicy.policy,
+                    device: postDevice,
+                    env: postEnv,
+                    tagsByEnvId: this.db.getEnvironmentTagsMap(),
+                    frozen: this.db.getReconcileFrozen(),
+                    explicitEnvIds: new Set([postEnv.id]),
+                    scopeProfileOverride: scopeProfile,
+                  });
+                  return (
+                    postTrace.desiredProfile === 'none' ||
+                    CLIENT_PROFILE_RANK[postTrace.desiredProfile] < CLIENT_PROFILE_RANK[mintedProfile]
+                  );
+                })());
 
-            if (!postDevice || postDevice.revoked_at !== null || postFrozen || postEnvIneligible) {
+            if (
+              !postDevice ||
+              postDevice.revoked_at !== null ||
+              postFrozen ||
+              postEnvIneligible ||
+              postPolicyBlocked
+            ) {
               const currentItem = { env, controlUrl, pairingLinkId: pt.id };
-              if (!postDevice || postDevice.revoked_at !== null || postFrozen) {
+              if (!postDevice || postDevice.revoked_at !== null || postFrozen || !postLoadedPolicy.ok) {
                 await revokeMintedOnRace([...mintedForRollback, ...envMintedRollback, currentItem]);
               } else {
                 await revokeMintedOnRace([...envMintedRollback, currentItem]);
+              }
+              if (!postLoadedPolicy.ok) {
+                throw new CoreError(
+                  'CONFLICT',
+                  'policy_corrupted',
+                  `Active meshing policy became corrupted while minting: ${postLoadedPolicy.error}`,
+                  409,
+                );
+              }
+              if (postPolicyBlocked && postDevice && postDevice.revoked_at === null && !postFrozen && !postEnvIneligible) {
+                throw new CoreError(
+                  'CONFLICT',
+                  'host_link_denied_or_revoked',
+                  `Policy revoked or downgraded access to "${env.label}" while minting pairing token`,
+                  409,
+                );
               }
               throw new CoreError(
                 'CONFLICT',
@@ -2438,17 +2519,31 @@ export class OnboardRoutes {
       );
     }
 
-    const policy = this.db.getOnboardDefaultPolicy();
+    const loadedPolicy = this.db.loadActiveCompiledPolicy();
+    if (!loadedPolicy.ok) {
+      throw new CoreError(
+        'CONFLICT',
+        'policy_corrupted',
+        `Active meshing policy failed to compile (fail-closed): ${loadedPolicy.error}`,
+        409,
+      );
+    }
+    const policy = extractLegacyOnboardPolicy(loadedPolicy.policy);
+    const policyDevCfg = existingDevice
+      ? loadedPolicy.policy.devices[existingDevice.id.toLowerCase()]
+      : undefined;
     const surface: DeviceSurface =
       body['surface'] !== undefined || body['deviceClass'] !== undefined
         ? normalizeDeviceSurface(body['surface'] ?? body['deviceClass'])
         : existingDevice?.surface ?? 'mobile';
     const surfacePolicy = policy.surfaces[surface];
 
-    const scopeProfileRaw =
-      typeof body['scopeProfile'] === 'string' && body['scopeProfile'].trim()
-        ? body['scopeProfile'].trim()
-        : existingDevice?.default_profile ?? surfacePolicy.scopeProfile;
+    // P1-4: Read policy.devices[id].* ahead of stale devices.* columns when caller omits overrides!
+    const hasExplicitScopeProfile =
+      typeof body['scopeProfile'] === 'string' && body['scopeProfile'].trim().length > 0;
+    const scopeProfileRaw = hasExplicitScopeProfile
+      ? String(body['scopeProfile']).trim()
+      : policyDevCfg?.scopeProfile ?? existingDevice?.default_profile ?? surfacePolicy.scopeProfile;
     if (!VALID_PROFILES.has(scopeProfileRaw as ScopeProfile)) {
       throw new CoreError(
         'VALIDATION',
@@ -2466,7 +2561,8 @@ export class OnboardRoutes {
     const presetRaw =
       typeof body['policyPreset'] === 'string' && body['policyPreset'].trim()
         ? body['policyPreset'].trim()
-        : existingDevice?.policy_preset ??
+        : policyDevCfg?.preset ??
+          existingDevice?.policy_preset ??
           (explicitEnvIds && explicitEnvIds.length > 0 ? 'manual' : surfacePolicy.preset);
     if (!VALID_POLICY_PRESETS.has(presetRaw as DevicePolicyPreset)) {
       throw new CoreError(
@@ -2481,7 +2577,8 @@ export class OnboardRoutes {
     const fanoutRaw =
       typeof body['fanoutMode'] === 'string' && body['fanoutMode'].trim()
         ? body['fanoutMode'].trim()
-        : existingDevice?.fanout_mode ??
+        : policyDevCfg?.fanoutMode ??
+          existingDevice?.fanout_mode ??
           (policyPreset === 'manual' ? 'manual' : policy.fanoutMode);
     if (!VALID_FANOUT_MODES.has(fanoutRaw as FanoutMode)) {
       throw new CoreError(
@@ -2544,7 +2641,8 @@ export class OnboardRoutes {
     const rawDecisions = resolveDeviceFanoutTargets(this.db, {
       device: virtualDevice,
       explicitEnvIds,
-      scopeProfileOverride: scopeProfile,
+      ...(hasExplicitScopeProfile ? { scopeProfileOverride: scopeProfile } : {}),
+      compiledPolicyOverride: loadedPolicy.policy,
       envs: allEnvs,
     });
     const decisions = rawDecisions.map((d) => {
@@ -3083,7 +3181,44 @@ export class OnboardRoutes {
       );
     }
 
-    const scopes = [...SCOPE_PROFILES[session.scope_profile]];
+    // P0-3 & P0-2: Re-validate active compiled policy & host clientConsent pre-mint under withDeviceLock!
+    const preLoadedPolicy = this.db.loadActiveCompiledPolicy();
+    if (!preLoadedPolicy.ok) {
+      throw new CoreError(
+        'CONFLICT',
+        'policy_corrupted',
+        `Active meshing policy failed to compile (fail-closed): ${preLoadedPolicy.error}`,
+        409,
+      );
+    }
+    const preTrace = compileDeviceEnvAccess({
+      policy: preLoadedPolicy.policy,
+      device: preDevice,
+      env: preEnv,
+      tagsByEnvId: this.db.getEnvironmentTagsMap(),
+      frozen: this.db.getReconcileFrozen(),
+      explicitEnvIds: new Set([preEnv.id]),
+      scopeProfileOverride: preSession.scope_profile,
+    });
+    if (preTrace.desiredProfile === 'none') {
+      throw new CoreError(
+        'CONFLICT',
+        'host_link_denied_or_revoked',
+        `Policy denies device "${preDevice.label}" access to "${preEnv.label}" (${preTrace.skippedReason ?? 'denied'})`,
+        409,
+      );
+    }
+    if (preTrace.requiresApproval && preEnvLink?.approval_status !== 'approved') {
+      throw new CoreError(
+        'FORBIDDEN',
+        'host_pending_approval',
+        `Host "${preEnv.label}" requires owner approval before pairing`,
+        403,
+      );
+    }
+
+    const mintedProfile = preTrace.desiredProfile;
+    const scopes = [...SCOPE_PROFILES[mintedProfile]];
     const pairingLabel = targetEndpoint
       ? formatRoutePairingLabel(device, targetEndpoint, orderedEndpoints)
       : device.label;
@@ -3092,8 +3227,9 @@ export class OnboardRoutes {
       scopes,
     });
 
-    // Post-mint race check: if concurrent revocation/freeze/quarantine fired while createPairingToken was in flight,
-    // immediately revoke the newly minted pairing link best-effort and fail closed with 409!
+    // Post-mint race check: if concurrent revocation/freeze/quarantine/policy-corruption/downgrade fired while
+    // createPairingToken was in flight, immediately revoke the newly minted pairing link best-effort and fail closed!
+    const postLoadedPolicy = this.db.loadActiveCompiledPolicy();
     const postSession = this.db.getOnboardSessionById(session.id);
     const postDevice = this.db.getDeviceById(device.id);
     const postEnv = this.db.getEnvironmentById(env.id);
@@ -3117,8 +3253,37 @@ export class OnboardRoutes {
           postEnvLink.state === 'REMOVED')) ||
       (postRouteLink !== null &&
         (postRouteLink.state === 'REVOKED' || postRouteLink.state === 'REMOVED'));
+    let postPolicyCorrupt = !postLoadedPolicy.ok;
+    let postPolicyDenied = false;
+    let postApprovalNeeded = false;
+    if (postLoadedPolicy.ok && postDevice && postEnv) {
+      const postTrace = compileDeviceEnvAccess({
+        policy: postLoadedPolicy.policy,
+        device: postDevice,
+        env: postEnv,
+        tagsByEnvId: this.db.getEnvironmentTagsMap(),
+        frozen: this.db.getReconcileFrozen(),
+        explicitEnvIds: new Set([postEnv.id]),
+        scopeProfileOverride: postSession?.scope_profile ?? session.scope_profile,
+      });
+      if (
+        postTrace.desiredProfile === 'none' ||
+        CLIENT_PROFILE_RANK[postTrace.desiredProfile] < CLIENT_PROFILE_RANK[mintedProfile]
+      ) {
+        postPolicyDenied = true;
+      } else if (postTrace.requiresApproval && postEnvLink?.approval_status !== 'approved') {
+        postApprovalNeeded = true;
+      }
+    }
 
-    if (postRevokedOrFrozen || postEnvIneligible || postLinkRevoked) {
+    if (
+      postRevokedOrFrozen ||
+      postEnvIneligible ||
+      postLinkRevoked ||
+      postPolicyCorrupt ||
+      postPolicyDenied ||
+      postApprovalNeeded
+    ) {
       try {
         await this.t3Client.revokePairingLink(controlUrl, auth, pt.id);
       } catch {
@@ -3133,13 +3298,29 @@ export class OnboardRoutes {
           createdBy: `race-abort:${actorId}`,
         });
       }
-      if (!postRevokedOrFrozen && postLinkRevoked) {
+      if (postPolicyCorrupt) {
+        throw new CoreError(
+          'CONFLICT',
+          'policy_corrupted',
+          `Active meshing policy became corrupted while minting pairing token`,
+          409,
+        );
+      }
+      if (!postRevokedOrFrozen && postApprovalNeeded) {
+        throw new CoreError(
+          'FORBIDDEN',
+          'host_pending_approval',
+          `Host "${env.label}" now requires owner approval`,
+          403,
+        );
+      }
+      if (!postRevokedOrFrozen && (postLinkRevoked || postPolicyDenied)) {
         throw new CoreError(
           'CONFLICT',
           postRouteLink && (postRouteLink.state === 'REVOKED' || postRouteLink.state === 'REMOVED')
             ? 'route_link_revoked'
             : 'host_link_denied_or_revoked',
-          `Route or host link on "${env.label}" was revoked while minting pairing token`,
+          `Route or host link on "${env.label}" was revoked or downgraded while minting pairing token`,
           409,
         );
       }
@@ -3287,6 +3468,17 @@ export class OnboardRoutes {
         );
       }
 
+      // P0-3: Fail closed before claiming any host if active DB policy is corrupted!
+      const claimPolicyCheck = this.db.loadActiveCompiledPolicy();
+      if (!claimPolicyCheck.ok) {
+        throw new CoreError(
+          'CONFLICT',
+          'policy_corrupted',
+          `Active meshing policy failed to compile (fail-closed): ${claimPolicyCheck.error}`,
+          409,
+        );
+      }
+
       const hostRows = this.db.listOnboardSessionHosts(freshSession.id);
       const sessionEnvs = hostRows
         .map((r) => this.db.getEnvironmentById(r.env_id))
@@ -3353,7 +3545,10 @@ export class OnboardRoutes {
           });
           minted.push(res);
         } catch (err) {
-          if (err instanceof CoreError && err.code === 'session_or_device_revoked') {
+          if (
+            err instanceof CoreError &&
+            (err.code === 'session_or_device_revoked' || err.code === 'policy_corrupted')
+          ) {
             throw err;
           }
           failed.push({
@@ -3701,21 +3896,35 @@ export class OnboardRoutes {
     const candidate =
       body['policy'] && typeof body['policy'] === 'object' ? body['policy'] : body;
     const validated = validateOnboardDefaultPolicy(candidate);
+    const expectedEtag =
+      typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim().length > 0
+        ? body['expectedEtag'].trim()
+        : typeof body['ifMatch'] === 'string' && body['ifMatch'].trim().length > 0
+          ? body['ifMatch'].trim()
+          : null;
     const rev = this.db.transaction(() => {
-      this.db.setOnboardDefaultPolicy(validated);
+      // P1-5: Fail closed on corrupted active policy instead of silently wiping nodes/devices/grants/denies!
       const loaded = this.db.loadActiveCompiledPolicy();
-      const baseDoc = loaded.ok
-        ? loaded.policy
-        : synthesizeInitialPolicyDocument(cloneDefaultTierMatrix(), validated);
-      const nextDoc = applyLegacyOnboardPolicyToPolicy(baseDoc, validated);
+      if (!loaded.ok) {
+        throw new CoreError(
+          'CONFLICT',
+          'policy_corrupted',
+          `Cannot update onboarding policy while active policy is corrupted: ${loaded.error}`,
+          409,
+        );
+      }
+      const nextDoc = applyLegacyOnboardPolicyToPolicy(loaded.policy, validated);
       const canonicalJson = canonicalizePolicyJson(nextDoc);
       const rawSource = `${JSON.stringify(nextDoc, null, 2)}\n`;
-      return this.db.commitPolicyRevision({
+      const created = this.db.commitPolicyRevision({
         rawSource,
         canonicalJson,
         summary: `Legacy onboard.policy.set (fanoutMode=${validated.fanoutMode})`,
         createdBy: actor.id,
+        expectedEtag,
       });
+      this.db.setOnboardDefaultPolicy(validated);
+      return created;
     });
     this.audit.record({
       actor: actor.id,

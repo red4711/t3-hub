@@ -18,14 +18,12 @@ import {
   parseAndValidatePolicySource,
   PolicyValidationError,
   previewPolicyDocument,
-  synthesizeInitialPolicyDocument,
   validateAndNormalizePolicyObject,
   validateEnvTagsList,
   type MeshPolicyDocument,
 } from '../mesh/policy-compiler.ts';
 import {
   ACCESS_RANK,
-  cloneDefaultTierMatrix,
   getEffectiveTierMatrix,
   isValidPeerAccessLevel,
   TIER_MATRIX_SETTING_KEY,
@@ -130,6 +128,7 @@ export interface MeshRoutesDeps {
   db: HubDatabase;
   audit: AuditLogger;
   reconciler: MeshReconciler;
+  withDeviceLock?: <T>(deviceId: string, fn: () => Promise<T>) => Promise<T>;
   nowFn?: () => number;
 }
 
@@ -137,12 +136,14 @@ export class MeshRoutes {
   private readonly db: HubDatabase;
   private readonly audit: AuditLogger;
   private readonly reconciler: MeshReconciler;
+  private readonly withDeviceLockFn?: <T>(deviceId: string, fn: () => Promise<T>) => Promise<T>;
   private readonly nowFn: () => number;
 
   constructor(deps: MeshRoutesDeps) {
     this.db = deps.db;
     this.audit = deps.audit;
     this.reconciler = deps.reconciler;
+    this.withDeviceLockFn = deps.withDeviceLock;
     this.nowFn = deps.nowFn ?? (() => Date.now());
   }
 
@@ -533,7 +534,7 @@ export class MeshRoutes {
       },
     });
 
-    if (body['reconcileNow'] === true) {
+    if (body['reconcileNow'] === true || approveUpgrades) {
       void this.reconciler
         .reconcileNow({ actor: actor.id, approveUpgrades })
         .catch(() => {});
@@ -686,6 +687,13 @@ export class MeshRoutes {
         effects,
       },
     });
+
+    // P1-6: Propagate approveUpgrades to Axis 1 peer-link reconciliation on rollback
+    if (body['reconcileNow'] !== false) {
+      void this.reconciler
+        .reconcileNow({ actor: actor.id, approveUpgrades })
+        .catch(() => {});
+    }
 
     return {
       revision: rev.revision,
@@ -953,10 +961,13 @@ export class MeshRoutes {
 
     const rawSource = `${JSON.stringify(validated.canonical, null, 2)}\n`;
     const approveUpgrades = body['approveUpgrades'] === true;
+    // P1-3: Honor both expectedEtag and HTTP If-Match header (forwarded as ifMatch)
     const expectedEtag =
-      typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim()
+      typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim().length > 0
         ? body['expectedEtag'].trim()
-        : null;
+        : typeof body['ifMatch'] === 'string' && body['ifMatch'].trim().length > 0
+          ? body['ifMatch'].trim()
+          : null;
 
     const rev = this.db.transaction(() => {
       const created = this.db.commitPolicyRevision({
@@ -1070,38 +1081,48 @@ export class MeshRoutes {
 
     const rawSource = `${JSON.stringify(validated.canonical, null, 2)}\n`;
     const approveUpgrades = body['approveUpgrades'] === true;
+    // P1-3: Honor both expectedEtag and HTTP If-Match header (forwarded as ifMatch)
     const expectedEtag =
-      typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim()
+      typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim().length > 0
         ? body['expectedEtag'].trim()
-        : null;
+        : typeof body['ifMatch'] === 'string' && body['ifMatch'].trim().length > 0
+          ? body['ifMatch'].trim()
+          : null;
 
     const devPolicy = validated.canonical.devices[devKey];
-    const rev = this.db.transaction(() => {
-      const created = this.db.commitPolicyRevision({
-        rawSource,
-        canonicalJson: validated.canonicalJson,
-        schemaVersion: 1,
-        summary: `Update device policy for ${device.label}`,
-        createdBy: actor.id,
-        expectedEtag,
-        nowIso: new Date(this.nowFn()).toISOString(),
-      });
-      this.syncLegacySettingsFromPolicy(validated.canonical);
-      // Mirror preset/fanout/profile on devices row when explicitly updated (never touching revoked_at!)
-      if (devPolicy && device.revoked_at === null) {
-        this.db.upsertDevice({
-          id: device.id,
-          label: device.label,
-          surface: device.surface,
-          defaultProfile: devPolicy.scopeProfile ?? device.default_profile,
-          policyPreset: devPolicy.preset ?? device.policy_preset,
-          fanoutMode: devPolicy.fanoutMode ?? device.fanout_mode,
+    const runCommitAndEffects = async () => {
+      const rev = this.db.transaction(() => {
+        const created = this.db.commitPolicyRevision({
+          rawSource,
+          canonicalJson: validated.canonicalJson,
+          schemaVersion: 1,
+          summary: `Update device policy for ${device.label}`,
+          createdBy: actor.id,
+          expectedEtag,
+          nowIso: new Date(this.nowFn()).toISOString(),
         });
-      }
-      return created;
-    });
+        this.syncLegacySettingsFromPolicy(validated.canonical);
+        // P2-7: Mirror preset/fanout/profile on devices row under device lock (never touching revoked_at!)
+        const latestDev = this.db.getDeviceById(device.id);
+        if (devPolicy && latestDev && latestDev.revoked_at === null) {
+          this.db.upsertDevice({
+            id: latestDev.id,
+            label: latestDev.label,
+            surface: latestDev.surface,
+            defaultProfile: devPolicy.scopeProfile ?? latestDev.default_profile,
+            policyPreset: devPolicy.preset ?? latestDev.policy_preset,
+            fanoutMode: devPolicy.fanoutMode ?? latestDev.fanout_mode,
+          });
+        }
+        return created;
+      });
+      const effects = await this.applyPolicyEffects(validated.canonical, actor.id, approveUpgrades);
+      return { rev, effects };
+    };
 
-    const effects = await this.applyPolicyEffects(validated.canonical, actor.id, approveUpgrades);
+    const { rev, effects } = this.withDeviceLockFn
+      ? await this.withDeviceLockFn(device.id, runCommitAndEffects)
+      : await runCommitAndEffects();
 
     this.audit.record({
       actor: actor.id,
@@ -1160,6 +1181,16 @@ export class MeshRoutes {
       : 'none';
 
     const overrideSource: MeshEdgeOverrideSource = isOwnerActor(actor) ? 'owner' : 'agent';
+    const existingPolicy = this.db.getMeshEdgePolicy(sourceEnvId, targetEnvId);
+    const existingActive = isEdgeOverrideUnexpired(existingPolicy, this.nowFn());
+    const existingSource = existingActive ? getEdgeOverrideSource(existingPolicy) : null;
+    const existingEffective: PeerAccessLevel = existingActive
+      ? existingSource === 'owner'
+        ? existingPolicy!.access_override!
+        : ACCESS_RANK[compiledBaseline] <= ACCESS_RANK[existingPolicy!.access_override!]
+          ? compiledBaseline
+          : existingPolicy!.access_override!
+      : compiledBaseline;
 
     if (rawOverride === null || rawOverride === undefined || rawOverride === '') {
       const expiryCheck = validateOverrideExpiryInput({
@@ -1174,15 +1205,6 @@ export class MeshRoutes {
       if (actor.kind === 'agent-token') {
         const isSourceNonTailnet =
           source.transport_class !== 'tailnet' && source.transport_class !== 'loopback-test';
-        const existingPolicy = this.db.getMeshEdgePolicy(sourceEnvId, targetEnvId);
-        const existingActive = isEdgeOverrideUnexpired(existingPolicy, this.nowFn());
-        const existingEffective: PeerAccessLevel = existingActive
-          ? getEdgeOverrideSource(existingPolicy) === 'owner'
-            ? existingPolicy!.access_override!
-            : ACCESS_RANK[compiledBaseline] <= ACCESS_RANK[existingPolicy!.access_override!]
-              ? compiledBaseline
-              : existingPolicy!.access_override!
-          : compiledBaseline;
         const wouldUpgrade = ACCESS_RANK[compiledBaseline] > ACCESS_RANK[existingEffective];
         if (isSourceNonTailnet || target.trust_tier === 'core' || wouldUpgrade) {
           this.audit.record({
@@ -1282,7 +1304,17 @@ export class MeshRoutes {
         );
       }
 
-      if (ACCESS_RANK[rawOverride] > ACCESS_RANK[compiledBaseline]) {
+      // P0-4: Agent tokens may NEVER raise effective access above compiledBaseline OR above
+      // an existing restrictive override (worker_token / owner / agent), nor replace an active
+      // owner/worker_token cap at the same rank (must strictly downgrade if overwriting non-agent cap).
+      const exceedsBaseline = ACCESS_RANK[rawOverride] > ACCESS_RANK[compiledBaseline];
+      const exceedsExisting = ACCESS_RANK[rawOverride] > ACCESS_RANK[existingEffective];
+      const overwritesNonAgentAtSameRank =
+        existingActive &&
+        (existingSource === 'owner' || existingSource === 'worker_token') &&
+        ACCESS_RANK[rawOverride] >= ACCESS_RANK[existingEffective];
+
+      if (exceedsBaseline || exceedsExisting || overwritesNonAgentAtSameRank) {
         this.audit.record({
           actor: actor.id,
           action: 'mesh.edge_override_set',
@@ -1291,13 +1323,15 @@ export class MeshRoutes {
           detail: {
             reason: 'agent_upgrade_override_forbidden',
             compiledBaseline,
+            existingEffective,
+            existingSource,
             requestedOverride: rawOverride,
           },
         });
         throw new CoreError(
           'FORBIDDEN',
           'agent_upgrade_override_forbidden',
-          `Agent tokens may only set downgrade overrides (requested "${rawOverride}" exceeds compiled policy "${compiledBaseline}")`,
+          `Agent tokens may only set downgrade overrides (requested "${rawOverride}" cannot exceed compiled "${compiledBaseline}" or existing "${existingEffective}")`,
           403,
         );
       }
@@ -1461,22 +1495,36 @@ export class MeshRoutes {
 
     if (plan.tierMatrix !== null) {
       updatedTierMatrix = plan.tierMatrix;
+      const expectedEtag =
+        typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim().length > 0
+          ? body['expectedEtag'].trim()
+          : typeof body['ifMatch'] === 'string' && body['ifMatch'].trim().length > 0
+            ? body['ifMatch'].trim()
+            : null;
       const rev = this.db.transaction(() => {
-        this.db.setSetting(TIER_MATRIX_SETTING_KEY, updatedTierMatrix);
+        // P1-5: Fail closed on corrupted active policy instead of wiping custom nodes/devices/grants/denies!
         const loaded = this.db.loadActiveCompiledPolicy();
-        const baseDoc = loaded.ok
-          ? loaded.policy
-          : synthesizeInitialPolicyDocument(cloneDefaultTierMatrix(), this.db.getOnboardDefaultPolicy());
-        const nextDoc = applyLegacyTierMatrixToPolicy(baseDoc, updatedTierMatrix);
+        if (!loaded.ok) {
+          throw new CoreError(
+            'CONFLICT',
+            'policy_corrupted',
+            `Cannot update mesh tierMatrix while active policy is corrupted: ${loaded.error}`,
+            409,
+          );
+        }
+        const nextDoc = applyLegacyTierMatrixToPolicy(loaded.policy, updatedTierMatrix);
         const canonicalJson = canonicalizePolicyJson(nextDoc);
         const rawSource = `${JSON.stringify(nextDoc, null, 2)}\n`;
-        return this.db.commitPolicyRevision({
+        const created = this.db.commitPolicyRevision({
           rawSource,
           canonicalJson,
           summary: 'Legacy mesh.policy.set (tierMatrix update)',
           createdBy: actor.id,
+          expectedEtag,
           nowIso: new Date(this.nowFn()).toISOString(),
         });
+        this.db.setSetting(TIER_MATRIX_SETTING_KEY, updatedTierMatrix);
+        return created;
       });
       committedRevision = rev.revision;
       committedEtag = rev.etag;

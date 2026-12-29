@@ -2310,7 +2310,13 @@ export class HubServer {
     }
 
     if (method === 'POST' && pathname === '/hub/api/v1/mesh/policy') {
-      await runOp('mesh.policy.set', await mergeBody());
+      const ifMatchHeader = typeof req.headers['if-match'] === 'string'
+        ? req.headers['if-match'].trim().replace(/^W\//i, '').replace(/^"|"$/g, '')
+        : undefined;
+      await runOp(
+        'mesh.policy.set',
+        await mergeBody(ifMatchHeader ? { ifMatch: ifMatchHeader } : {}),
+      );
       return;
     }
 
@@ -2343,7 +2349,13 @@ export class HubServer {
     }
 
     if (method === 'PUT' && pathname === '/hub/api/v1/onboard/policy') {
-      await runOp('onboard.policy.set', await mergeBody());
+      const ifMatchHeader = typeof req.headers['if-match'] === 'string'
+        ? req.headers['if-match'].trim().replace(/^W\//i, '').replace(/^"|"$/g, '')
+        : undefined;
+      await runOp(
+        'onboard.policy.set',
+        await mergeBody(ifMatchHeader ? { ifMatch: ifMatchHeader } : {}),
+      );
       return;
     }
 

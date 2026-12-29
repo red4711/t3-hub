@@ -109,7 +109,7 @@ function seedEnv(
     primaryUrl: opts.primaryUrl ?? `https://${opts.label}.example.ts.net`,
     transportClass: 'tailnet',
     tailscaleStableId: `node-${opts.id}`,
-    serverVersion: '0.1.18',
+    serverVersion: '0.1.17',
     orchestrationProto: 2,
     alwaysOn: true,
     lifecycle: opts.lifecycle ?? 'persistent',
@@ -117,7 +117,7 @@ function seedEnv(
     meshEnabled: opts.meshEnabled ?? true,
     status: opts.status ?? 'active',
     quarantineReason: opts.quarantineReason ?? null,
-    activatedByKind: opts.activatedByKind ?? 'owner',
+    activatedByKind: opts.activatedByKind !== undefined ? opts.activatedByKind : 'owner',
     dpopThumbprint: `jkt-${opts.id}`,
     dpopSessionId: `hub-sid-${opts.id}`,
     dpopPrivateJwk: opts.privateJwk ?? cachedTestJwk ?? { kty: 'EC', crv: 'P-256', x: 'a', y: 'b', d: 'c' },
@@ -603,7 +603,12 @@ describe('Meshing Policy v1A: HuJSON Parser, Compiler Matrix, Security Invariant
       }),
     } as unknown as T3Client;
 
-    const server = new HubServer({ config, whois, t3Client: mockT3 });
+    const server = new HubServer({
+      config,
+      whois,
+      t3Client: mockT3,
+      dnsLookup: async () => [{ address: '100.64.93.99', family: 4 }],
+    });
     try {
       await server.listenUnix(config.socketPath);
       await server.listenAdminUnix(adminSock);
@@ -990,6 +995,7 @@ describe('Meshing Policy v1A: HuJSON Parser, Compiler Matrix, Security Invariant
         assert.ok(toolNames.has(expected), `Expected MCP tool "${expected}" to be exposed`);
       }
       for (const forbidden of [
+        'mesh_policy_set',
         'mesh_policy_apply',
         'mesh_policy_rollback',
         'env_tags_set',
@@ -1044,6 +1050,592 @@ describe('Meshing Policy v1A: HuJSON Parser, Compiler Matrix, Security Invariant
       assert.ok(htmlSrc.includes('id="mesh-policy-preview-wrap"'));
       assert.ok(htmlSrc.includes('id="mesh-policy-corrupt-banner"'));
       assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(jsSrc), false);
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('6. Adversarial P0 regressions (P0-1 lockdown non-resurrection on downgrade, P0-2 /claim & /mint-host clientConsent cap, P0-3 fail-closed on corrupted policy, P0-4 agent-token overwrite block)', async () => {
+    const tmpDir = makeTempDir('t3-hub-policy-p0-reg-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const config = makeTestConfig(tmpDir, { serveUi: false, allowLoopbackForTests: true });
+    const ownerIp = '100.64.93.10';
+    const agentIp = '100.64.93.20';
+
+    const whois = makeMockWhoIs({
+      [ownerIp]: {
+        peerIp: ownerIp,
+        nodeStableId: 'owner-p0-1',
+        nodeName: 'owner-p0.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+      [agentIp]: {
+        peerIp: agentIp,
+        nodeStableId: 'agent-p0-1',
+        nodeName: 'agent-p0.example.ts.net',
+        nodeTags: ['tag:t3-agent'],
+        userLogin: '',
+        capMap: {},
+      },
+    });
+
+    const mintedPairingCalls: Array<{ url: string; purpose?: string; access?: string; scopes?: string[] }> = [];
+    const peerLinksByUrl = new Map<string, Array<{ environmentId: string; access: string; urls: string[] }>>();
+    const clientSessionsByUrl = new Map<string, Array<Record<string, unknown>>>();
+    const unlinkPeerCalls: Array<{ url: string; environmentId: string }> = [];
+
+    const mockT3 = {
+      probeWellKnown: async (url: string) => {
+        const label = new URL(url).hostname.split('.')[0] ?? 'mock';
+        const envIdMap: Record<string, string> = {
+          'core-p0': 't3-env-core-p0',
+          'ws-p0': 't3-env-ws-p0',
+          'wrk-p0': 't3-env-wrk-p0',
+        };
+        return {
+          environmentId: envIdMap[label] ?? `t3-${label}`,
+          label,
+          serverVersion: '0.1.17',
+          orchestrationProtocolVersion: 2,
+          capabilities: {},
+        };
+      },
+      createPairingToken: async (
+        url: string,
+        _auth: unknown,
+        opts: { purpose?: string; access?: string; scopes?: string[]; label?: string },
+      ) => {
+        mintedPairingCalls.push({
+          url,
+          purpose: opts.purpose,
+          access: opts.access,
+          scopes: opts.scopes,
+        });
+        return {
+          id: `pl-${mintedPairingCalls.length}`,
+          credential: `t3p_cred_${mintedPairingCalls.length}`,
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        };
+      },
+      getAuthAccessSnapshot: async (url: string) => ({
+        clientSessions: clientSessionsByUrl.get(url) ?? [],
+        pairingLinks: [],
+        connectDevices: [],
+      }),
+      revokeClientSession: async (url: string, _auth: unknown, sid: string) => {
+        const list = clientSessionsByUrl.get(url) ?? [];
+        clientSessionsByUrl.set(
+          url,
+          list.filter((s) => s['sessionId'] !== sid),
+        );
+        return { revoked: true };
+      },
+      revokePairingLink: async () => ({ revoked: true }),
+      openRpcSession: async (url: string) => ({
+        getSettings: async () => ({ linkedEnvironmentsEnabled: true }),
+        updateSettings: async () => ({}),
+        listPeerLinks: async () => ({ links: peerLinksByUrl.get(url) ?? [] }),
+        linkPeer: async () => ({ linked: true }),
+        unlinkPeer: async (environmentId: string) => {
+          unlinkPeerCalls.push({ url, environmentId });
+          peerLinksByUrl.set(
+            url,
+            (peerLinksByUrl.get(url) ?? []).filter((l) => l.environmentId !== environmentId),
+          );
+          return { removed: true, endedThere: false };
+        },
+        getAuthAccessSnapshot: async () => ({
+          clientSessions: clientSessionsByUrl.get(url) ?? [],
+          pairingLinks: [],
+          connectDevices: [],
+        }),
+        close: () => {},
+      }),
+    } as unknown as T3Client;
+
+    const server = new HubServer({
+      config,
+      whois,
+      t3Client: mockT3,
+      dnsLookup: async () => [{ address: '100.64.93.99', family: 4 }],
+    });
+    try {
+      await server.listenUnix(config.socketPath);
+      await server.listenAdminUnix(adminSock);
+      await getTestDpopJwk();
+
+      const envCore = seedEnv(server.db, {
+        id: 'env-core-p0',
+        label: 'core-p0',
+        trustTier: 'core',
+        primaryUrl: 'https://core-p0.example.ts.net',
+      });
+      const envWs = seedEnv(server.db, {
+        id: 'env-ws-p0',
+        label: 'ws-p0',
+        trustTier: 'workstation',
+        primaryUrl: 'https://ws-p0.example.ts.net',
+      });
+      const envWrk = seedEnv(server.db, {
+        id: 'env-wrk-p0',
+        label: 'wrk-p0',
+        trustTier: 'worker',
+        primaryUrl: 'https://wrk-p0.example.ts.net',
+      });
+
+      // ---- P0-1: session.lockdown({ includePeerLinks: true }) MUST NOT be resurrected by policy downgrade while peerLinksFrozen === true ----
+      peerLinksByUrl.set(envCore.primary_url, [
+        { environmentId: envWs.environment_id, access: 'full-access', urls: [envWs.primary_url] },
+      ]);
+      clientSessionsByUrl.set(envWs.primary_url, [
+        { sessionId: 'peer-sid-p01', subject: 'mcp-client', client: { label: 'Link · core-p0' } },
+      ]);
+      server.db.upsertIssuedSession({
+        envId: envWs.id,
+        sessionId: 'peer-sid-p01',
+        kind: 'peer-link',
+        sourceEnvId: envCore.id,
+      });
+      server.db.upsertMeshEdgeState({
+        sourceEnvId: envCore.id,
+        targetEnvId: envWs.id,
+        desiredAccess: 'full-access',
+        observedAccess: 'full-access',
+        targetSessionId: 'peer-sid-p01',
+        state: 'CONVERGED',
+      });
+
+      const lockRes = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/lockdown',
+        body: { dryRun: false, includePeerLinks: true },
+      });
+      assert.equal(lockRes.status, 200);
+      assert.equal(server.db.getReconcileFrozen().peerLinks, true);
+      assert.equal((clientSessionsByUrl.get(envWs.primary_url) ?? []).length, 0);
+
+      // Downgrade core -> workstation to read-only while peerLinksFrozen === true
+      const pol1 = await unixRequest(adminSock, { path: '/hub/api/v1/mesh/policy' });
+      const doc1 = pol1.json?.['canonical'] as MeshPolicyDocument;
+      doc1.defaults.environment.tierMatrix.core.workstation = 'read-only';
+      const applyDown = await unixRequest(adminSock, {
+        method: 'PUT',
+        path: '/hub/api/v1/mesh/policy',
+        body: {
+          rawSource: JSON.stringify(doc1, null, 2),
+          expectedEtag: String(pol1.json?.['etag']),
+          summary: 'downgrade core->ws during freeze',
+        },
+      });
+      assert.equal(applyDown.status, 200);
+
+      const peerCallsBefore = mintedPairingCalls.filter((c) => c.purpose === 'peer-link').length;
+      await server.reconciler.reconcileNow({ actor: 'test-p01' });
+      const peerCallsAfter = mintedPairingCalls.filter((c) => c.purpose === 'peer-link').length;
+      assert.equal(
+        peerCallsAfter,
+        peerCallsBefore,
+        'P0-1: Reconciler MUST NOT mint a new peer-link pairing token while peerLinksFrozen === true after lockdown',
+      );
+      assert.ok(
+        unlinkPeerCalls.some((u) => u.url === envCore.primary_url && u.environmentId === envWs.environment_id),
+        'P0-1: Reconciler MUST unlink stale peer link on Source A when Target B session was revoked',
+      );
+
+      // Unfreeze for subsequent probes
+      server.db.setReconcileFrozen({ deviceFanout: false, peerLinks: false, frozenAt: null, frozenBy: null });
+
+      // ---- P0-2: /claim & /mint-host MUST mint compiled clientConsent-capped profile, NOT raw session.scope_profile ----
+      const pol2 = await unixRequest(adminSock, { path: '/hub/api/v1/mesh/policy' });
+      const doc2 = pol2.json?.['canonical'] as MeshPolicyDocument;
+      doc2.nodes[envWs.id] = {
+        clientConsent: { allowClients: true, defaultMaxProfile: 'read-only' },
+      };
+      const applyCap = await unixRequest(adminSock, {
+        method: 'PUT',
+        path: '/hub/api/v1/mesh/policy',
+        body: {
+          rawSource: JSON.stringify(doc2, null, 2),
+          expectedEtag: String(pol2.json?.['etag']),
+          summary: 'cap ws-p0 clientConsent to read-only',
+        },
+      });
+      assert.equal(applyCap.status, 200);
+
+      const createSess = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/sessions',
+        body: {
+          label: 'Capped Laptop',
+          surface: 'desktop',
+          scopeProfile: 'full',
+          policyPreset: 'manual',
+          environmentIds: [envWs.id],
+        },
+      });
+      assert.equal(createSess.status, 201);
+      const sessId = String(createSess.json?.['sessionId']);
+      const enrollUrl = String(createSess.json?.['enrollUrl']);
+      const sessTicket = decodeURIComponent(enrollUrl.split('#t=')[1] ?? '');
+
+      mintedPairingCalls.length = 0;
+      const claimRes = await unixRequest(config.socketPath, {
+        method: 'POST',
+        path: `/hub/api/v1/onboard/sessions/${sessId}/claim`,
+        headers: {
+          'x-forwarded-for': ownerIp,
+          'x-t3-hub-enroll-ticket': sessTicket,
+          origin: config.origin,
+          'sec-fetch-site': 'same-origin',
+        },
+        body: {},
+      });
+      assert.equal(claimRes.status, 200);
+      assert.equal(mintedPairingCalls.length, 1);
+      assert.equal(
+        mintedPairingCalls[0]!.scopes?.includes('settings:write'),
+        false,
+        'P0-2: /claim MUST NOT mint full host-admin scopes when clientConsent caps host to read-only',
+      );
+      assert.equal(
+        mintedPairingCalls[0]!.scopes?.includes('filesystem:write'),
+        false,
+        'P0-2: /claim MUST cap scopes to read-only',
+      );
+
+      // Direct onboard.mint MUST also enforce clientConsent cap (not raw requested scopeProfile)
+      mintedPairingCalls.length = 0;
+      const directMintCapped = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/mint',
+        body: { deviceName: 'Direct Cap Test', surface: 'desktop', scopeProfile: 'full', environmentIds: [envWs.id] },
+      });
+      assert.equal(directMintCapped.status, 200);
+      assert.equal(mintedPairingCalls.length, 1);
+      assert.equal(
+        mintedPairingCalls[0]!.scopes?.includes('settings:write'),
+        false,
+        'P0-2: onboard.mint MUST also cap scopes to compiled clientConsent',
+      );
+
+      // ---- P0-3: /claim, /mint-host, and onboard.mint MUST fail closed (409 policy_corrupted) when active DB policy is corrupted ----
+      const activeRevNum = server.db.getActivePolicyRevisionNumber()!;
+      const savedCanonical = server.db.getPolicyRevision(activeRevNum)!.canonical_json;
+      server.db.db
+        .prepare("UPDATE mesh_policy_revisions SET canonical_json = '{corrupt' WHERE revision = ?")
+        .run(activeRevNum);
+
+      mintedPairingCalls.length = 0;
+      const mintHostCorrupt = await unixRequest(config.socketPath, {
+        method: 'POST',
+        path: `/hub/api/v1/onboard/sessions/${sessId}/mint-host`,
+        headers: {
+          'x-forwarded-for': ownerIp,
+          'x-t3-hub-enroll-ticket': sessTicket,
+          origin: config.origin,
+          'sec-fetch-site': 'same-origin',
+        },
+        body: { envId: envWs.id },
+      });
+      assert.equal(mintHostCorrupt.status, 409);
+      assert.equal(mintHostCorrupt.json?.['error'], 'policy_corrupted');
+
+      const claimCorrupt = await unixRequest(config.socketPath, {
+        method: 'POST',
+        path: `/hub/api/v1/onboard/sessions/${sessId}/claim`,
+        headers: {
+          'x-forwarded-for': ownerIp,
+          'x-t3-hub-enroll-ticket': sessTicket,
+          origin: config.origin,
+          'sec-fetch-site': 'same-origin',
+        },
+        body: {},
+      });
+      assert.equal(claimCorrupt.status, 409);
+      assert.equal(claimCorrupt.json?.['error'], 'policy_corrupted');
+
+      const directMintCorrupt = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/mint',
+        body: { deviceName: 'Corrupt Test', surface: 'desktop', scopeProfile: 'operate', environmentIds: [envWs.id] },
+      });
+      assert.equal(directMintCorrupt.status, 409);
+      assert.equal(directMintCorrupt.json?.['error'], 'policy_corrupted');
+      assert.equal(mintedPairingCalls.length, 0, 'P0-3: ZERO pairing tokens may be minted while policy is corrupted');
+
+      // Restore valid canonical JSON
+      server.db.db
+        .prepare('UPDATE mesh_policy_revisions SET canonical_json = ? WHERE revision = ?')
+        .run(savedCanonical, activeRevNum);
+
+      // ---- P0-4: planEdgeOverride MUST block agent-token set from overwriting restrictive worker_token / owner caps up to compiledBaseline ----
+      const agentTok = server.core.agentTokens.mintToken(
+        { kind: 'local-admin', id: 'local-admin' },
+        {
+          label: 'agent-p04',
+          bindingType: 'stable_id',
+          bindingValue: 'agent-p0-1',
+          scopes: ['read', 'mesh:operate'],
+        },
+      );
+      const agentHeaders = {
+        'x-forwarded-for': agentIp,
+        authorization: `Bearer ${agentTok.token}`,
+      };
+
+      // Compiled ws-p0 -> wrk-p0 is 'auto'; bake restrictive worker_token override = 'none'
+      server.db.upsertMeshEdgePolicy({
+        sourceEnvId: envWs.id,
+        targetEnvId: envWrk.id,
+        accessOverride: 'none',
+        approvedBy: 'worker-token:wt-p04',
+        overrideSource: 'worker_token',
+      });
+      const agentOverwriteWrk = await unixRequest(config.socketPath, {
+        method: 'PATCH',
+        path: `/hub/api/v1/mesh/edges/${envWs.id}/${envWrk.id}`,
+        headers: agentHeaders,
+        body: { accessOverride: 'auto' },
+      });
+      assert.equal(agentOverwriteWrk.status, 403);
+      assert.equal(agentOverwriteWrk.json?.['error'], 'agent_upgrade_override_forbidden');
+
+      // Owner restrictive override = 'read-only': agent CANNOT overwrite at 'auto' OR at same-rank 'read-only',
+      // CAN only strictly downgrade to 'none'!
+      server.db.upsertMeshEdgePolicy({
+        sourceEnvId: envWs.id,
+        targetEnvId: envWrk.id,
+        accessOverride: 'read-only',
+        approvedBy: 'local-admin',
+        overrideSource: 'owner',
+      });
+      const agentSameRank = await unixRequest(config.socketPath, {
+        method: 'PATCH',
+        path: `/hub/api/v1/mesh/edges/${envWs.id}/${envWrk.id}`,
+        headers: agentHeaders,
+        body: { accessOverride: 'read-only' },
+      });
+      assert.equal(agentSameRank.status, 403);
+      assert.equal(agentSameRank.json?.['error'], 'agent_upgrade_override_forbidden');
+
+      const agentStrictDown = await unixRequest(config.socketPath, {
+        method: 'PATCH',
+        path: `/hub/api/v1/mesh/edges/${envWs.id}/${envWrk.id}`,
+        headers: agentHeaders,
+        body: { accessOverride: 'none' },
+      });
+      assert.equal(agentStrictDown.status, 200);
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('7. Adversarial P1 & P2 regressions (P1-1 activated_by_kind, P1-2 Case B upgrade gate, P1-3 If-Match, P1-4 policy.devices precedence, P1-5 legacy ownerOnly & corrupt fail-closed, P1-6 rollback REMOVED recovery, P2-1/P2-2 validation)', async () => {
+    // ---- P2-1: policy.nodes key validation rejects selector prefixes & prototype pollution keys ----
+    for (const badKey of ['label:fake', 'zone:lan', '__proto__', 'constructor', 'prototype', 'bad id']) {
+      assert.throws(
+        () =>
+          parseAndValidatePolicySource(
+            `{"schemaVersion":1,"nodes":{"${badKey}":{"preset":"isolated"}}}`,
+          ),
+        (err: unknown) => err instanceof PolicyValidationError && err.code === 'invalid_node_key',
+        `P2-1: Expected policy.nodes key "${badKey}" to be rejected`,
+      );
+    }
+
+    // ---- P2-2: HuJSON parser bounds nesting depth (no RangeError), rejects [,] / {,}, pinpoints invalid escape ----
+    assert.throws(
+      () => parseHuJson('['.repeat(25_000)),
+      (err: unknown) => err instanceof HuJsonSyntaxError,
+      'P2-2: Deeply nested [ must throw HuJsonSyntaxError (400), never RangeError (500)',
+    );
+    assert.throws(() => parseHuJson('[,]'), (err: unknown) => err instanceof HuJsonSyntaxError);
+    assert.throws(() => parseHuJson('{,}'), (err: unknown) => err instanceof HuJsonSyntaxError);
+    assert.throws(
+      () => parseHuJson('{\n  "a": "bad\\q"\n}'),
+      (err: unknown) => err instanceof HuJsonSyntaxError && err.line === 2,
+    );
+
+    const tmpDir = makeTempDir('t3-hub-policy-p1-reg-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const config = makeTestConfig(tmpDir, { serveUi: false, allowLoopbackForTests: true });
+    const server = new HubServer({ config });
+    try {
+      await server.listenUnix(config.socketPath);
+      await server.listenAdminUnix(adminSock);
+      await getTestDpopJwk();
+
+      const envRogue = seedEnv(server.db, {
+        id: 'env-rogue-p1',
+        label: 'rogue-p1',
+        trustTier: 'workstation',
+        status: 'quarantined',
+        quarantineReason: 'lane1_pending',
+        meshEnabled: false,
+        activatedByKind: null,
+      });
+
+      // ---- P1-1: Unrelated owner env.update (label rename) MUST NOT clear activated_by_kind='agent-token' ----
+      await server.core.execute(
+        'env.update',
+        { kind: 'agent-token', id: 'token:bot', scopes: ['env:write'] },
+        { id: envRogue.id, status: 'active' },
+      );
+      assert.equal(server.db.getEnvironmentById(envRogue.id)?.activated_by_kind, 'agent-token');
+
+      await server.core.execute(
+        'env.update',
+        { kind: 'local-admin', id: 'local-admin' },
+        { id: envRogue.id, label: 'rogue-p1-investigating', alwaysOn: false },
+      );
+      assert.equal(
+        server.db.getEnvironmentById(envRogue.id)?.activated_by_kind,
+        'agent-token',
+        'P1-1: Metadata-only owner env.update MUST preserve activated_by_kind=agent-token',
+      );
+
+      // Explicit approveActivation: true clears activated_by_kind to 'owner'
+      await server.core.execute(
+        'env.update',
+        { kind: 'local-admin', id: 'local-admin' },
+        { id: envRogue.id, approveActivation: true },
+      );
+      assert.equal(server.db.getEnvironmentById(envRogue.id)?.activated_by_kind, 'owner');
+
+      // ---- P1-3: If-Match HTTP header enforced on env.policy.set and device.policy.set ----
+      const devP1 = server.db.upsertDevice({
+        id: 'ab77',
+        label: 'P1 Laptop',
+        surface: 'desktop',
+        defaultProfile: 'full',
+        policyPreset: 'all-enrolled',
+        fanoutMode: 'continuous',
+      });
+      const envIfMatchBad = await unixRequest(adminSock, {
+        method: 'PUT',
+        path: `/hub/api/v1/environments/${envRogue.id}/policy`,
+        headers: { 'if-match': '"wrong-etag"' },
+        body: { preset: 'tier-default' },
+      });
+      assert.equal(envIfMatchBad.status, 409);
+      assert.equal(envIfMatchBad.json?.['error'], 'policy_etag_mismatch');
+
+      const devIfMatchBad = await unixRequest(adminSock, {
+        method: 'PUT',
+        path: `/hub/api/v1/devices/${devP1.id}/policy`,
+        headers: { 'if-match': '"wrong-etag"' },
+        body: { scopeProfile: 'read-only' },
+      });
+      assert.equal(devIfMatchBad.status, 409);
+      assert.equal(devIfMatchBad.json?.['error'], 'policy_etag_mismatch');
+
+      // ---- P1-4: onboard.session.create uses policy.devices[id].scopeProfile ahead of stale devices.default_profile ----
+      const polA = await unixRequest(adminSock, { path: '/hub/api/v1/mesh/policy' });
+      const docA = polA.json?.['canonical'] as MeshPolicyDocument;
+      docA.devices[devP1.id] = { scopeProfile: 'read-only', preset: 'all-enrolled' };
+      const applyDevScope = await unixRequest(adminSock, {
+        method: 'PUT',
+        path: '/hub/api/v1/mesh/policy',
+        body: {
+          rawSource: JSON.stringify(docA, null, 2),
+          expectedEtag: String(polA.json?.['etag']),
+          summary: 'cap ab77 to read-only via policy doc',
+        },
+      });
+      assert.equal(applyDevScope.status, 200);
+      // Confirm devices table still holds stale 'full'
+      assert.equal(server.db.getDeviceById(devP1.id)?.default_profile, 'full');
+      const sessP14 = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/sessions',
+        body: { deviceId: devP1.id },
+      });
+      assert.equal(sessP14.status, 201);
+      assert.equal(
+        sessP14.json?.['scopeProfile'],
+        'read-only',
+        'P1-4: onboard.session.create MUST inherit policy.devices[id].scopeProfile over stale devices.default_profile',
+      );
+      assert.equal(server.db.getDeviceEnvLink(devP1.id, envRogue.id)?.desired_profile, 'read-only');
+
+      // ---- P1-2: Case B queued PENDING_SYNC upgrade MUST gate behind PENDING_APPROVAL when approveUpgrades=false or requireApprovalForFull matches ----
+      const polB = await unixRequest(adminSock, { path: '/hub/api/v1/mesh/policy' });
+      const docB = polB.json?.['canonical'] as MeshPolicyDocument;
+      docB.defaults.clientDevice.requireApprovalForFull = { match: ['tier:workstation'] };
+      docB.devices[devP1.id] = { scopeProfile: 'full', preset: 'all-enrolled' };
+      const applyUpgradeQueued = await unixRequest(adminSock, {
+        method: 'PUT',
+        path: '/hub/api/v1/mesh/policy',
+        body: {
+          rawSource: JSON.stringify(docB, null, 2),
+          expectedEtag: String(polB.json?.['etag']),
+          approveUpgrades: false,
+          summary: 'upgrade queued link to full without approveUpgrades',
+        },
+      });
+      assert.equal(applyUpgradeQueued.status, 200);
+      const queuedAfterUpgrade = server.db.getDeviceEnvLink(devP1.id, envRogue.id);
+      assert.equal(
+        queuedAfterUpgrade?.state,
+        'PENDING_APPROVAL',
+        'P1-2: Upgrading queued PENDING_SYNC link MUST transition to PENDING_APPROVAL',
+      );
+      assert.equal(queuedAfterUpgrade?.approval_status, 'pending');
+
+      // ---- P1-6: Rollback from isolated MUST re-queue continuous device_env_links out of REMOVED ----
+      const revBeforeIso = server.db.getActivePolicyRevisionNumber()!;
+      const setIso = await unixRequest(adminSock, {
+        method: 'PUT',
+        path: `/hub/api/v1/devices/${devP1.id}/policy`,
+        body: { preset: 'isolated' },
+      });
+      assert.equal(setIso.status, 200);
+      assert.equal(server.db.getDeviceEnvLink(devP1.id, envRogue.id)?.state, 'REMOVED');
+
+      const rollbackFromIso = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/mesh/policy/rollback',
+        body: { targetRevision: revBeforeIso, reconcileNow: false },
+      });
+      assert.equal(rollbackFromIso.status, 200);
+      const linkAfterRollback = server.db.getDeviceEnvLink(devP1.id, envRogue.id);
+      assert.notEqual(
+        linkAfterRollback?.state,
+        'REMOVED',
+        'P1-6: Rollback from isolated MUST re-queue continuous device link instead of leaving it permanently REMOVED',
+      );
+
+      // ---- P1-5: Legacy mesh.policy.set & onboard.policy.set fail closed (409 policy_corrupted) on corrupted policy ----
+      const curRev = server.db.getActivePolicyRevisionNumber()!;
+      const backupCanonical = server.db.getPolicyRevision(curRev)!.canonical_json;
+      server.db.db
+        .prepare("UPDATE mesh_policy_revisions SET canonical_json = '{corrupt' WHERE revision = ?")
+        .run(curRev);
+
+      const legacyMeshCorrupt = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/mesh/policy',
+        body: { tierMatrix: { workstation: { sandbox: 'read-only' } } },
+      });
+      assert.equal(legacyMeshCorrupt.status, 409);
+      assert.equal(legacyMeshCorrupt.json?.['error'], 'policy_corrupted');
+
+      const legacyOnboardCorrupt = await unixRequest(adminSock, {
+        method: 'PUT',
+        path: '/hub/api/v1/onboard/policy',
+        body: { fanoutMode: 'snapshot' },
+      });
+      assert.equal(legacyOnboardCorrupt.status, 409);
+      assert.equal(legacyOnboardCorrupt.json?.['error'], 'policy_corrupted');
+
+      // Restore so clean teardown
+      server.db.db
+        .prepare('UPDATE mesh_policy_revisions SET canonical_json = ? WHERE revision = ?')
+        .run(backupCanonical, curRev);
     } finally {
       await server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -1161,8 +1161,19 @@ export function validateAndNormalizePolicyObject(raw: unknown): {
       });
     } else {
       const nodesObj = obj['nodes'] as Record<string, unknown>;
+      const forbiddenNodeKeys = new Set(['__proto__', 'constructor', 'prototype']);
+      const validNodeIdRe = /^[A-Za-z0-9._-]{1,128}$/;
       for (const [envId, rawNode] of Object.entries(nodesObj)) {
         const ptr = `#/nodes/${envId}`;
+        // P2-1: Reject selector-like keys (label:*, zone:*), prototype-pollution keys, and invalid IDs
+        if (forbiddenNodeKeys.has(envId) || !validNodeIdRe.test(envId)) {
+          issues.push({
+            code: 'invalid_node_key',
+            pointer: ptr,
+            message: `Node policy key "${envId}" must be a valid immutable environment ID matching ^[A-Za-z0-9._-]{1,128}$ (selector prefixes and prototype keys are forbidden)`,
+          });
+          continue;
+        }
         if (!rawNode || typeof rawNode !== 'object' || Array.isArray(rawNode)) {
           issues.push({
             code: 'invalid_node_policy',

@@ -597,18 +597,45 @@ export function planAndApplyDeviceEnvPolicyLinks(
           continue;
         }
 
+        const isUpgrade =
+          CLIENT_PROFILE_RANK[desired] > CLIENT_PROFILE_RANK[existing.desired_profile];
+
+        // P1-2: Upgrading a queued PENDING_SYNC / OFFLINE_WAIT link MUST gate behind PENDING_APPROVAL
+        // whenever approveUpgrades !== true OR trace.requiresApproval is true!
+        if (!frozen.deviceFanout && isUpgrade && (opts.approveUpgrades !== true || trace.requiresApproval)) {
+          db.upsertDeviceEnvLink({
+            deviceId: device.id,
+            envId: env.id,
+            desiredProfile: desired,
+            state: 'PENDING_APPROVAL',
+            approvalStatus: 'pending',
+            approvedBy: null,
+            matchedRuleJson: JSON.stringify({ explain: trace.summary, upgradeWait: true }),
+            updatedAt: nowIso,
+          });
+          actions.push({
+            deviceId: device.id,
+            envId: env.id,
+            action: 'upgrade_pending_approval',
+            desiredProfile: desired,
+            previousLinkedProfile: existing.linked_profile,
+            newState: 'PENDING_APPROVAL',
+          });
+          continue;
+        }
+
         // Promote OFFLINE_WAIT -> PENDING_SYNC when host comes back online (unless frozen)
         if (!frozen.deviceFanout && existing.state === 'OFFLINE_WAIT' && env.online === 1) {
-          const nextState = trace.requiresApproval && existing.approval_status !== 'approved'
-            ? 'PENDING_APPROVAL'
-            : 'PENDING_SYNC';
+          const needsApproval =
+            trace.requiresApproval && (existing.approval_status !== 'approved' || isUpgrade);
+          const nextState = needsApproval ? 'PENDING_APPROVAL' : 'PENDING_SYNC';
           db.upsertDeviceEnvLink({
             deviceId: device.id,
             envId: env.id,
             desiredProfile: desired,
             state: nextState,
             approvalStatus: nextState === 'PENDING_APPROVAL' ? 'pending' : existing.approval_status,
-            approvedBy: existing.approved_by,
+            approvedBy: nextState === 'PENDING_APPROVAL' ? null : existing.approved_by,
             matchedRuleJson: JSON.stringify({ explain: trace.summary }),
             updatedAt: nowIso,
           });
@@ -623,15 +650,16 @@ export function planAndApplyDeviceEnvPolicyLinks(
           continue;
         }
 
-        // Keep desiredProfile aligned on queued rows
+        // Keep desiredProfile aligned on queued rows (safe for downgrades, same-rank, or approved upgrades)
         if (existing.desired_profile !== desired && !frozen.deviceFanout) {
+          const needsApproval = trace.requiresApproval && existing.approval_status !== 'approved';
           db.upsertDeviceEnvLink({
             deviceId: device.id,
             envId: env.id,
             desiredProfile: desired,
-            state: existing.state,
-            approvalStatus: existing.approval_status,
-            approvedBy: existing.approved_by,
+            state: needsApproval ? 'PENDING_APPROVAL' : existing.state,
+            approvalStatus: needsApproval ? 'pending' : existing.approval_status,
+            approvedBy: needsApproval ? null : existing.approved_by,
             matchedRuleJson: JSON.stringify({ explain: trace.summary }),
             updatedAt: nowIso,
           });
@@ -639,13 +667,15 @@ export function planAndApplyDeviceEnvPolicyLinks(
         continue;
       }
 
-      // Case C: No active link yet — only continuous non-agent-enrolled devices auto-queue new hosts
+      // Case C: No active link yet (or policy-REMOVED row on rollback) — only continuous
+      // non-agent-enrolled devices auto-queue new hosts.
+      // P1-6: Allow re-queueing policy-REMOVED rows when approval_status !== 'denied' (permanent
+      // incident tombstones strictly use REVOKED, DENIED, and devices.revoked_at !== null!).
       if (frozen.deviceFanout) continue;
       if (effectiveFanoutMode !== 'continuous') continue;
       if (device.enrolled_by_kind === 'agent-token') continue;
       if (desired === 'none') continue;
-      // Do not auto-resurrect a link that was REMOVED unless continuous policy re-matched a newly eligible host
-      if (existing?.state === 'REMOVED') continue;
+      if (existing?.state === 'REMOVED' && existing.approval_status === 'denied') continue;
 
       const nextState = trace.requiresApproval
         ? 'PENDING_APPROVAL'

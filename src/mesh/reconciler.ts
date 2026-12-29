@@ -2033,10 +2033,39 @@ export class MeshReconciler {
             forceRelink: isForced,
           });
 
-          // peerLinksFrozen blocks new links, upgrades, renewals, and failovers ONLY;
-          // downgrades (and desired === 'none' unlinks handled in Case 1) continue executing!
-          if (peerLinksFrozen && drift !== 'downgrade') {
-            continue;
+          // P0-1: While peerLinksFrozen === true, NEVER mint a new pairing token on Target B
+          // unless Target B STILL has a live unrevoked peer-link session attributed to Source A!
+          // If Target B's session was already revoked (e.g. session.lockdown({ includePeerLinks: true })),
+          // clean up Source A's stale peer-link via unlinkEdge instead of resurrecting via linkOrRelinkEdge.
+          if (peerLinksFrozen) {
+            if (drift !== 'downgrade') {
+              continue;
+            }
+            const activeTargetSessions = this.db.listIssuedSessions({
+              envId: target.id,
+              sourceEnvId: source.id,
+              kind: 'peer-link',
+              onlyActive: true,
+            });
+            const targetSnap = observedSnapshots.get(target.id);
+            const liveTargetMcpIds = targetSnap
+              ? extractMcpSessionIds(targetSnap, target.dpop_session_id)
+              : null;
+            const hasLiveTargetSession =
+              activeTargetSessions.length > 0 &&
+              liveTargetMcpIds !== null &&
+              activeTargetSessions.some((s) => liveTargetMcpIds.has(s.session_id));
+            if (!hasLiveTargetSession) {
+              const unlinked = await this.unlinkEdge(
+                source,
+                target,
+                observedLink,
+                existingState,
+                actor,
+              );
+              if (unlinked) unlinkedEdges += 1;
+              continue;
+            }
           }
 
           if (drift === 'upgrade_wait') {
@@ -2724,15 +2753,48 @@ export class MeshReconciler {
       const beforeSnap = await this.t3Client.getAuthAccessSnapshot(targetControlUrl, authTarget);
       const beforeMcpIds = extractMcpSessionIds(beforeSnap, freshTarget.dpop_session_id);
 
+      // P0-1: Under target mutex, if peerLinks is frozen (even with allowWhileFrozen=true for downgrade),
+      // verify Target B STILL holds a live unrevoked peer-link session for Source A right now!
+      if (this.db.getReconcileFrozen().peerLinks) {
+        if (!allowWhileFrozen) {
+          return { targetSessionId: null, revokedOrphan: false, aborted: true };
+        }
+        const activeTracked = this.db.listIssuedSessions({
+          envId: freshTarget.id,
+          sourceEnvId: freshSource.id,
+          kind: 'peer-link',
+          onlyActive: true,
+        });
+        const liveOnTarget = activeTracked.some((s) => beforeMcpIds.has(s.session_id));
+        if (!liveOnTarget) {
+          return { targetSessionId: null, revokedOrphan: false, aborted: true };
+        }
+      }
+
       const pairing = await this.t3Client.createPairingToken(targetControlUrl, authTarget, {
         purpose: 'peer-link',
         access: desired,
         label: `Link · ${freshSource.label}`,
       });
 
-      // P1-3: Post-mint freeze & target/source eligibility re-check before calling peerLinks.link!
-      // If lockdown froze peerLinks while createPairingToken was in flight, revoke the orphan link and abort.
-      const postFreeze = this.db.getReconcileFrozen().peerLinks && !allowWhileFrozen;
+      // P1-3 + P0-1: Post-mint freeze & target/source eligibility re-check before calling peerLinks.link!
+      // If lockdown froze peerLinks (or revoked Target B's active peer session) while createPairingToken
+      // was in flight, revoke the orphan link and abort.
+      const postFrozenNow = this.db.getReconcileFrozen().peerLinks;
+      let postFreeze = false;
+      if (postFrozenNow) {
+        if (!allowWhileFrozen) {
+          postFreeze = true;
+        } else {
+          const postActiveTracked = this.db.listIssuedSessions({
+            envId: freshTarget.id,
+            sourceEnvId: freshSource.id,
+            kind: 'peer-link',
+            onlyActive: true,
+          });
+          postFreeze = !postActiveTracked.some((s) => beforeMcpIds.has(s.session_id));
+        }
+      }
       const postSource = this.db.getEnvironmentById(freshSource.id);
       const postTarget = this.db.getEnvironmentById(freshTarget.id);
       if (

@@ -201,6 +201,7 @@ export class HubCore {
       db: this.db,
       audit: this.audit,
       reconciler: this.reconciler,
+      withDeviceLock: (deviceId, fn) => this.onboardRoutes.withDeviceLock(deviceId, fn),
       nowFn: this.nowFn,
     });
     this.workerRoutes = new WorkerRoutes({
@@ -2345,11 +2346,29 @@ export class HubCore {
     const willTransitionToActive =
       (existing.status === 'quarantined' || existing.status === 'observe_only') &&
       (nextStatus ?? existing.status) === 'active';
+    const tierRankForActivation: Record<TrustTier, number> = {
+      sandbox: 1,
+      worker: 2,
+      workstation: 3,
+      core: 4,
+    };
+    const ownerPromotedActiveTier =
+      actor.kind !== 'agent-token' &&
+      (nextStatus ?? existing.status) === 'active' &&
+      nextTrustTier !== undefined &&
+      tierRankForActivation[nextTrustTier] > tierRankForActivation[existing.trust_tier];
+    const ownerExplicitlyApproved =
+      actor.kind !== 'agent-token' && body['approveActivation'] === true;
+
+    // P1-1: NEVER silently clear activated_by_kind='agent-token' on unrelated owner metadata edits
+    // (label, alwaysOn, reapAfterMinutes, egressZones) or quarantine! Only flip to 'owner' on explicit
+    // owner activation, explicit approveActivation, or active trustTier promotion.
     const nextActivatedByKind = willTransitionToActive
       ? actor.kind === 'agent-token'
         ? 'agent-token'
         : 'owner'
-      : actor.kind !== 'agent-token' && existing.activated_by_kind === 'agent-token'
+      : (ownerPromotedActiveTier || ownerExplicitlyApproved) &&
+          existing.activated_by_kind === 'agent-token'
         ? 'owner'
         : undefined;
 
