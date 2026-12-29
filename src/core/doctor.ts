@@ -703,7 +703,7 @@ function runEnvironmentAndRouteChecks(
             target: routeTarget,
             summary: `Route "${ep.url}" (${ep.purpose}) on "${env.label}" has stale or missing DPoP auth verification`,
             detail: `endpointId=${ep.id}, lastAuthVerifiedAt=${ep.last_auth_verified_at ?? 'never'} (freshness TTL: ${formatDurationShort(routeVerifyTtlMs)})`,
-            remediation: `Run \`t3-hub env route probe ${env.label}\` or \`t3-hub env route approve ${env.label} ${ep.id}\` to refresh DPoP verification`,
+            remediation: `Run \`t3-hub env route approve ${env.label} ${ep.id}\` or \`t3-hub mesh reconcile\` to refresh DPoP verification`,
           }),
         );
         continue;
