@@ -12,18 +12,84 @@
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
   }
 
+  // Non-secret local browser hint store (ZERO tokens/tickets/codes stored!)
+  const BROWSER_HINT_STORAGE_KEY = 't3hub_enroll_route_hints_v1';
+  const BROWSER_HINT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+  function loadBrowserHints() {
+    try {
+      const raw = window.localStorage.getItem(BROWSER_HINT_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      return parsed;
+    } catch {
+      return {};
+    }
+  }
+
+  function recordBrowserRouteHint(envId, envLabel, route, eventKind) {
+    if (!envId || !route || !route.endpointId) return;
+    try {
+      const hints = loadBrowserHints();
+      const nowIso = new Date().toISOString();
+      const entry =
+        hints[envId] && typeof hints[envId] === 'object'
+          ? hints[envId]
+          : { envLabel: envLabel || envId, updatedAt: nowIso, routes: {} };
+      entry.envLabel = envLabel || entry.envLabel || envId;
+      entry.updatedAt = nowIso;
+      if (!entry.routes || typeof entry.routes !== 'object') entry.routes = {};
+      const prevRoute =
+        entry.routes[route.endpointId] && typeof entry.routes[route.endpointId] === 'object'
+          ? entry.routes[route.endpointId]
+          : {};
+      entry.routes[route.endpointId] = {
+        label: route.label || null,
+        transportClass: route.transportClass || 'tailnet',
+        url: route.url || '',
+        openedAt: eventKind === 'opened' ? nowIso : prevRoute.openedAt || null,
+        pairedAt: eventKind === 'paired' ? nowIso : prevRoute.pairedAt || null,
+      };
+      hints[envId] = entry;
+      // Prune stale hints > 30d
+      const cutoff = Date.now() - BROWSER_HINT_MAX_AGE_MS;
+      for (const [k, v] of Object.entries(hints)) {
+        const ts = v && typeof v.updatedAt === 'string' ? Date.parse(v.updatedAt) : NaN;
+        if (Number.isNaN(ts) || ts < cutoff) delete hints[k];
+      }
+      window.localStorage.setItem(BROWSER_HINT_STORAGE_KEY, JSON.stringify(hints));
+    } catch {
+      // Private browsing / storage quota disabled: ignore safely
+    }
+  }
+
+  function getBrowserHintForEnv(envId) {
+    const hints = loadBrowserHints();
+    const entry = hints[envId];
+    if (!entry || typeof entry !== 'object') return null;
+    const ts = typeof entry.updatedAt === 'string' ? Date.parse(entry.updatedAt) : NaN;
+    if (Number.isNaN(ts) || Date.now() - ts > BROWSER_HINT_MAX_AGE_MS) return null;
+    return entry;
+  }
+
   const state = {
     session: null,
-    mintedByEnvId: new Map(),
-    activeRouteIdxByEnvId: new Map(),
-    expiredMintedEnvIds: new Set(),
-    mintingEnvId: null,
+    // Keyed by `${envId}:${endpointId}` so multiple routes per host never clobber one another
+    mintedByRouteKey: new Map(),
+    activeMintedRouteKeyByEnvId: new Map(),
+    expiredMintedRouteKeys: new Set(),
+    mintingRouteKey: null,
+    modeOverrideByEnvId: new Map(), // 'new-environment' | 'add-route'
+    skippedEnvIds: new Set(),
     copiedKey: null,
     copiedTimer: null,
     errorByEnvId: new Map(),
+    previousPairedRouteKeys: new Set(),
     previousLinkedEnvIds: new Set(),
     pollTimer: null,
     pollInFlight: false,
+    pollPaused: false,
     tickTimer: null,
     sessionExpired: false,
     lastRenderSignature: '',
@@ -32,6 +98,10 @@
 
   function $(id) {
     return document.getElementById(id);
+  }
+
+  function routeKey(envId, endpointId) {
+    return `${envId}:${endpointId}`;
   }
 
   function isSafeExternalHref(rawUrl, allowT3Code) {
@@ -55,8 +125,8 @@
     return true;
   }
 
-  function markCopied(envId, field, announcement) {
-    state.copiedKey = `${envId}:${field}`;
+  function markCopied(key, announcement) {
+    state.copiedKey = key;
     if (state.copiedTimer) clearTimeout(state.copiedTimer);
     state.copiedTimer = setTimeout(() => {
       state.copiedKey = null;
@@ -139,6 +209,29 @@
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
+  function formatRelativeTimestamp(iso) {
+    if (!iso || typeof iso !== 'string') return 'unknown time';
+    const ms = Date.parse(iso);
+    if (Number.isNaN(ms)) return 'unknown time';
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diffSec < 45) return 'just now';
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    const days = Math.floor(diffSec / 86400);
+    const dateLabel = new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    return `${days}d ago (${dateLabel})`;
+  }
+
+  function routeDisplayName(rt) {
+    if (!rt) return 'Route';
+    if (rt.label && rt.label.trim()) return `${rt.label.trim()} (${rt.transportClass})`;
+    if (rt.transportClass === 'tailnet') return 'Tailnet';
+    if (rt.transportClass === 'lan-https') return 'LAN HTTPS';
+    if (rt.transportClass === 'public-https') return 'Public HTTPS';
+    if (rt.transportClass === 't3-relay') return 'T3 Relay';
+    return rt.transportClass || 'Route';
+  }
+
   function showError(title, message) {
     state.stopped = true;
     stopTimers();
@@ -166,7 +259,7 @@
   }
 
   function scheduleNextPoll(delayMs = 3000) {
-    if (state.stopped) return;
+    if (state.stopped || state.pollPaused) return;
     if (state.pollTimer) {
       clearTimeout(state.pollTimer);
       state.pollTimer = null;
@@ -175,6 +268,16 @@
       state.pollTimer = null;
       void pollSession();
     }, Math.max(500, delayMs));
+  }
+
+  function resumePollingIfPaused() {
+    if (state.stopped || state.sessionExpired) return;
+    if (state.pollPaused) {
+      state.pollPaused = false;
+      const ind = $('poll-indicator');
+      if (ind) ind.textContent = 'Live sync · 3s';
+      scheduleNextPoll(1200);
+    }
   }
 
   function parseRetryAfterSeconds(headerValue) {
@@ -236,23 +339,34 @@
     return 'badge badge-muted';
   }
 
-  function getEffectiveAttempts(host) {
-    const minted = state.mintedByEnvId.get(host.envId) || null;
-    const hostAttempts = Number(host.attempts) || 0;
+  function getEffectiveRouteAttempts(host, route) {
+    const rk = routeKey(host.envId, route.endpointId);
+    const minted = state.mintedByRouteKey.get(rk) || null;
+    const hostAttempts = Number(route.attempts) || 0;
     const mintedAttempts = minted && Number(minted.attempts) ? Number(minted.attempts) : 0;
     const maxAttempts =
-      (minted && Number(minted.maxAttempts)) || Number(host.maxAttempts) || 3;
+      (minted && Number(minted.maxAttempts)) || Number(route.maxAttempts) || 3;
     return {
       attempts: Math.max(hostAttempts, mintedAttempts),
       maxAttempts,
     };
   }
 
-  function linkStateBadge(host) {
-    const { attempts, maxAttempts } = getEffectiveAttempts(host);
-    if (host.linkState === 'LINKED') {
-      return el('span', { class: 'badge badge-ok', text: 'Paired ✓' });
+  function getEffectiveExperienceMode(host) {
+    const override = state.modeOverrideByEnvId.get(host.envId);
+    if (override === 'add-route' || override === 'new-environment') return override;
+    const probe = host.probe || null;
+    if (
+      host.pairedRouteCount > 0 ||
+      (probe && (probe.recommendedExperience === 'add_route' || probe.recommendedExperience === 'paired_all_routes'))
+    ) {
+      return 'add-route';
     }
+    return 'new-environment';
+  }
+
+  function hostStatusBadge(host) {
+    const probe = host.probe || null;
     if (host.linkState === 'PENDING_APPROVAL') {
       return el('span', { class: 'badge badge-warn', text: 'Awaiting Approval' });
     }
@@ -265,10 +379,22 @@
     if (host.linkState === 'REVOKED') {
       return el('span', { class: 'badge badge-danger', text: 'Revoked' });
     }
-    if (attempts >= maxAttempts) {
-      return el('span', { class: 'badge badge-danger', text: `Limit ${attempts}/${maxAttempts}` });
+    if (probe && probe.status === 'paired_stale') {
+      return el('span', { class: 'badge badge-warn', text: 'Stale Evidence' });
     }
-    return el('span', { class: 'badge badge-info', text: 'Ready to Pair' });
+    if (probe && (probe.status === 'possible_same_node' || probe.status === 'possible_unattributed')) {
+      return el('span', { class: 'badge badge-warn', text: 'Possible Match' });
+    }
+    if (host.linkState === 'LINKED') {
+      if (host.unpairedRouteCount > 0) {
+        return el('span', {
+          class: 'badge badge-ok',
+          text: `Paired · ${host.pairedRouteCount}/${host.totalRouteCount} routes`,
+        });
+      }
+      return el('span', { class: 'badge badge-ok', text: 'Paired ✓' });
+    }
+    return el('span', { class: 'badge badge-info', text: 'New Environment' });
   }
 
   const FATAL_MINT_ERROR_CODES = new Set([
@@ -281,50 +407,49 @@
     'invalid_enroll_ticket',
   ]);
 
-  async function mintHostJit(host) {
-    if (state.mintingEnvId || state.sessionExpired || state.stopped) return;
-    const priorMinted = state.mintedByEnvId.get(host.envId) || null;
-    const priorIdx = state.activeRouteIdxByEnvId.get(host.envId) || 0;
-    const priorEndpointId =
-      priorMinted &&
-      Array.isArray(priorMinted.routes) &&
-      priorMinted.routes[priorIdx] &&
-      priorMinted.routes[priorIdx].endpointId
-        ? priorMinted.routes[priorIdx].endpointId
-        : null;
+  async function mintRouteJit(host, route, explicitIntent) {
+    if (state.mintingRouteKey || state.sessionExpired || state.stopped) return;
+    if (!route || !route.endpointId) return;
+    const rk = routeKey(host.envId, route.endpointId);
+    const mode = getEffectiveExperienceMode(host);
+    const intent =
+      explicitIntent ||
+      (route.paired ? 're-pair' : mode === 'add-route' || host.linkState === 'LINKED' ? 'add-route' : 'pair');
 
-    state.mintingEnvId = host.envId;
+    state.mintingRouteKey = rk;
     state.errorByEnvId.delete(host.envId);
+    state.skippedEnvIds.delete(host.envId);
     render(true);
     try {
       const res = await enrollApi(
         `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionId)}/mint-host`,
         {
           method: 'POST',
-          body: { envId: host.envId },
+          body: {
+            envId: host.envId,
+            endpointId: route.endpointId,
+            intent,
+          },
         },
       );
       if (res.alreadyLinked) {
-        state.mintedByEnvId.delete(host.envId);
-        state.expiredMintedEnvIds.delete(host.envId);
+        state.mintedByRouteKey.delete(rk);
+        state.expiredMintedRouteKeys.delete(rk);
         announce(`${host.label} is already paired.`);
         await pollSession();
       } else {
-        state.expiredMintedEnvIds.delete(host.envId);
-        state.mintedByEnvId.set(host.envId, {
+        state.expiredMintedRouteKeys.delete(rk);
+        state.mintedByRouteKey.set(rk, {
           ...res,
+          targetEndpointId: route.endpointId,
+          intent,
           mintedAtMs: Date.now(),
         });
-        // Preserve previously selected route across retry when possible
-        let nextRouteIdx = 0;
-        if (priorEndpointId && Array.isArray(res.routes)) {
-          const foundIdx = res.routes.findIndex((rt) => rt.endpointId === priorEndpointId);
-          if (foundIdx >= 0) nextRouteIdx = foundIdx;
-        } else if (Array.isArray(res.routes) && res.routes.length > 0) {
-          nextRouteIdx = Math.min(priorIdx, res.routes.length - 1);
-        }
-        state.activeRouteIdxByEnvId.set(host.envId, nextRouteIdx);
-        announce(`Pairing code ready for ${host.label}.`);
+        state.activeMintedRouteKeyByEnvId.set(host.envId, rk);
+        resumePollingIfPaused();
+        announce(
+          `${intent === 'add-route' ? 'Add-route' : intent === 're-pair' ? 'Re-pair' : 'Pairing'} code ready for ${host.label} (${routeDisplayName(route)}).`,
+        );
       }
     } catch (err) {
       if (FATAL_MINT_ERROR_CODES.has(err.code) || err.status === 401) {
@@ -334,7 +459,7 @@
       state.errorByEnvId.set(host.envId, err.message);
       announce(`Could not mint pairing code for ${host.label}: ${err.message}`);
     } finally {
-      state.mintingEnvId = null;
+      state.mintingRouteKey = null;
       if (!state.stopped) {
         render(true);
       }
@@ -352,7 +477,7 @@
       pill.textContent = formatMmSs(remSec);
       pill.classList.toggle('countdown-low', remSec <= 60);
     }
-    if (remSec <= 0 && !state.session.allPaired) {
+    if (remSec <= 0 && !state.session.allRoutesPaired) {
       const hosts = Array.isArray(state.session.hosts) ? state.session.hosts : [];
       const pairedCount = hosts.filter((h) => h.linkState === 'LINKED').length;
       if (pairedCount > 0) {
@@ -376,14 +501,14 @@
     }
 
     let expiryChanged = false;
-    for (const [envId, minted] of state.mintedByEnvId.entries()) {
-      const timerNode = document.getElementById(`mint-timer-${envId}`);
+    for (const [rk, minted] of state.mintedByRouteKey.entries()) {
+      const timerNode = document.getElementById(`mint-timer-${rk}`);
       const autoExpMs = Date.parse(minted.autoRevokeAt || minted.expiresAt);
       const tokenRem = Number.isNaN(autoExpMs)
         ? 0
         : Math.max(0, Math.floor((autoExpMs - nowMs) / 1000));
-      if (tokenRem <= 0 && !state.expiredMintedEnvIds.has(envId)) {
-        state.expiredMintedEnvIds.add(envId);
+      if (tokenRem <= 0 && !state.expiredMintedRouteKeys.has(rk)) {
+        state.expiredMintedRouteKeys.add(rk);
         expiryChanged = true;
       }
       if (timerNode) {
@@ -405,28 +530,432 @@
       surface: sess.surface,
       scopeProfile: sess.scopeProfile,
       allPaired: Boolean(sess.allPaired),
+      allRoutesPaired: Boolean(sess.allRoutesPaired),
       sessionExpired: state.sessionExpired,
-      mintingEnvId: state.mintingEnvId,
+      mintingRouteKey: state.mintingRouteKey,
       copiedKey: state.copiedKey,
       hosts: hosts.map((h) => {
-        const minted = state.mintedByEnvId.get(h.envId) || null;
+        const activeRk = state.activeMintedRouteKeyByEnvId.get(h.envId) || null;
+        const activeMinted = activeRk ? state.mintedByRouteKey.get(activeRk) || null : null;
+        const probe = h.probe || null;
         return {
           envId: h.envId,
           label: h.label,
           trustTier: h.trustTier,
           linkState: h.linkState,
           online: h.online,
-          attempts: h.attempts,
-          maxAttempts: h.maxAttempts,
-          routeCount: Array.isArray(h.routes) ? h.routes.length : 0,
-          mintedId: minted ? minted.pairingLinkId : null,
-          mintedAttempts: minted ? minted.attempts : null,
-          mintedExpired: state.expiredMintedEnvIds.has(h.envId),
-          routeIdx: state.activeRouteIdxByEnvId.get(h.envId) || 0,
+          pairedRouteCount: h.pairedRouteCount,
+          unpairedRouteCount: h.unpairedRouteCount,
+          probeStatus: probe ? probe.status : null,
+          probeRec: probe ? probe.recommendedExperience : null,
+          probeLastSeen: probe ? probe.lastSeenAt : null,
+          probeEvidenceCount: probe && Array.isArray(probe.evidence) ? probe.evidence.length : 0,
+          mode: getEffectiveExperienceMode(h),
+          skipped: state.skippedEnvIds.has(h.envId),
+          activeRk,
+          activeMintedId: activeMinted ? activeMinted.pairingLinkId : null,
+          activeMintedExpired: activeRk ? state.expiredMintedRouteKeys.has(activeRk) : false,
           err: state.errorByEnvId.get(h.envId) || null,
+          routes: (h.routes || []).map((r) => {
+            const rk = routeKey(h.envId, r.endpointId);
+            const m = state.mintedByRouteKey.get(rk) || null;
+            return {
+              endpointId: r.endpointId,
+              routeState: r.routeState,
+              paired: r.paired,
+              stale: r.stale,
+              lastSeenAt: r.lastSeenAt,
+              attempts: r.attempts,
+              mintedId: m ? m.pairingLinkId : null,
+              mintedExpired: state.expiredMintedRouteKeys.has(rk),
+            };
+          }),
         };
       }),
     });
+  }
+
+  function renderProbeBanner(host, isHostBlocked) {
+    const probe = host.probe || null;
+    const browserHint = getBrowserHintForEnv(host.envId);
+    if (!probe && !browserHint) return null;
+
+    const status = probe ? probe.status : 'unverifiable';
+    let tone = 'probe-info';
+    let title = 'New environment — Pair';
+    let detail = 'No active session observed for this device on this host.';
+    const evidenceLines = [];
+
+    if (probe && Array.isArray(probe.evidence)) {
+      for (const item of probe.evidence.slice(0, 3)) {
+        const tsText = item.observedAt ? formatRelativeTimestamp(item.observedAt) : 'no timestamp';
+        const tag =
+          item.confidence === 'verified'
+            ? item.stale
+              ? 'Verified · Stale'
+              : 'Verified on host'
+            : item.confidence === 'inferred'
+              ? 'Inferred'
+              : 'Unverified';
+        evidenceLines.push(`${tag}: ${item.summary} · ${tsText}`);
+      }
+    }
+
+    if (status === 'paired_live') {
+      tone = 'probe-ok';
+      const pairedLabels = (host.routes || [])
+        .filter((r) => r.paired)
+        .map((r) => routeDisplayName(r));
+      const routeText =
+        pairedLabels.length > 0 ? pairedLabels.join(', ') : 'active session (route unattributed)';
+      const seenText = probe.lastSeenAt ? formatRelativeTimestamp(probe.lastSeenAt) : 'active now';
+      title = `Already paired (${routeText}, last seen ${seenText})`;
+      detail =
+        host.unpairedRouteCount > 0
+          ? `${host.unpairedRouteCount} backup route${host.unpairedRouteCount === 1 ? '' : 's'} still available. Choose Add Route below, Re-pair an existing route, or Skip.`
+          : 'All approved routes are paired. You can Re-pair any route below or Skip.';
+    } else if (status === 'paired_stale') {
+      tone = 'probe-warn';
+      const seenText = probe.lastSeenAt ? formatRelativeTimestamp(probe.lastSeenAt) : 'unknown time';
+      title = `Previously paired — stale evidence (last seen ${seenText})`;
+      detail =
+        'Evidence is stale or the host was offline; T3 app state on this device may have changed. Verify in T3 before choosing Add Route vs New Environment.';
+    } else if (status === 'possible_same_node') {
+      tone = 'probe-warn';
+      const seenText = probe.lastSeenAt ? formatRelativeTimestamp(probe.lastSeenAt) : 'unknown time';
+      title = `Possible existing pairing on this Tailscale device (last seen ${seenText})`;
+      detail =
+        'Inferred from an earlier enrollment on this same Tailscale node. If this host is already in T3, switch to Add Route; otherwise pair as New Environment.';
+    } else if (status === 'possible_unattributed') {
+      tone = 'probe-warn';
+      const seenText = probe.lastSeenAt ? formatRelativeTimestamp(probe.lastSeenAt) : 'unknown time';
+      title = `Unverified ${state.session.surface} session seen on host (last seen ${seenText})`;
+      detail =
+        'Hub sees another session on this host but cannot prove it belongs to this device. Already connected in T3? Choose Add Route; otherwise choose New Environment.';
+    } else if (status === 'not_paired') {
+      tone = 'probe-info';
+      const checkedText = probe.snapshotCheckedAt
+        ? formatRelativeTimestamp(probe.snapshotCheckedAt)
+        : 'just now';
+      title = 'New environment — Pair';
+      detail = `No active session observed on host (checked ${checkedText}). Pick your preferred route below.`;
+      if (browserHint && browserHint.updatedAt) {
+        evidenceLines.push(
+          `Unverified browser hint: pairing link opened in this browser ${formatRelativeTimestamp(browserHint.updatedAt)}, but server currently shows no active session.`,
+        );
+      }
+    } else {
+      tone = 'probe-muted';
+      title = 'Host status unverifiable';
+      detail = 'Host is offline or unreachable right now; live session probe unavailable.';
+    }
+
+    const canSkip =
+      !isHostBlocked &&
+      (status === 'paired_live' ||
+        status === 'paired_stale' ||
+        status === 'possible_same_node' ||
+        status === 'possible_unattributed');
+
+    return el('div', { class: `probe-panel ${tone}`, 'data-probe-status': status }, [
+      el('div', { class: 'probe-head' }, [
+        el('div', { class: 'probe-title', text: title }),
+        canSkip
+          ? el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm probe-skip-btn',
+              'data-skip-env-id': host.envId,
+              text: 'Skip',
+              onclick: () => {
+                state.skippedEnvIds.add(host.envId);
+                announce(`Skipped ${host.label}. You can expand it anytime.`);
+                render(true);
+              },
+            })
+          : null,
+      ]),
+      el('p', { class: 'hint', text: detail }),
+      evidenceLines.length > 0
+        ? el(
+            'ul',
+            { class: 'probe-evidence-list' },
+            evidenceLines.map((line) => el('li', { text: line })),
+          )
+        : null,
+      el('p', {
+        class: 'probe-footnote',
+        text: 'Hub probes server-side sessions only; native T3 app storage cannot be read from the browser.',
+      }),
+    ]);
+  }
+
+  function renderMintedRoutePanel(sess, host, route, minted, effectiveMode) {
+    const rk = routeKey(host.envId, route.endpointId);
+    const isMintedExpired = state.expiredMintedRouteKeys.has(rk) || state.sessionExpired;
+    const { attempts: effectiveAttempts, maxAttempts: effectiveMaxAttempts } =
+      getEffectiveRouteAttempts(host, route);
+    const activeRoute =
+      (minted.route && minted.route.endpointId === route.endpointId ? minted.route : null) ||
+      (Array.isArray(minted.routes)
+        ? minted.routes.find((r) => r.endpointId === route.endpointId) || minted.routes[0]
+        : null);
+    if (!activeRoute) return null;
+
+    const isMobileSurface = sess.surface === 'mobile';
+    const isAddRouteMode = effectiveMode === 'add-route';
+    const rawPrimaryHref =
+      sess.surface === 'browser'
+        ? activeRoute.pairUrl
+        : isMobileSurface
+          ? activeRoute.mobileDeepLink || activeRoute.mobileNitroDeepLink || activeRoute.deepLink
+          : activeRoute.deepLink;
+    const primarySafe = isSafeExternalHref(rawPrimaryHref, sess.surface !== 'browser');
+    const browserSafe = isSafeExternalHref(activeRoute.pairUrl, false);
+
+    const primaryText =
+      sess.surface === 'browser'
+        ? 'Open in Browser'
+        : isMobileSurface
+          ? state.copiedKey === `${rk}:launch`
+            ? 'Link Copied · Opening T3…'
+            : 'Copy Link & Open T3'
+          : 'Open in T3';
+
+    const guidanceCallout = !isMintedExpired
+      ? isAddRouteMode
+        ? el('div', { class: 'mobile-pair-callout callout-add-route' }, [
+            el('strong', {
+              class: 'mobile-pair-callout-title',
+              text: `Add Route to ${host.label} (Already in T3)`,
+            }),
+            el('p', {
+              class: 'hint',
+              text: isMobileSurface
+                ? 'In T3, open this existing environment → Connection / Routes → Add Route and paste the Route Address below. If T3 asks for a pairing link or fresh session, tap Copy Link & Open T3 or paste the Pairing Link / Code.'
+                : 'To attach this alternate route to an environment already in T3, copy the Route Address into its Connection Routes settings — or open the pairing link below to establish a route-bound session.',
+            }),
+          ])
+        : isMobileSurface
+          ? el('div', { class: 'mobile-pair-callout' }, [
+              el('strong', {
+                class: 'mobile-pair-callout-title',
+                text: 'New Environment · Stock T3 Mobile (Play Store / App Store)',
+              }),
+              el('p', {
+                class: 'hint',
+                text: 'T3 mobile store builds ignore deep-link prefill for security. Tap Copy Link & Open T3, then paste once into Address — T3 fills both Address and Code automatically.',
+              }),
+            ])
+          : el('div', { class: 'mobile-pair-callout' }, [
+              el('strong', {
+                class: 'mobile-pair-callout-title',
+                text: `New Environment · ${routeDisplayName(route)}`,
+              }),
+              el('p', {
+                class: 'hint',
+                text: 'First time connecting this device to this host. Open in T3 or copy the Pairing Link below to pair.',
+              }),
+            ])
+      : null;
+
+    const copyRouteAddressHeroBtn =
+      isAddRouteMode && !isMintedExpired
+        ? el('button', {
+            type: 'button',
+            class: 'btn btn-primary',
+            text:
+              state.copiedKey === `${rk}:routeAddrHero`
+                ? 'Route Address Copied ✓'
+                : `Copy Route Address (${routeDisplayName(route)})`,
+            onclick: async () => {
+              const copied = await copyTextWithFallback(activeRoute.url);
+              recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
+              if (copied) {
+                markCopied(
+                  `${rk}:routeAddrHero`,
+                  `Copied route address for ${host.label}. Paste in T3's existing environment Routes screen.`,
+                );
+              } else {
+                announce('Clipboard copy unavailable; copy the address below manually.');
+              }
+            },
+          })
+        : null;
+
+    const primaryActionNode =
+      !isMintedExpired && primarySafe
+        ? el('a', {
+            class: isAddRouteMode ? 'btn btn-secondary' : 'btn btn-primary',
+            href: rawPrimaryHref,
+            target: sess.surface === 'browser' ? '_blank' : null,
+            rel: sess.surface === 'browser' ? 'noopener noreferrer' : null,
+            text: primaryText,
+            onclick: isMobileSurface
+              ? async (ev) => {
+                  ev.preventDefault();
+                  const copied = await copyTextWithFallback(activeRoute.pairUrl);
+                  recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
+                  if (copied) {
+                    markCopied(
+                      `${rk}:launch`,
+                      `Copied pairing link for ${host.label}. Paste into Address in T3.`,
+                    );
+                  } else {
+                    announce(
+                      `Opening T3 for ${host.label}. Copy the pairing link below and paste into Address.`,
+                    );
+                  }
+                  launchSafeExternalHref(rawPrimaryHref, true);
+                }
+              : () => {
+                  recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
+                },
+          })
+        : el('button', {
+            type: 'button',
+            class: isAddRouteMode ? 'btn btn-secondary' : 'btn btn-primary',
+            disabled: true,
+            text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
+          });
+
+    const copyPairingLinkNode =
+      !isMintedExpired && browserSafe
+        ? el('button', {
+            type: 'button',
+            class: 'btn btn-secondary',
+            text:
+              state.copiedKey === `${rk}:pairUrl`
+                ? 'Pairing Link Copied ✓'
+                : 'Copy Pairing Link (Paste in Address)',
+            onclick: async () => {
+              const copied = await copyTextWithFallback(activeRoute.pairUrl);
+              recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
+              if (copied) {
+                markCopied(
+                  `${rk}:pairUrl`,
+                  `Copied pairing link for ${host.label}. Paste into Address in T3.`,
+                );
+              } else {
+                announce('Clipboard copy unavailable; use the address and code below.');
+              }
+            },
+          })
+        : null;
+
+    const secondaryActionNode =
+      sess.surface !== 'browser'
+        ? !isMintedExpired && browserSafe
+          ? el('a', {
+              class: 'btn btn-secondary',
+              href: activeRoute.pairUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              text: 'Open in Browser',
+              onclick: () => {
+                recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
+              },
+            })
+          : el('button', {
+              type: 'button',
+              class: 'btn btn-secondary',
+              disabled: true,
+              text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
+            })
+        : null;
+
+    return el('div', { class: 'minted-panel', 'data-minted-route': rk }, [
+      el('div', { class: 'minted-header' }, [
+        el('span', {
+          id: `mint-timer-${rk}`,
+          class: 'mono',
+          text: isMintedExpired ? 'Code expired · mint fresh code' : 'Expires in 02:00',
+        }),
+        el('span', {
+          class: 'mono',
+          text: `${routeDisplayName(route)} · Attempt ${effectiveAttempts}/${effectiveMaxAttempts}`,
+        }),
+      ]),
+      guidanceCallout,
+      el('div', { class: 'minted-actions' }, [
+        copyRouteAddressHeroBtn,
+        primaryActionNode,
+        copyPairingLinkNode,
+        secondaryActionNode,
+      ]),
+      el('div', { class: 'code-row' }, [
+        el('div', { class: 'copy-field-meta' }, [
+          el('span', { class: 'copy-field-label', text: 'Address' }),
+          el('span', { class: 'code-value', text: activeRoute.url }),
+        ]),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          disabled: isMintedExpired,
+          text: state.copiedKey === `${rk}:url` ? 'Copied ✓' : 'Copy Address',
+          onclick: async () => {
+            const copied = await copyTextWithFallback(activeRoute.url);
+            recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
+            if (copied) {
+              markCopied(`${rk}:url`, `Copied host address for ${host.label}`);
+            } else {
+              announce('Clipboard copy unavailable; select and copy the address manually.');
+            }
+          },
+        }),
+      ]),
+      el('div', { class: 'code-row' }, [
+        el('div', { class: 'copy-field-meta' }, [
+          el('span', { class: 'copy-field-label', text: 'Pairing Code' }),
+          el('span', { class: 'code-value', text: minted.pairingCode }),
+        ]),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          disabled: isMintedExpired,
+          text: state.copiedKey === `${rk}:code` ? 'Copied ✓' : 'Copy Code',
+          onclick: async () => {
+            const copied = await copyTextWithFallback(minted.pairingCode);
+            if (copied) {
+              markCopied(`${rk}:code`, `Copied pairing code for ${host.label}`);
+            } else {
+              announce('Clipboard copy unavailable; select and copy the code manually.');
+            }
+          },
+        }),
+      ]),
+      isAddRouteMode
+        ? el('p', {
+            class: 'hint',
+            text: 'If T3 saves this route using your existing session without redeeming a new code, this 2-minute code expires automatically.',
+          })
+        : null,
+      el('div', { class: 'minted-footer-actions' }, [
+        effectiveAttempts < effectiveMaxAttempts
+          ? el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              disabled: state.mintingRouteKey === rk,
+              text:
+                state.mintingRouteKey === rk ? 'Minting fresh code…' : 'Mint Fresh Code',
+              onclick: () => void mintRouteJit(host, route, minted.intent),
+            })
+          : el('span', {
+              class: 'hint',
+              text: `Retry limit reached (${effectiveAttempts}/${effectiveMaxAttempts}) for this route.`,
+            }),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: 'Hide Panel',
+          onclick: () => {
+            if (state.activeMintedRouteKeyByEnvId.get(host.envId) === rk) {
+              state.activeMintedRouteKeyByEnvId.delete(host.envId);
+            }
+            render(true);
+          },
+        }),
+      ]),
+    ]);
   }
 
   function render(force = false) {
@@ -468,7 +997,7 @@
           text: 'Enrollment session expired — paired hosts below remain active.',
         }),
         el('div', {
-          text: 'Generate a fresh Sync Missing / Enroll-Once QR in t3-hub to pair any remaining hosts.',
+          text: 'Generate a fresh Sync Missing / Enroll-Once QR in t3-hub to pair any remaining hosts or routes.',
         }),
       );
     } else if (summary && (summary.shellEquivalent || summary.warning)) {
@@ -487,30 +1016,72 @@
     }
 
     const hosts = Array.isArray(sess.hosts) ? sess.hosts : [];
-    const totalCount = hosts.length;
-    const pairedCount = hosts.filter((h) => h.linkState === 'LINKED').length;
-    const pct = totalCount > 0 ? Math.round((pairedCount / totalCount) * 100) : 0;
+    const totalHostCount = hosts.length;
+    const pairedHostCount = hosts.filter((h) => h.linkState === 'LINKED').length;
+    const totalRouteCount = hosts.reduce(
+      (sum, h) => sum + ((Array.isArray(h.routes) ? h.routes.length : 0) || 0),
+      0,
+    );
+    const pairedRouteCount = hosts.reduce(
+      (sum, h) =>
+        sum + (Array.isArray(h.routes) ? h.routes.filter((r) => r.paired).length : 0),
+      0,
+    );
+    const progressTotal = totalRouteCount > totalHostCount ? totalRouteCount : totalHostCount;
+    const progressDone = totalRouteCount > totalHostCount ? pairedRouteCount : pairedHostCount;
+    const pct = progressTotal > 0 ? Math.round((progressDone / progressTotal) * 100) : 0;
 
-    $('progress-label').textContent = `${pairedCount} of ${totalCount} host${totalCount === 1 ? '' : 's'} paired`;
+    $('progress-label').textContent =
+      totalRouteCount > totalHostCount
+        ? `${pairedHostCount}/${totalHostCount} host${totalHostCount === 1 ? '' : 's'} · ${pairedRouteCount}/${totalRouteCount} routes paired`
+        : `${pairedHostCount} of ${totalHostCount} host${totalHostCount === 1 ? '' : 's'} paired`;
     $('progress-pct').textContent = `${pct}%`;
     const bar = $('progress-bar');
-    bar.max = Math.max(1, totalCount);
-    bar.value = pairedCount;
+    bar.max = Math.max(1, progressTotal);
+    bar.value = progressDone;
 
     const completeBanner = $('enroll-complete-banner');
-    if (sess.allPaired) {
+    const completeTitle = $('complete-banner-title');
+    const completeHint = $('complete-banner-hint');
+    if (sess.allRoutesPaired) {
       completeBanner.classList.remove('hidden');
-      $('poll-indicator').textContent = 'Completed';
+      if (completeTitle) completeTitle.textContent = 'All matched hosts and routes paired ✓';
+      if (completeHint) {
+        completeHint.textContent =
+          'Every approved route across matched hosts is paired. You can still re-pair any route below while this session is active, or close this page.';
+      }
+      if (!state.sessionExpired) {
+        $('poll-indicator').textContent = state.pollPaused ? 'All paired · idle' : 'Live sync · 3s';
+      }
+    } else if (sess.allPaired) {
+      completeBanner.classList.remove('hidden');
+      if (completeTitle) {
+        completeTitle.textContent = 'All matched hosts paired ✓ — additional routes available';
+      }
+      if (completeHint) {
+        completeHint.textContent =
+          'Every host has at least one active route. You can close this page now, or add backup routes (Tailnet / LAN / Public / Relay) right below.';
+      }
     } else {
       completeBanner.classList.add('hidden');
     }
 
-    // Identify next actionable host to highlight
+    // Identify next actionable host (unpaired host first, then partially-paired host with remaining routes)
     const nextHost = !state.sessionExpired
-      ? hosts.find((h) => {
-          const eff = getEffectiveAttempts(h);
-          return h.linkState === 'PENDING_SYNC' && h.online && eff.attempts < eff.maxAttempts;
-        })
+      ? hosts.find(
+          (h) =>
+            !state.skippedEnvIds.has(h.envId) &&
+            h.linkState === 'PENDING_SYNC' &&
+            h.online &&
+            (h.routes || []).some((r) => r.routeState !== 'REVOKED' && !r.paired),
+        ) ||
+        hosts.find(
+          (h) =>
+            !state.skippedEnvIds.has(h.envId) &&
+            h.linkState === 'LINKED' &&
+            h.online &&
+            h.unpairedRouteCount > 0,
+        )
       : null;
     const activeEnvId = nextHost ? nextHost.envId : null;
 
@@ -526,294 +1097,273 @@
     }
 
     const cards = hosts.map((host) => {
+      const routes = Array.isArray(host.routes) ? host.routes : [];
       const isLinked = host.linkState === 'LINKED';
-      const isActive = !isLinked && host.envId === activeEnvId;
-      const minted = state.mintedByEnvId.get(host.envId) || null;
-      const isMintedExpired = state.expiredMintedEnvIds.has(host.envId) || state.sessionExpired;
+      const isSkipped = state.skippedEnvIds.has(host.envId);
+      const isHostBlocked =
+        state.sessionExpired ||
+        host.linkState === 'PENDING_APPROVAL' ||
+        host.linkState === 'OFFLINE_WAIT' ||
+        !host.online ||
+        host.linkState === 'DENIED' ||
+        host.linkState === 'REVOKED';
+      const isActive = !isHostBlocked && !isSkipped && host.envId === activeEnvId;
       const hostError = state.errorByEnvId.get(host.envId) || null;
-      const { attempts: effectiveAttempts, maxAttempts: effectiveMaxAttempts } =
-        getEffectiveAttempts(host);
-      const canPair =
-        !state.sessionExpired &&
-        host.linkState === 'PENDING_SYNC' &&
-        host.online &&
-        effectiveAttempts < effectiveMaxAttempts;
+      const effectiveMode = getEffectiveExperienceMode(host);
+      const activeRk = state.activeMintedRouteKeyByEnvId.get(host.envId) || null;
+      const probe = host.probe || null;
 
       const cardClasses = ['host-card'];
-      if (isLinked) cardClasses.push('host-card-linked');
-      else if (isActive) cardClasses.push('host-card-active');
+      if (isSkipped) cardClasses.push('host-card-skipped');
+      else if (isLinked && (!probe || !probe.stale)) cardClasses.push('host-card-linked');
+      else if (probe && (probe.status === 'paired_stale' || probe.status === 'possible_same_node' || probe.status === 'possible_unattributed')) {
+        cardClasses.push('host-card-warn');
+      } else if (isActive) {
+        cardClasses.push('host-card-active');
+      }
 
       const bodyNodes = [];
 
-      if (isLinked) {
+      if (isSkipped) {
         bodyNodes.push(
-          el('p', {
-            class: 'hint',
-            text: `Session active (${host.linkedProfile || host.desiredProfile}). Ready to use in T3.`,
-          }),
-        );
-      } else if (state.sessionExpired) {
-        bodyNodes.push(
-          el('p', {
-            class: 'hint',
-            text: 'Session expired before this host was paired. Create a new sync session in t3-hub.',
-          }),
-        );
-      } else if (host.linkState === 'PENDING_APPROVAL') {
-        bodyNodes.push(
-          el('p', {
-            class: 'hint',
-            text: 'Owner approval is required in t3-hub before this host can issue a pairing code.',
-          }),
-        );
-      } else if (host.linkState === 'OFFLINE_WAIT' || !host.online) {
-        bodyNodes.push(
-          el('p', {
-            class: 'hint',
-            text: 'Host is currently offline. Pair remaining hosts now and sync this host once it comes online.',
-          }),
-        );
-      } else if (host.linkState === 'DENIED' || host.linkState === 'REVOKED') {
-        bodyNodes.push(
-          el('p', {
-            class: 'hint',
-            text: `Host link is ${host.linkState.toLowerCase()} and cannot be paired from this session.`,
-          }),
-        );
-      } else if (minted && Array.isArray(minted.routes) && minted.routes.length > 0) {
-        const activeIdx = Math.min(
-          state.activeRouteIdxByEnvId.get(host.envId) || 0,
-          minted.routes.length - 1,
-        );
-        const activeRoute = minted.routes[activeIdx] || minted.routes[0];
-        const isMobileSurface = sess.surface === 'mobile';
-        const rawPrimaryHref =
-          sess.surface === 'browser'
-            ? activeRoute.pairUrl
-            : isMobileSurface
-              ? activeRoute.mobileDeepLink || activeRoute.mobileNitroDeepLink || activeRoute.deepLink
-              : activeRoute.deepLink;
-        const primarySafe = isSafeExternalHref(rawPrimaryHref, sess.surface !== 'browser');
-        const browserSafe = isSafeExternalHref(activeRoute.pairUrl, false);
-        const primaryText =
-          sess.surface === 'browser'
-            ? 'Open in Browser'
-            : isMobileSurface
-              ? state.copiedKey === `${host.envId}:launch`
-                ? 'Link Copied · Opening T3…'
-                : 'Copy Link & Open T3'
-              : 'Open in T3';
-
-        const routeSwitcher =
-          minted.routes.length > 1
-            ? el(
-                'div',
-                { class: 'route-pills', role: 'group', 'aria-label': `Routes for ${host.label}` },
-                minted.routes.map((rt, idx) =>
-                  el('button', {
-                    type: 'button',
-                    class: idx === activeIdx ? 'route-pill active' : 'route-pill',
-                    'aria-pressed': idx === activeIdx ? 'true' : 'false',
-                    text: rt.label ? `${rt.label} (${rt.transportClass})` : rt.transportClass,
-                    onclick: () => {
-                      state.activeRouteIdxByEnvId.set(host.envId, idx);
-                      render(true);
-                    },
-                  }),
-                ),
-              )
-            : null;
-
-        const mobilePairCallout =
-          isMobileSurface && !isMintedExpired
-            ? el('div', { class: 'mobile-pair-callout' }, [
-                el('strong', {
-                  class: 'mobile-pair-callout-title',
-                  text: 'Stock T3 Mobile (Play Store / App Store)',
-                }),
-                el('p', {
-                  class: 'hint',
-                  text: 'T3 mobile store builds ignore deep-link prefill for security. Tap Copy Link & Open T3, then paste once into Address — T3 fills both Address and Code automatically.',
-                }),
-              ])
-            : null;
-
-        const primaryActionNode =
-          !isMintedExpired && primarySafe
-            ? el('a', {
-                class: 'btn btn-primary',
-                href: rawPrimaryHref,
-                target: sess.surface === 'browser' ? '_blank' : null,
-                rel: sess.surface === 'browser' ? 'noopener noreferrer' : null,
-                text: primaryText,
-                onclick: isMobileSurface
-                  ? async (ev) => {
-                      ev.preventDefault();
-                      const copied = await copyTextWithFallback(activeRoute.pairUrl);
-                      if (copied) {
-                        markCopied(
-                          host.envId,
-                          'launch',
-                          `Copied pairing link for ${host.label}. Paste into Address in T3.`,
-                        );
-                      } else {
-                        announce(
-                          `Opening T3 for ${host.label}. Copy the pairing link below and paste into Address.`,
-                        );
-                      }
-                      launchSafeExternalHref(rawPrimaryHref, true);
-                    }
-                  : null,
-              })
-            : el('button', {
-                type: 'button',
-                class: 'btn btn-primary',
-                disabled: true,
-                text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
-              });
-
-        const copyPairingLinkNode =
-          !isMintedExpired && browserSafe
-            ? el('button', {
-                type: 'button',
-                class: 'btn btn-secondary',
-                text:
-                  state.copiedKey === `${host.envId}:pairUrl`
-                    ? 'Pairing Link Copied ✓'
-                    : 'Copy Pairing Link (Paste in Address)',
-                onclick: async () => {
-                  const copied = await copyTextWithFallback(activeRoute.pairUrl);
-                  if (copied) {
-                    markCopied(
-                      host.envId,
-                      'pairUrl',
-                      `Copied pairing link for ${host.label}. Paste into Address in T3.`,
-                    );
-                  } else {
-                    announce('Clipboard copy unavailable; use the address and code below.');
-                  }
-                },
-              })
-            : null;
-
-        const secondaryActionNode =
-          sess.surface !== 'browser'
-            ? !isMintedExpired && browserSafe
-              ? el('a', {
-                  class: 'btn btn-secondary',
-                  href: activeRoute.pairUrl,
-                  target: '_blank',
-                  rel: 'noopener noreferrer',
-                  text: 'Open in Browser',
-                })
-              : el('button', {
-                  type: 'button',
-                  class: 'btn btn-secondary',
-                  disabled: true,
-                  text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
-                })
-            : null;
-
-        bodyNodes.push(
-          el('div', { class: 'minted-panel' }, [
-            el('div', { class: 'minted-header' }, [
-              el('span', {
-                id: `mint-timer-${host.envId}`,
-                class: 'mono',
-                text: isMintedExpired ? 'Code expired · mint fresh code' : 'Expires in 02:00',
-              }),
-              el('span', {
-                class: 'mono',
-                text: `Attempt ${effectiveAttempts}/${effectiveMaxAttempts}`,
-              }),
-            ]),
-            routeSwitcher,
-            mobilePairCallout,
-            el('div', { class: 'minted-actions' }, [
-              primaryActionNode,
-              copyPairingLinkNode,
-              secondaryActionNode,
-            ]),
-            el('div', { class: 'code-row' }, [
-              el('div', { class: 'copy-field-meta' }, [
-                el('span', { class: 'copy-field-label', text: 'Address' }),
-                el('span', { class: 'code-value', text: activeRoute.url }),
-              ]),
-              el('button', {
-                type: 'button',
-                class: 'btn btn-secondary btn-sm',
-                disabled: isMintedExpired,
-                text: state.copiedKey === `${host.envId}:url` ? 'Copied ✓' : 'Copy Address',
-                onclick: async () => {
-                  const copied = await copyTextWithFallback(activeRoute.url);
-                  if (copied) {
-                    markCopied(host.envId, 'url', `Copied host address for ${host.label}`);
-                  } else {
-                    announce('Clipboard copy unavailable; select and copy the address manually.');
-                  }
-                },
-              }),
-            ]),
-            el('div', { class: 'code-row' }, [
-              el('div', { class: 'copy-field-meta' }, [
-                el('span', { class: 'copy-field-label', text: 'Pairing Code' }),
-                el('span', { class: 'code-value', text: minted.pairingCode }),
-              ]),
-              el('button', {
-                type: 'button',
-                class: 'btn btn-secondary btn-sm',
-                disabled: isMintedExpired,
-                text: state.copiedKey === `${host.envId}:code` ? 'Copied ✓' : 'Copy Code',
-                onclick: async () => {
-                  const copied = await copyTextWithFallback(minted.pairingCode);
-                  if (copied) {
-                    markCopied(host.envId, 'code', `Copied pairing code for ${host.label}`);
-                  } else {
-                    announce('Clipboard copy unavailable; select and copy the code manually.');
-                  }
-                },
-              }),
-            ]),
-            effectiveAttempts < effectiveMaxAttempts
-              ? el('button', {
-                  type: 'button',
-                  class: 'btn btn-secondary btn-sm',
-                  disabled: state.mintingEnvId === host.envId,
-                  text:
-                    state.mintingEnvId === host.envId
-                      ? 'Minting fresh code…'
-                      : 'Mint Fresh Code',
-                  onclick: () => void mintHostJit(host),
-                })
-              : el('p', {
-                  class: 'hint',
-                  text: `Retry limit reached (${effectiveAttempts}/${effectiveMaxAttempts}).`,
-                }),
+          el('div', { class: 'skipped-row' }, [
+            el('span', {
+              class: 'hint',
+              text: `${host.pairedRouteCount}/${host.totalRouteCount} routes paired · skipped for now.`,
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              'data-unskip-env-id': host.envId,
+              text: 'Show Routes',
+              onclick: () => {
+                state.skippedEnvIds.delete(host.envId);
+                render(true);
+              },
+            }),
           ]),
         );
-      } else if (canPair) {
-        const isMinting = state.mintingEnvId === host.envId;
-        bodyNodes.push(
-          el('button', {
-            type: 'button',
-            class: isActive ? 'btn btn-primary' : 'btn btn-secondary',
-            'data-pair-env-id': host.envId,
-            disabled: Boolean(state.mintingEnvId),
-            text: isMinting
-              ? 'Generating pairing code…'
-              : effectiveAttempts > 0
-                ? `Retry Pair (${effectiveAttempts}/${effectiveMaxAttempts})`
-                : 'Pair Now',
-            onclick: () => void mintHostJit(host),
-          }),
-        );
       } else {
-        bodyNodes.push(
-          el('p', {
-            class: 'hint',
-            text: `Retry limit reached (${effectiveAttempts}/${effectiveMaxAttempts}) for this session.`,
-          }),
-        );
+        const probeBanner = renderProbeBanner(host, isHostBlocked);
+        if (probeBanner) bodyNodes.push(probeBanner);
+
+        if (state.sessionExpired) {
+          bodyNodes.push(
+            el('p', {
+              class: 'hint',
+              text: 'Session expired. Generate a fresh Sync Missing / Enroll-Once QR in t3-hub to add more routes.',
+            }),
+          );
+        } else if (host.linkState === 'PENDING_APPROVAL') {
+          bodyNodes.push(
+            el('p', {
+              class: 'hint',
+              text: 'Owner approval is required in t3-hub before this host can issue a pairing code.',
+            }),
+          );
+        } else if (host.linkState === 'OFFLINE_WAIT' || !host.online) {
+          bodyNodes.push(
+            el('p', {
+              class: 'hint',
+              text: 'Host is currently offline. Pair remaining hosts now and sync this host once it comes online.',
+            }),
+          );
+        } else if (host.linkState === 'DENIED' || host.linkState === 'REVOKED') {
+          bodyNodes.push(
+            el('p', {
+              class: 'hint',
+              text: `Host link is ${host.linkState.toLowerCase()} and cannot be paired from this session.`,
+            }),
+          );
+        } else {
+          // Single coherent inline mode toggle: New Environment vs Add Route (NO separate page!)
+          const modeSwitcher = el(
+            'div',
+            {
+              class: 'route-pills mode-pills',
+              role: 'group',
+              'aria-label': `Enrollment mode for ${host.label}`,
+            },
+            [
+              el('button', {
+                type: 'button',
+                class: effectiveMode === 'new-environment' ? 'route-pill active' : 'route-pill',
+                'aria-pressed': effectiveMode === 'new-environment' ? 'true' : 'false',
+                'data-mode-env-id': host.envId,
+                'data-mode-value': 'new-environment',
+                text: 'New Environment',
+                onclick: () => {
+                  state.modeOverrideByEnvId.set(host.envId, 'new-environment');
+                  render(true);
+                },
+              }),
+              el('button', {
+                type: 'button',
+                class: effectiveMode === 'add-route' ? 'route-pill active' : 'route-pill',
+                'aria-pressed': effectiveMode === 'add-route' ? 'true' : 'false',
+                'data-mode-env-id': host.envId,
+                'data-mode-value': 'add-route',
+                text: 'Add Route (Already in T3)',
+                onclick: () => {
+                  state.modeOverrideByEnvId.set(host.envId, 'add-route');
+                  render(true);
+                },
+              }),
+            ],
+          );
+          bodyNodes.push(modeSwitcher);
+
+          if (routes.length === 0) {
+            bodyNodes.push(
+              el('p', {
+                class: 'hint',
+                text: 'No approved routes configured on this host in t3-hub.',
+              }),
+            );
+          } else {
+            const routeRows = routes.map((rt) => {
+              const rk = routeKey(host.envId, rt.endpointId);
+              const minted = state.mintedByRouteKey.get(rk) || null;
+              const isMintedOpen = activeRk === rk && minted !== null;
+              const isMinting = state.mintingRouteKey === rk;
+              const isRouteRevoked = rt.routeState === 'REVOKED' || rt.routeState === 'REMOVED';
+              const { attempts: effAttempts, maxAttempts: effMax } = getEffectiveRouteAttempts(
+                host,
+                rt,
+              );
+              const atLimit = effAttempts >= effMax;
+
+              let statusBadge;
+              if (isRouteRevoked) {
+                statusBadge = el('span', { class: 'badge badge-danger', text: 'Revoked' });
+              } else if (rt.paired && rt.stale) {
+                statusBadge = el('span', { class: 'badge badge-warn', text: 'Stale' });
+              } else if (rt.paired) {
+                statusBadge = el('span', { class: 'badge badge-ok', text: 'Paired ✓' });
+              } else if (atLimit) {
+                statusBadge = el('span', {
+                  class: 'badge badge-danger',
+                  text: `Limit ${effAttempts}/${effMax}`,
+                });
+              } else {
+                statusBadge = el('span', { class: 'badge badge-info', text: 'Available' });
+              }
+
+              const metaParts = [rt.transportClass];
+              if (rt.paired && rt.lastSeenAt) {
+                metaParts.push(`last seen ${formatRelativeTimestamp(rt.lastSeenAt)}`);
+              } else if (isRouteRevoked && rt.revokedAt) {
+                metaParts.push(`revoked ${formatRelativeTimestamp(rt.revokedAt)}`);
+              } else if (rt.lastProbeStatus === 'ok' && rt.lastProbeLatencyMs !== null) {
+                metaParts.push(`probe ${rt.lastProbeLatencyMs}ms`);
+              }
+
+              let actionBtn;
+              if (isRouteRevoked) {
+                actionBtn = el('button', {
+                  type: 'button',
+                  class: 'btn btn-secondary btn-sm',
+                  disabled: true,
+                  text: 'Revoked',
+                });
+              } else if (minted && !state.expiredMintedRouteKeys.has(rk)) {
+                actionBtn = el('button', {
+                  type: 'button',
+                  class: isMintedOpen ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm',
+                  'data-pair-env-id': host.envId,
+                  'data-pair-endpoint-id': rt.endpointId,
+                  text: isMintedOpen ? 'Active Below' : 'Show Code',
+                  onclick: () => {
+                    if (isMintedOpen) {
+                      state.activeMintedRouteKeyByEnvId.delete(host.envId);
+                    } else {
+                      state.activeMintedRouteKeyByEnvId.set(host.envId, rk);
+                    }
+                    render(true);
+                  },
+                });
+              } else if (atLimit) {
+                actionBtn = el('button', {
+                  type: 'button',
+                  class: 'btn btn-secondary btn-sm',
+                  disabled: true,
+                  text: `Limit ${effAttempts}/${effMax}`,
+                });
+              } else {
+                const isAddAction = !rt.paired && (isLinked || effectiveMode === 'add-route');
+                const btnIntent = rt.paired ? 're-pair' : isAddAction ? 'add-route' : 'pair';
+                const btnLabel = isMinting
+                  ? 'Minting…'
+                  : rt.paired
+                    ? 'Re-pair'
+                    : isAddAction
+                      ? 'Add Route'
+                      : effAttempts > 0
+                        ? `Retry (${effAttempts}/${effMax})`
+                        : 'Pair Route';
+                actionBtn = el('button', {
+                  type: 'button',
+                  class:
+                    !rt.paired && (isActive || isAddAction)
+                      ? 'btn btn-primary btn-sm'
+                      : 'btn btn-secondary btn-sm',
+                  disabled: Boolean(state.mintingRouteKey),
+                  'data-pair-env-id': host.envId,
+                  'data-pair-endpoint-id': rt.endpointId,
+                  'data-pair-intent': btnIntent,
+                  text: btnLabel,
+                  onclick: () => void mintRouteJit(host, rt, btnIntent),
+                });
+              }
+
+              const mintedPanelNode = isMintedOpen
+                ? renderMintedRoutePanel(sess, host, rt, minted, effectiveMode)
+                : null;
+
+              return el(
+                'div',
+                {
+                  class: isMintedOpen
+                    ? 'route-item route-item-active'
+                    : rt.paired
+                      ? 'route-item route-item-paired'
+                      : isRouteRevoked
+                        ? 'route-item route-item-revoked'
+                        : 'route-item',
+                  'data-route-id': rt.endpointId,
+                },
+                [
+                  el('div', { class: 'route-item-row' }, [
+                    el('div', { class: 'route-item-info' }, [
+                      el('div', { class: 'route-item-head' }, [
+                        el('span', { class: 'route-item-name', text: routeDisplayName(rt) }),
+                        statusBadge,
+                      ]),
+                      el('div', { class: 'route-url-caption', text: rt.url }),
+                      el('div', { class: 'route-meta-line', text: metaParts.join(' · ') }),
+                      isRouteRevoked
+                        ? el('div', {
+                            class: 'route-revoked-hint',
+                            text: 'Revoked by owner — generate a new session with route override in t3-hub to re-enable.',
+                          })
+                        : null,
+                    ]),
+                    el('div', { class: 'route-item-action' }, [actionBtn]),
+                  ]),
+                  mintedPanelNode,
+                ],
+              );
+            });
+
+            bodyNodes.push(
+              el(
+                'div',
+                { class: 'route-list', role: 'list', 'aria-label': `Routes for ${host.label}` },
+                routeRows,
+              ),
+            );
+          }
+        }
       }
 
       if (hostError) {
@@ -828,11 +1378,11 @@
               el('span', { class: tierBadgeClass(host.trustTier), text: host.trustTier }),
               el('span', {
                 class: 'badge badge-muted',
-                text: `${(host.routes && host.routes.length) || 0} route${(host.routes && host.routes.length) === 1 ? '' : 's'}`,
+                text: `${host.pairedRouteCount || 0}/${routes.length} route${routes.length === 1 ? '' : 's'}`,
               }),
             ]),
           ]),
-          linkStateBadge(host),
+          hostStatusBadge(host),
         ]),
         ...bodyNodes,
       ]);
@@ -851,37 +1401,53 @@
         `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionId)}`,
       );
       const hosts = Array.isArray(data.hosts) ? data.hosts : [];
-      let newlyPairedHost = null;
+      let newlyPairedAnnouncement = null;
 
       for (const h of hosts) {
-        if (h.linkState === 'LINKED') {
-          if (state.mintedByEnvId.has(h.envId)) {
-            state.mintedByEnvId.delete(h.envId);
-            state.expiredMintedEnvIds.delete(h.envId);
+        const routes = Array.isArray(h.routes) ? h.routes : [];
+        for (const rt of routes) {
+          const rk = routeKey(h.envId, rt.endpointId);
+          if (rt.paired) {
+            const minted = state.mintedByRouteKey.get(rk) || null;
+            // Clear only THIS route's minted panel once paired (and not freshly re-minted after pairing)
+            if (minted && minted.intent !== 're-pair') {
+              state.mintedByRouteKey.delete(rk);
+              state.expiredMintedRouteKeys.delete(rk);
+              if (state.activeMintedRouteKeyByEnvId.get(h.envId) === rk) {
+                state.activeMintedRouteKeyByEnvId.delete(h.envId);
+              }
+            }
+            if (!state.previousPairedRouteKeys.has(rk) && state.session !== null) {
+              newlyPairedAnnouncement = `${h.label} (${routeDisplayName(rt)}) paired successfully.`;
+              recordBrowserRouteHint(h.envId, h.label, rt, 'paired');
+            }
+            state.previousPairedRouteKeys.add(rk);
           }
-          if (!state.previousLinkedEnvIds.has(h.envId) && state.session !== null) {
-            newlyPairedHost = h;
+        }
+        if (h.linkState === 'LINKED') {
+          if (!state.previousLinkedEnvIds.has(h.envId) && state.session !== null && !newlyPairedAnnouncement) {
+            newlyPairedAnnouncement = `${h.label} paired successfully.`;
           }
           state.previousLinkedEnvIds.add(h.envId);
         }
       }
 
       state.session = data;
-      $('poll-indicator').textContent = data.allPaired ? 'Completed' : 'Live sync · 3s';
-      render(false);
 
-      if (newlyPairedHost) {
-        announce(`${newlyPairedHost.label} paired successfully.`);
-        const nextBtn = document.querySelector('.host-card-active [data-pair-env-id]');
-        if (nextBtn && typeof nextBtn.focus === 'function') {
-          nextBtn.focus();
-        }
+      // Never lock out the launchpad when allPaired is true while backup routes remain or Re-pair is available!
+      // Only pause background polling when every route is paired AND no active minted code is waiting.
+      if (data.allRoutesPaired && state.mintedByRouteKey.size === 0) {
+        state.pollPaused = true;
+        $('poll-indicator').textContent = 'All paired · idle';
+      } else {
+        state.pollPaused = false;
+        $('poll-indicator').textContent = 'Live sync · 3s';
       }
 
-      if (data.allPaired) {
-        state.stopped = true;
-        stopTimers();
-        announce('All matched hosts are paired.');
+      render(false);
+
+      if (newlyPairedAnnouncement) {
+        announce(newlyPairedAnnouncement);
       }
     } catch (err) {
       if (err.status === 429) {
@@ -902,7 +1468,7 @@
       }
     } finally {
       state.pollInFlight = false;
-      if (!state.stopped) {
+      if (!state.stopped && !state.pollPaused) {
         scheduleNextPoll(nextDelayMs);
       }
     }

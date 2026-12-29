@@ -5208,6 +5208,108 @@
     }
     wrap.appendChild(envSection);
 
+    if (isRegistered && entry.deviceId) {
+      const routesSection = el('div', { class: 'drawer-section' }, [
+        el('h4', { text: 'Per-Route Pairing & Revocation' }),
+      ]);
+      const routesBody = el('div', {}, [
+        el('p', { class: 'hint', text: 'Loading per-route state…' }),
+      ]);
+      routesSection.appendChild(routesBody);
+      wrap.appendChild(routesSection);
+
+      void (async () => {
+        try {
+          const linkRes = await api(`/hub/api/v1/devices/${encodeURIComponent(entry.deviceId)}/links`);
+          const links = Array.isArray(linkRes && linkRes.links) ? linkRes.links : [];
+          const routeRows = [];
+          for (const lnk of links) {
+            for (const rt of Array.isArray(lnk.routes) ? lnk.routes : []) {
+              routeRows.push({
+                envId: lnk.envId,
+                envLabel: lnk.envLabel,
+                ...rt,
+              });
+            }
+          }
+          if (routeRows.length === 0) {
+            routesBody.replaceChildren(
+              el('p', { class: 'hint', text: 'No environment routes linked for this device yet.' }),
+            );
+            return;
+          }
+          routesBody.replaceChildren(
+            el('div', { class: 'table-wrap' }, [
+              el('table', { class: 'data-table' }, [
+                el(
+                  'thead',
+                  {},
+                  el('tr', {}, [
+                    el('th', { text: 'Host' }),
+                    el('th', { text: 'Route' }),
+                    el('th', { text: 'State' }),
+                    el('th', { text: 'Last Seen' }),
+                    el('th', { text: 'Action' }),
+                  ]),
+                ),
+                el(
+                  'tbody',
+                  {},
+                  routeRows.map((rr) => {
+                    const stCls =
+                      rr.state === 'LINKED'
+                        ? 'badge badge-ok'
+                        : rr.state === 'REVOKED'
+                          ? 'badge badge-danger'
+                          : 'badge badge-muted';
+                    return el('tr', {}, [
+                      el('td', { text: rr.envLabel }),
+                      el('td', {}, [
+                        el('strong', { text: rr.label || rr.transportClass }),
+                        el('div', { class: 'hint mono', text: rr.url }),
+                      ]),
+                      el('td', {}, el('span', { class: stCls, text: rr.state })),
+                      el('td', { class: 'mono', text: formatShortTime(rr.lastSeenAt || rr.linkedAt) }),
+                      el(
+                        'td',
+                        {},
+                        rr.state === 'LINKED'
+                          ? el('button', {
+                              type: 'button',
+                              class: 'btn btn-danger btn-sm',
+                              text: 'Revoke Route',
+                              onclick: async () => {
+                                try {
+                                  await api(
+                                    `/hub/api/v1/devices/${encodeURIComponent(entry.deviceId)}/links/${encodeURIComponent(rr.envId)}/routes/${encodeURIComponent(rr.endpointId)}/revoke`,
+                                    { method: 'POST', body: {} },
+                                  );
+                                  showToast(
+                                    `Revoked ${rr.label || rr.transportClass} route on ${rr.envLabel}.`,
+                                  );
+                                  closeDrawer();
+                                  await refreshActiveTabAfterMutation('devices');
+                                } catch (err) {
+                                  showToast(err.message, true);
+                                }
+                              },
+                            })
+                          : el('span', { class: 'hint', text: '—' }),
+                      ),
+                    ]);
+                  }),
+                ),
+              ]),
+            ]),
+          );
+        } catch (err) {
+          routesBody.replaceChildren(
+            el('p', { class: 'hint', text: `Could not load per-route state: ${err.message}` }),
+          );
+        }
+      })();
+    }
+
     const lifecycleSection = el('div', { class: 'drawer-section' }, [
       el('h4', { text: 'Containment & Lifecycle' }),
     ]);
@@ -5433,10 +5535,18 @@
               const cls =
                 cell.status === 'paired'
                   ? 'badge badge-ok'
-                  : cell.status === 'offline'
-                    ? 'badge badge-muted'
-                    : 'badge badge-warn';
-              return el('td', {}, el('span', { class: cls, text: cell.status }));
+                  : cell.status === 'partial'
+                    ? 'badge badge-info'
+                    : cell.status === 'offline'
+                      ? 'badge badge-muted'
+                      : 'badge badge-warn';
+              const badgeText =
+                cell.status === 'partial' && cell.totalRouteCount > 1
+                  ? `${cell.pairedRouteCount || 0}/${cell.totalRouteCount} routes`
+                  : cell.status === 'paired' && cell.totalRouteCount > 1
+                    ? `paired (${cell.pairedRouteCount || cell.totalRouteCount}/${cell.totalRouteCount})`
+                    : cell.status;
+              return el('td', {}, el('span', { class: cls, text: badgeText }));
             }),
             el(
               'td',
@@ -5454,7 +5564,10 @@
                   ? el('button', {
                       type: 'button',
                       class: 'btn btn-primary btn-sm',
-                      text: `Sync Missing (${row.missingEnvIds.length})`,
+                      text:
+                        row.missingRouteCount && row.missingRouteCount > row.missingEnvIds.length
+                          ? `Sync Missing (${row.missingEnvIds.length} · ${row.missingRouteCount} routes)`
+                          : `Sync Missing (${row.missingEnvIds.length})`,
                       onclick: () => void syncMissingHostsEnrollOnce(row, regRec),
                     })
                   : null,
@@ -6187,14 +6300,27 @@
     const hostListWrap = el('div', { class: 'enroll-modal-host-list', id: 'enroll-modal-hosts' });
     const desktopLinksWrap = el('div', { class: 'enroll-desktop-links hidden', id: 'enroll-desktop-links' });
 
-    const renderSessionHosts = (hosts, allPaired) => {
+    const renderSessionHosts = (hosts, allPaired, allRoutesPaired) => {
       const list = Array.isArray(hosts) ? hosts : [];
       const linked = list.filter((h) => h.linkState === 'LINKED').length;
-      progressText.textContent = allPaired
-        ? `All ${list.length} host(s) paired ✓`
-        : `${linked} / ${list.length} paired`;
+      const totalRoutes = list.reduce(
+        (sum, h) => sum + ((Array.isArray(h.routes) ? h.routes.length : 0) || 0),
+        0,
+      );
+      const pairedRoutes = list.reduce(
+        (sum, h) =>
+          sum + (Array.isArray(h.routes) ? h.routes.filter((r) => r.paired).length : 0),
+        0,
+      );
+      progressText.textContent = allRoutesPaired
+        ? `All ${list.length} host(s) & ${totalRoutes} route(s) paired ✓`
+        : allPaired
+          ? `${linked}/${list.length} hosts paired · ${pairedRoutes}/${totalRoutes} routes`
+          : `${linked}/${list.length} paired`;
       hostListWrap.replaceChildren(
         ...list.map((h) => {
+          const totalR = Array.isArray(h.routes) ? h.routes.length : 0;
+          const pairedR = Array.isArray(h.routes) ? h.routes.filter((r) => r.paired).length : 0;
           const stClass =
             h.linkState === 'LINKED'
               ? 'badge badge-ok'
@@ -6205,7 +6331,9 @@
                   : 'badge badge-info';
           const stLabel =
             h.linkState === 'LINKED'
-              ? 'Paired ✓'
+              ? totalR > 1
+                ? `Paired (${pairedR}/${totalR} routes)`
+                : 'Paired ✓'
               : h.linkState === 'PENDING_APPROVAL'
                 ? 'Pending Approval'
                 : h.linkState === 'OFFLINE_WAIT' || !h.online
@@ -6222,7 +6350,7 @@
       );
     };
 
-    renderSessionHosts(sessionRes.hosts || [], false);
+    renderSessionHosts(sessionRes.hosts || [], false, false);
 
     const updateTimer = () => {
       const expMs = Date.parse(sessionRes.expiresAt);
@@ -6535,11 +6663,15 @@
         const poll = await api(
           `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionRes.sessionId)}`,
         );
-        renderSessionHosts(poll.hosts || [], Boolean(poll.allPaired));
-        if (poll.allPaired || poll.revokedAt) {
+        renderSessionHosts(
+          poll.hosts || [],
+          Boolean(poll.allPaired),
+          Boolean(poll.allRoutesPaired),
+        );
+        if (poll.allRoutesPaired || poll.revokedAt) {
           stopEnrollSessionPolling();
-          if (poll.allPaired) {
-            showToast(`All hosts paired for ${sessionRes.device.label}.`);
+          if (poll.allRoutesPaired) {
+            showToast(`All hosts and routes paired for ${sessionRes.device.label}.`);
             await loadDevices();
           }
         }

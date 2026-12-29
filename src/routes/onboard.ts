@@ -16,6 +16,7 @@ import type {
   DeviceEnvLinkState,
   DevicePolicyPreset,
   DeviceRecord,
+  DeviceRouteLinkRecord,
   DeviceSurface,
   EndpointApprovalStatus,
   EndpointProbeStatus,
@@ -93,6 +94,8 @@ const DEFAULT_ENROLL_SESSION_TTL_SECONDS = 600;
 const MIN_ENROLL_SESSION_TTL_SECONDS = 60;
 const MAX_ENROLL_SESSION_TTL_SECONDS = 900;
 const MAX_HOST_MINT_ATTEMPTS = 3;
+const MAX_ROUTE_MINT_ATTEMPTS = 3;
+export const PROBE_STALE_THRESHOLD_MS = 24 * 60 * 60 * 1000;
 const ENROLL_TICKET_LOCKOUT_ATTEMPTS = 5;
 const ENROLL_TICKET_FAIL_RATE_LIMIT_PER_MIN = 20;
 const ENROLL_CLAIM_IP_RATE_LIMIT_PER_MIN = 20;
@@ -111,6 +114,56 @@ export interface OnboardRoutesDeps {
   nowFn?: () => number;
 }
 
+export type HostMintIntent = 'pair' | 'add-route' | 're-pair';
+export type OnboardRouteLinkState = 'UNPAIRED' | 'PENDING_SYNC' | 'LINKED' | 'REVOKED' | 'REMOVED';
+export type HostProbeStatus =
+  | 'paired_live'
+  | 'paired_stale'
+  | 'possible_same_node'
+  | 'possible_unattributed'
+  | 'not_paired'
+  | 'unverifiable';
+export type HostGuidanceMode =
+  | 'add_route'
+  | 'paired_all_routes'
+  | 'verify_then_choose'
+  | 'new_environment';
+
+export interface HostProbeEvidenceItem {
+  source:
+    | 'live_session'
+    | 'cached_db'
+    | 'same_tailscale_node'
+    | 'unattributed_host_session';
+  confidence: 'verified' | 'inferred' | 'unverified';
+  stale: boolean;
+  sessionId: string | null;
+  clientLabel: string | null;
+  deviceType: string | null;
+  connected: boolean | null;
+  endpointId: string | null;
+  routeLabel: string | null;
+  transportClass: string | null;
+  observedAt: string | null;
+  summary: string;
+}
+
+export interface HostProbeDto {
+  status: HostProbeStatus;
+  recommendedExperience: HostGuidanceMode;
+  appStateVerifiable: false;
+  snapshotFresh: boolean;
+  snapshotCheckedAt: string;
+  freshnessWindowSeconds: number;
+  lastSeenAt: string | null;
+  stale: boolean;
+  activeSessionCount: number;
+  pairedRouteCount: number;
+  unpairedRouteCount: number;
+  totalRouteCount: number;
+  evidence: HostProbeEvidenceItem[];
+}
+
 export interface OnboardSessionRouteSummary {
   endpointId: string;
   label: string | null;
@@ -118,9 +171,26 @@ export interface OnboardSessionRouteSummary {
   transportClass: string;
   purpose: EndpointPurpose;
   priority: number;
+  lastProbeStatus: EndpointProbeStatus | null;
+  lastProbeLatencyMs: number | null;
+  routeState: OnboardRouteLinkState;
+  paired: boolean;
+  sessionId: string | null;
+  linkedAt: string | null;
+  lastSeenAt: string | null;
+  stale: boolean;
+  revokedAt: string | null;
+  attempts: number;
+  maxAttempts: number;
 }
 
-export interface OnboardSessionMintedRoute extends OnboardSessionRouteSummary {
+export interface OnboardSessionMintedRoute {
+  endpointId: string;
+  label: string | null;
+  url: string;
+  transportClass: string;
+  purpose: EndpointPurpose;
+  priority: number;
   pairUrl: string;
   deepLink: string;
   mobileDeepLink: string;
@@ -138,6 +208,10 @@ export interface OnboardSessionHostStatusDto {
   attempts: number;
   maxAttempts: number;
   online: boolean;
+  pairedRouteCount: number;
+  unpairedRouteCount: number;
+  totalRouteCount: number;
+  probe: HostProbeDto;
   routes: OnboardSessionRouteSummary[];
 }
 
@@ -153,6 +227,7 @@ export interface OnboardSessionGetResponse {
   bound: boolean;
   blastRadiusSummary: BlastRadiusDisclosure;
   allPaired: boolean;
+  allRoutesPaired: boolean;
   hosts: OnboardSessionHostStatusDto[];
 }
 
@@ -275,6 +350,94 @@ function extractDeviceIdFromLabel(label: string | null): string | null {
   const dotMatch = /·\s*([0-9a-f]{4})$/i.exec(label.trim());
   if (dotMatch?.[1]) return dotMatch[1].toLowerCase();
   return null;
+}
+
+function latestIso(a: string | null | undefined, b: string | null | undefined): string | null {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isNaN(aMs)) return b;
+  if (Number.isNaN(bMs)) return a;
+  return bMs > aMs ? b : a;
+}
+
+function buildRouteTag(
+  ep: EnvironmentEndpointRecord,
+  allEndpoints: readonly EnvironmentEndpointRecord[],
+): string {
+  const sameClassCount = allEndpoints.filter(
+    (other) => other.transport_class === ep.transport_class,
+  ).length;
+  if (sameClassCount > 1) {
+    return `${ep.transport_class}:${ep.id.slice(0, 4).toLowerCase()}`;
+  }
+  return ep.transport_class;
+}
+
+function formatRoutePairingLabel(
+  device: DeviceRecord,
+  ep: EnvironmentEndpointRecord,
+  allEndpoints: readonly EnvironmentEndpointRecord[],
+): string {
+  const suffix = `-${device.id}`;
+  const rawBase = device.label.toLowerCase().endsWith(suffix.toLowerCase())
+    ? device.label.slice(0, device.label.length - suffix.length).trim()
+    : device.label.trim();
+  const tag = `[${buildRouteTag(ep, allEndpoints)}]`;
+  const maxBaseLen = Math.max(4, 60 - tag.length - suffix.length - 1);
+  const base = rawBase.slice(0, maxBaseLen).trim() || 'Device';
+  return `${base} ${tag}${suffix}`;
+}
+
+function matchEndpointFromClientLabel(
+  clientLabel: string | null,
+  endpoints: readonly EnvironmentEndpointRecord[],
+): EnvironmentEndpointRecord | null {
+  if (!clientLabel) return null;
+  const match = /\[([^\]]+)\](?:-[0-9a-f]{4}|·\s*[0-9a-f]{4})$/i.exec(clientLabel.trim());
+  if (!match?.[1]) return null;
+  const rawTag = match[1].trim().toLowerCase();
+  for (const ep of endpoints) {
+    if (buildRouteTag(ep, endpoints).toLowerCase() === rawTag) {
+      return ep;
+    }
+  }
+  // Fallback: match transport_class if unique
+  const byTransport = endpoints.filter((ep) => ep.transport_class.toLowerCase() === rawTag);
+  if (byTransport.length === 1) return byTransport[0]!;
+  return null;
+}
+
+function doesDeviceTypeMatchSurface(deviceType: string | null, surface: DeviceSurface): boolean {
+  if (!deviceType) return true;
+  const lower = deviceType.trim().toLowerCase();
+  if (!lower) return true;
+  if (lower === 'bot' || lower === 'mcp' || lower === 'server') return false;
+  if (surface === 'mobile') {
+    return (
+      lower.includes('mobile') ||
+      lower.includes('ios') ||
+      lower.includes('android') ||
+      lower.includes('phone') ||
+      lower.includes('tablet')
+    );
+  }
+  if (surface === 'browser') {
+    return (
+      lower.includes('browser') ||
+      lower.includes('web') ||
+      lower.includes('chrome') ||
+      lower.includes('safari') ||
+      lower.includes('firefox')
+    );
+  }
+  return (
+    lower.includes('desktop') ||
+    lower.includes('mac') ||
+    lower.includes('win') ||
+    lower.includes('linux')
+  );
 }
 
 function normalizeDeviceSurface(raw: unknown): DeviceSurface {
@@ -936,15 +1099,25 @@ export class OnboardRoutes {
       pairedCount: number;
       totalEligibleHosts: number;
       missingEnvIds: string[];
+      missingRouteCount: number;
       cells: Record<
         string,
-        { status: 'paired' | 'missing' | 'offline'; sessionIds: string[] }
+        {
+          status: 'paired' | 'partial' | 'missing' | 'offline';
+          sessionIds: string[];
+          pairedRouteCount: number;
+          totalRouteCount: number;
+          pairedRouteIds: string[];
+          missingRouteIds: string[];
+          revokedRouteIds: string[];
+        }
       >;
     }>;
     sessions: ClassifiedSessionDto[];
     protectedSessions: ReturnType<HubDatabase['listProtectedSessions']>;
     pendingRevocations: ReturnType<HubDatabase['listPendingActions']>;
     deviceEnvLinks: DeviceEnvLinkRecord[];
+    deviceRouteLinks: DeviceRouteLinkRecord[];
     reconcileFrozen: ReconcileFrozenState;
     onboardDefaultPolicy: OnboardDefaultPolicy;
   }> {
@@ -1049,10 +1222,38 @@ export class OnboardRoutes {
     const linkByDeviceEnv = new Map<string, DeviceEnvLinkRecord>(
       allDeviceEnvLinks.map((l) => [`${l.device_id}:${l.env_id}`, l]),
     );
+    const allDeviceRouteLinks = this.db.listDeviceRouteLinks();
+    const routeLinksByDeviceEnv = new Map<string, DeviceRouteLinkRecord[]>();
+    for (const rl of allDeviceRouteLinks) {
+      const k = `${rl.device_id}:${rl.env_id}`;
+      const arr = routeLinksByDeviceEnv.get(k) ?? [];
+      arr.push(rl);
+      routeLinksByDeviceEnv.set(k, arr);
+    }
+    const approvedRoutesByEnv = new Map<string, EnvironmentEndpointRecord[]>();
+    for (const env of eligibleHosts) {
+      approvedRoutesByEnv.set(
+        env.id,
+        orderApprovedEndpointsForHuman(this.db.listEnvironmentEndpoints(env.id)),
+      );
+    }
+
     const coverageMatrix = devices.map((device) => {
-      const cells: Record<string, { status: 'paired' | 'missing' | 'offline'; sessionIds: string[] }> = {};
+      const cells: Record<
+        string,
+        {
+          status: 'paired' | 'partial' | 'missing' | 'offline';
+          sessionIds: string[];
+          pairedRouteCount: number;
+          totalRouteCount: number;
+          pairedRouteIds: string[];
+          missingRouteIds: string[];
+          revokedRouteIds: string[];
+        }
+      > = {};
       const missingEnvIds: string[] = [];
       let pairedCount = 0;
+      let missingRouteCount = 0;
 
       // Respect device policy_preset (for non-manual presets) and exclude PENDING_APPROVAL/DENIED/REVOKED links
       const policyTargetIds =
@@ -1074,28 +1275,114 @@ export class OnboardRoutes {
               );
 
       for (const env of eligibleHosts) {
+        const approvedEps = approvedRoutesByEnv.get(env.id) ?? [];
+        const routeLinks = routeLinksByDeviceEnv.get(`${device.id}:${env.id}`) ?? [];
+        const routeLinkByEpId = new Map(routeLinks.map((rl) => [rl.endpoint_id, rl]));
         const liveIds = livePairedByDeviceAndEnv.get(`${device.id}:${env.id}`) ?? [];
-        if (liveIds.length > 0) {
-          cells[env.id] = { status: 'paired', sessionIds: liveIds };
-          pairedCount += 1;
-        } else if (env.online !== 1 || !snapshots.has(env.id)) {
+        const liveSet = new Set(liveIds);
+        const existingLink = linkByDeviceEnv.get(`${device.id}:${env.id}`);
+        const blockedByLinkState =
+          existingLink !== undefined &&
+          (existingLink.state === 'PENDING_APPROVAL' ||
+            existingLink.state === 'DENIED' ||
+            existingLink.state === 'REVOKED' ||
+            existingLink.state === 'REMOVED' ||
+            existingLink.approval_status === 'pending' ||
+            existingLink.approval_status === 'denied');
+
+        const pairedRouteIds: string[] = [];
+        const revokedRouteIds: string[] = [];
+        const missingRouteIds: string[] = [];
+
+        if (env.online !== 1 || !snapshots.has(env.id)) {
           const trackedOffline = issuedList
             .filter((i) => i.env_id === env.id && i.device_id === device.id)
             .map((i) => i.session_id);
-          cells[env.id] = { status: 'offline', sessionIds: trackedOffline };
-        } else {
-          cells[env.id] = { status: 'missing', sessionIds: [] };
-          const existingLink = linkByDeviceEnv.get(`${device.id}:${env.id}`);
-          const blockedByLinkState =
-            existingLink !== undefined &&
-            (existingLink.state === 'PENDING_APPROVAL' ||
-              existingLink.state === 'DENIED' ||
-              existingLink.state === 'REVOKED' ||
-              existingLink.state === 'REMOVED' ||
-              existingLink.approval_status === 'pending' ||
-              existingLink.approval_status === 'denied');
-          if (!blockedByLinkState && policyTargetIds.has(env.id)) {
+          for (const ep of approvedEps) {
+            const rl = routeLinkByEpId.get(ep.id);
+            if (rl?.state === 'LINKED') pairedRouteIds.push(ep.id);
+            else if (rl?.state === 'REVOKED' || rl?.state === 'REMOVED') revokedRouteIds.push(ep.id);
+            else missingRouteIds.push(ep.id);
+          }
+          cells[env.id] = {
+            status: 'offline',
+            sessionIds: trackedOffline,
+            pairedRouteCount: pairedRouteIds.length,
+            totalRouteCount: approvedEps.length,
+            pairedRouteIds,
+            missingRouteIds,
+            revokedRouteIds,
+          };
+          continue;
+        }
+
+        // Online host with live snapshot: evaluate per-route paired state accurately
+        const issuedForDeviceEnv = issuedList.filter(
+          (i) => i.env_id === env.id && i.device_id === device.id && liveSet.has(i.session_id),
+        );
+        const liveAttributedEpIds = new Set<string>();
+        for (const isRow of issuedForDeviceEnv) {
+          if (isRow.endpoint_id) liveAttributedEpIds.add(isRow.endpoint_id);
+        }
+        for (const rl of routeLinks) {
+          if (
+            rl.state === 'LINKED' &&
+            (rl.session_id === null || liveSet.has(rl.session_id)) &&
+            liveIds.length > 0
+          ) {
+            liveAttributedEpIds.add(rl.endpoint_id);
+          }
+        }
+        // Single-route host fallback: if the device has a live session and only 1 approved route exists
+        if (
+          liveIds.length > 0 &&
+          approvedEps.length === 1 &&
+          routeLinkByEpId.get(approvedEps[0]!.id)?.state !== 'REVOKED'
+        ) {
+          liveAttributedEpIds.add(approvedEps[0]!.id);
+        }
+
+        for (const ep of approvedEps) {
+          const rl = routeLinkByEpId.get(ep.id);
+          if (rl?.state === 'REVOKED' || rl?.state === 'REMOVED') {
+            revokedRouteIds.push(ep.id);
+          } else if (liveAttributedEpIds.has(ep.id)) {
+            pairedRouteIds.push(ep.id);
+          } else {
+            missingRouteIds.push(ep.id);
+          }
+        }
+
+        if (liveIds.length > 0) {
+          // Determine whether all non-revoked routes are paired or some backup routes remain unpaired
+          const isPartial = approvedEps.length > 1 && missingRouteIds.length > 0;
+          cells[env.id] = {
+            status: isPartial ? 'partial' : 'paired',
+            sessionIds: liveIds,
+            pairedRouteCount: pairedRouteIds.length,
+            totalRouteCount: approvedEps.length,
+            pairedRouteIds,
+            missingRouteIds,
+            revokedRouteIds,
+          };
+          pairedCount += 1;
+          if (isPartial && !blockedByLinkState && policyTargetIds.has(env.id)) {
             missingEnvIds.push(env.id);
+            missingRouteCount += missingRouteIds.length;
+          }
+        } else {
+          cells[env.id] = {
+            status: 'missing',
+            sessionIds: [],
+            pairedRouteCount: 0,
+            totalRouteCount: approvedEps.length,
+            pairedRouteIds: [],
+            missingRouteIds,
+            revokedRouteIds,
+          };
+          if (!blockedByLinkState && policyTargetIds.has(env.id) && missingRouteIds.length > 0) {
+            missingEnvIds.push(env.id);
+            missingRouteCount += missingRouteIds.length;
           }
         }
       }
@@ -1108,6 +1395,7 @@ export class OnboardRoutes {
         pairedCount,
         totalEligibleHosts: eligibleHosts.length,
         missingEnvIds,
+        missingRouteCount,
         cells,
       };
     });
@@ -1134,6 +1422,7 @@ export class OnboardRoutes {
       protectedSessions: protectedList,
       pendingRevocations: this.db.listPendingActions(true),
       deviceEnvLinks: allDeviceEnvLinks,
+      deviceRouteLinks: allDeviceRouteLinks,
       reconcileFrozen: this.db.getReconcileFrozen(),
       onboardDefaultPolicy: this.db.getOnboardDefaultPolicy(),
     };
@@ -1393,6 +1682,7 @@ export class OnboardRoutes {
   ): void {
     const nowIso = new Date(this.nowFn()).toISOString();
     const issuedActive = this.db.listIssuedSessions({ deviceId: device.id, onlyActive: true });
+    const issuedByEnvSid = new Map(issuedActive.map((r) => [`${r.env_id}:${r.session_id}`, r]));
     const issuedByEnv = new Map<string, Set<string>>();
     for (const row of issuedActive) {
       const set = issuedByEnv.get(row.env_id) ?? new Set<string>();
@@ -1402,12 +1692,33 @@ export class OnboardRoutes {
 
     for (const env of sessionEnvs) {
       const snap = snapshots.get(env.id);
-      let liveMatched = false;
+      const approvedEndpoints = orderApprovedEndpointsForHuman(
+        this.db.listEnvironmentEndpoints(env.id),
+      );
+      const approvedEpById = new Map(approvedEndpoints.map((ep) => [ep.id, ep]));
+      const existingRouteLinks = this.db.listDeviceRouteLinks({
+        deviceId: device.id,
+        envId: env.id,
+      });
+      const routeLinkByEpId = new Map(existingRouteLinks.map((rl) => [rl.endpoint_id, rl]));
+      const routeLinkBySid = new Map<string, DeviceRouteLinkRecord>();
+      for (const rl of existingRouteLinks) {
+        if (rl.session_id) routeLinkBySid.set(rl.session_id, rl);
+      }
+
+      const liveSessions: Array<{
+        sid: string;
+        clientLabel: string | null;
+        issuedAt: string | null;
+        lastConnectedAt: string | null;
+        observedAt: string;
+      }> = [];
+
       if (snap) {
         const trackedSet = issuedByEnv.get(env.id) ?? new Set<string>();
         for (const raw of snap.clientSessions) {
           const sid = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : null;
-          if (!sid || sid === env.dpop_session_id) continue;
+          if (!sid || sid === env.dpop_session_id || raw['current'] === true) continue;
           const client =
             raw['client'] && typeof raw['client'] === 'object'
               ? (raw['client'] as Record<string, unknown>)
@@ -1415,19 +1726,188 @@ export class OnboardRoutes {
           const clientLabel = typeof client?.['label'] === 'string' ? client['label'] : null;
           const suffix = extractDeviceIdFromLabel(clientLabel);
           if (trackedSet.has(sid) || suffix === device.id) {
-            liveMatched = true;
+            const issuedAt = typeof raw['issuedAt'] === 'string' ? raw['issuedAt'] : null;
+            const lastConnectedAt =
+              typeof raw['lastConnectedAt'] === 'string' ? raw['lastConnectedAt'] : null;
+            const observedAt = latestIso(lastConnectedAt, issuedAt) ?? nowIso;
+            liveSessions.push({ sid, clientLabel, issuedAt, lastConnectedAt, observedAt });
+          }
+        }
+
+        const activeHostPairingIds = new Set<string>();
+        for (const pl of snap.pairingLinks) {
+          if (typeof pl['id'] === 'string') activeHostPairingIds.add(pl['id']);
+        }
+
+        // Track already-attributed endpoints in this live snapshot pass
+        const attributedEndpoints = new Set<string>();
+        const unattributedSessions: typeof liveSessions = [];
+
+        // Pass 1: Direct attribution via issued_sessions.endpoint_id, device_route_links.session_id, or route-tagged clientLabel
+        for (const s of liveSessions) {
+          const issuedRow = issuedByEnvSid.get(`${env.id}:${s.sid}`) ?? null;
+          let matchedEpId: string | null = null;
+          if (issuedRow?.endpoint_id && approvedEpById.has(issuedRow.endpoint_id)) {
+            matchedEpId = issuedRow.endpoint_id;
+          } else {
+            const bySid = routeLinkBySid.get(s.sid);
+            if (bySid && approvedEpById.has(bySid.endpoint_id)) {
+              matchedEpId = bySid.endpoint_id;
+            } else {
+              const byLabel = matchEndpointFromClientLabel(s.clientLabel, approvedEndpoints);
+              if (byLabel) matchedEpId = byLabel.id;
+            }
+          }
+
+          if (matchedEpId) {
+            const existingRl = routeLinkByEpId.get(matchedEpId);
+            // Security: never resurrect an explicitly REVOKED/REMOVED route link!
+            if (existingRl?.state !== 'REVOKED' && existingRl?.state !== 'REMOVED') {
+              attributedEndpoints.add(matchedEpId);
+              this.db.upsertIssuedSession({
+                envId: env.id,
+                sessionId: s.sid,
+                kind: 'human',
+                deviceId: device.id,
+                endpointId: matchedEpId,
+              });
+              this.db.upsertDeviceRouteLink({
+                deviceId: device.id,
+                envId: env.id,
+                endpointId: matchedEpId,
+                state: 'LINKED',
+                sessionId: s.sid,
+                linkedAt: existingRl?.linked_at ?? s.issuedAt ?? nowIso,
+                lastSeenAt: s.observedAt,
+                updatedAt: nowIso,
+              });
+            }
+          } else {
+            unattributedSessions.push(s);
+          }
+        }
+
+        // Pass 2: Correlate newly observed unattributed sessions against redeemed route pairing links
+        if (unattributedSessions.length > 0) {
+          const sessionRouteRows = this.db
+            .listOnboardSessionRoutes(session.id, env.id)
+            .filter(
+              (r) =>
+                r.last_pairing_link_id !== null &&
+                !activeHostPairingIds.has(r.last_pairing_link_id) &&
+                approvedEpById.has(r.endpoint_id),
+            )
+            .sort((a, b) => (b.last_minted_at ?? '').localeCompare(a.last_minted_at ?? ''));
+
+          const mintedLinkRows = this.db
+            .listMintedPairingLinks({ envId: env.id, deviceId: device.id, onlyActive: true })
+            .filter(
+              (m) =>
+                m.endpoint_id !== null &&
+                !activeHostPairingIds.has(m.pairing_link_id) &&
+                approvedEpById.has(m.endpoint_id),
+            );
+
+          const candidateEpOrder: string[] = [];
+          for (const sr of sessionRouteRows) {
+            if (!candidateEpOrder.includes(sr.endpoint_id)) candidateEpOrder.push(sr.endpoint_id);
+          }
+          for (const mr of mintedLinkRows) {
+            if (mr.endpoint_id && !candidateEpOrder.includes(mr.endpoint_id)) {
+              candidateEpOrder.push(mr.endpoint_id);
+            }
+          }
+
+          for (const s of unattributedSessions) {
+            let matchedEpId: string | null = null;
+            for (const candEpId of candidateEpOrder) {
+              if (attributedEndpoints.has(candEpId)) continue;
+              const existingRl = routeLinkByEpId.get(candEpId);
+              if (existingRl?.state === 'REVOKED' || existingRl?.state === 'REMOVED') continue;
+              matchedEpId = candEpId;
+              break;
+            }
+            // Pass 3: Single-route host fallback (unambiguous!)
+            if (!matchedEpId && approvedEndpoints.length === 1) {
+              const soleEp = approvedEndpoints[0]!;
+              const existingRl = routeLinkByEpId.get(soleEp.id);
+              if (existingRl?.state !== 'REVOKED' && existingRl?.state !== 'REMOVED') {
+                matchedEpId = soleEp.id;
+              }
+            }
+
             this.db.upsertIssuedSession({
               envId: env.id,
-              sessionId: sid,
+              sessionId: s.sid,
               kind: 'human',
               deviceId: device.id,
+              endpointId: matchedEpId,
+            });
+            if (matchedEpId) {
+              attributedEndpoints.add(matchedEpId);
+              const existingRl = routeLinkByEpId.get(matchedEpId);
+              this.db.upsertDeviceRouteLink({
+                deviceId: device.id,
+                envId: env.id,
+                endpointId: matchedEpId,
+                state: 'LINKED',
+                sessionId: s.sid,
+                linkedAt: existingRl?.linked_at ?? s.issuedAt ?? nowIso,
+                lastSeenAt: s.observedAt,
+                updatedAt: nowIso,
+              });
+            }
+          }
+        }
+
+        // Reconcile vanished live sessions: if a LINKED route's tracked session disappeared from the host,
+        // return it to PENDING_SYNC so the user can re-pair (never touch REVOKED/REMOVED).
+        const liveSidSet = new Set(liveSessions.map((s) => s.sid));
+        let vanishedTrackedSession = false;
+        for (const rl of existingRouteLinks) {
+          if (rl.state !== 'LINKED') continue;
+          if (attributedEndpoints.has(rl.endpoint_id)) continue;
+          if (rl.session_id && !liveSidSet.has(rl.session_id)) {
+            vanishedTrackedSession = true;
+            this.db.upsertDeviceRouteLink({
+              deviceId: device.id,
+              envId: env.id,
+              endpointId: rl.endpoint_id,
+              state: 'PENDING_SYNC',
+              sessionId: null,
+              updatedAt: nowIso,
+            });
+          }
+        }
+        const envIssuedSet = issuedByEnv.get(env.id);
+        if (!vanishedTrackedSession && envIssuedSet && envIssuedSet.size > 0 && liveSessions.length === 0) {
+          vanishedTrackedSession = true;
+        }
+        if (vanishedTrackedSession && liveSessions.length === 0) {
+          const curLink = this.db.getDeviceEnvLink(device.id, env.id);
+          if (curLink?.state === 'LINKED') {
+            this.db.upsertDeviceEnvLink({
+              deviceId: device.id,
+              envId: env.id,
+              desiredProfile: curLink.desired_profile,
+              linkedProfile: null,
+              state: env.online === 1 ? 'PENDING_SYNC' : 'OFFLINE_WAIT',
+              approvalStatus: curLink.approval_status,
+              updatedAt: nowIso,
             });
           }
         }
       }
 
       const existingLink = this.db.getDeviceEnvLink(device.id, env.id);
-      if (liveMatched) {
+      const liveMatched = liveSessions.length > 0;
+      const linkForbiddenForResurrection =
+        existingLink !== null &&
+        (existingLink.state === 'REVOKED' ||
+          existingLink.state === 'DENIED' ||
+          existingLink.state === 'REMOVED');
+
+      if (liveMatched && !linkForbiddenForResurrection) {
         this.db.upsertDeviceEnvLink({
           deviceId: device.id,
           envId: env.id,
@@ -1461,14 +1941,332 @@ export class OnboardRoutes {
     }
   }
 
+  private buildHostProbe(params: {
+    session: OnboardSessionRecord;
+    device: DeviceRecord;
+    env: EnvironmentRecord;
+    approvedEndpoints: readonly EnvironmentEndpointRecord[];
+    routeStatuses: readonly OnboardSessionRouteSummary[];
+    snap: AuthAccessSnapshot | undefined;
+    callerStableId: string | null;
+  }): HostProbeDto {
+    const { session, device, env, approvedEndpoints, routeStatuses, snap, callerStableId } = params;
+    const nowMs = this.nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const epById = new Map(approvedEndpoints.map((ep) => [ep.id, ep]));
+    const evidence: HostProbeEvidenceItem[] = [];
+
+    const issuedForDevice = this.db.listIssuedSessions({
+      envId: env.id,
+      deviceId: device.id,
+      onlyActive: true,
+    });
+    const issuedBySid = new Map(issuedForDevice.map((r) => [r.session_id, r]));
+    const routeLinks = this.db.listDeviceRouteLinks({ deviceId: device.id, envId: env.id });
+    const routeLinkBySid = new Map<string, DeviceRouteLinkRecord>();
+    for (const rl of routeLinks) {
+      if (rl.session_id) routeLinkBySid.set(rl.session_id, rl);
+    }
+
+    const isTimestampStale = (iso: string | null, connected: boolean | null): boolean => {
+      if (connected === true) return false;
+      if (!iso) return true;
+      const ms = Date.parse(iso);
+      if (Number.isNaN(ms)) return true;
+      return nowMs - ms > PROBE_STALE_THRESHOLD_MS;
+    };
+
+    let thisDeviceLiveCount = 0;
+    let thisDeviceFreshLiveCount = 0;
+    let latestSeenAt: string | null = null;
+
+    // 1. Live host snapshot signals for THIS device
+    const seenSessionIds = new Set<string>();
+    if (snap) {
+      for (const raw of snap.clientSessions) {
+        const sid = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : null;
+        if (!sid || sid === env.dpop_session_id || raw['current'] === true) continue;
+        const client =
+          raw['client'] && typeof raw['client'] === 'object'
+            ? (raw['client'] as Record<string, unknown>)
+            : null;
+        const clientLabel = typeof client?.['label'] === 'string' ? client['label'] : null;
+        const deviceType = typeof client?.['deviceType'] === 'string' ? client['deviceType'] : null;
+        const connected = typeof raw['connected'] === 'boolean' ? raw['connected'] : null;
+        const issuedAt = typeof raw['issuedAt'] === 'string' ? raw['issuedAt'] : null;
+        const lastConnectedAt =
+          typeof raw['lastConnectedAt'] === 'string' ? raw['lastConnectedAt'] : null;
+
+        const issuedRow = issuedBySid.get(sid) ?? null;
+        const suffix = extractDeviceIdFromLabel(clientLabel);
+        if (issuedRow !== null || suffix === device.id) {
+          seenSessionIds.add(sid);
+          thisDeviceLiveCount += 1;
+          const hostObservedAt = latestIso(lastConnectedAt, issuedAt);
+          const effectiveObservedAt = hostObservedAt ?? issuedRow?.created_at ?? null;
+          const stale = isTimestampStale(effectiveObservedAt, connected);
+          if (!stale) thisDeviceFreshLiveCount += 1;
+          latestSeenAt = latestIso(latestSeenAt, effectiveObservedAt);
+
+          const matchedEpId =
+            issuedRow?.endpoint_id ??
+            routeLinkBySid.get(sid)?.endpoint_id ??
+            matchEndpointFromClientLabel(clientLabel, approvedEndpoints)?.id ??
+            (approvedEndpoints.length === 1 ? approvedEndpoints[0]!.id : null);
+          const matchedEp = matchedEpId ? epById.get(matchedEpId) ?? null : null;
+          const routeDesc = matchedEp
+            ? matchedEp.label
+              ? `${matchedEp.label} (${matchedEp.transport_class})`
+              : matchedEp.transport_class
+            : 'route unknown';
+
+          evidence.push({
+            source: 'live_session',
+            confidence: 'verified',
+            stale,
+            sessionId: sid,
+            clientLabel,
+            deviceType,
+            connected,
+            endpointId: matchedEp?.id ?? null,
+            routeLabel: matchedEp ? matchedEp.label ?? matchedEp.transport_class : null,
+            transportClass: matchedEp?.transport_class ?? null,
+            observedAt: effectiveObservedAt,
+            summary: stale
+              ? `Live session on host (${routeDesc}) has stale last-seen timestamp`
+              : connected === true
+                ? `Live connected session on host (${routeDesc})`
+                : `Active session verified on host (${routeDesc})`,
+          });
+        }
+      }
+    } else {
+      // Host offline/unreachable: surface cached DB evidence honestly as STALE / INFERRED
+      const envLink = this.db.getDeviceEnvLink(device.id, env.id);
+      if (envLink?.state === 'LINKED' || issuedForDevice.length > 0) {
+        for (const rl of routeLinks) {
+          if (rl.state !== 'LINKED') continue;
+          const ep = epById.get(rl.endpoint_id) ?? null;
+          const obs = latestIso(rl.last_seen_at, rl.linked_at);
+          latestSeenAt = latestIso(latestSeenAt, obs);
+          evidence.push({
+            source: 'cached_db',
+            confidence: 'inferred',
+            stale: true,
+            sessionId: rl.session_id,
+            clientLabel: device.label,
+            deviceType: device.surface,
+            connected: null,
+            endpointId: rl.endpoint_id,
+            routeLabel: ep ? ep.label ?? ep.transport_class : null,
+            transportClass: ep?.transport_class ?? null,
+            observedAt: obs,
+            summary: `Cached hub record for ${ep ? ep.label ?? ep.transport_class : rl.endpoint_id} (host offline — cannot verify live)`,
+          });
+        }
+        if (evidence.length === 0) {
+          const obs = latestIso(envLink?.last_synced_at, issuedForDevice[0]?.created_at ?? null);
+          latestSeenAt = latestIso(latestSeenAt, obs);
+          evidence.push({
+            source: 'cached_db',
+            confidence: 'inferred',
+            stale: true,
+            sessionId: issuedForDevice[0]?.session_id ?? null,
+            clientLabel: device.label,
+            deviceType: device.surface,
+            connected: null,
+            endpointId: null,
+            routeLabel: null,
+            transportClass: null,
+            observedAt: obs,
+            summary: 'Cached hub pairing record (host offline — cannot verify live)',
+          });
+        }
+      }
+    }
+
+    // 2. Same Tailscale node (bound_stable_id) prior devices
+    const effectiveStableId = session.bound_stable_id ?? callerStableId;
+    const sameNodeDeviceIds = new Set<string>();
+    if (effectiveStableId) {
+      for (const priorSess of this.db.listOnboardSessionsByBoundStableId(effectiveStableId)) {
+        if (priorSess.device_id !== device.id) {
+          sameNodeDeviceIds.add(priorSess.device_id);
+        }
+      }
+    }
+    let hasSameNodeEvidence = false;
+    if (sameNodeDeviceIds.size > 0) {
+      for (const otherDevId of sameNodeDeviceIds) {
+        const otherDev = this.db.getDeviceById(otherDevId);
+        if (!otherDev || otherDev.revoked_at !== null) continue;
+        const otherIssued = this.db.listIssuedSessions({
+          envId: env.id,
+          deviceId: otherDevId,
+          onlyActive: true,
+        });
+        const otherIssuedBySid = new Map(otherIssued.map((r) => [r.session_id, r]));
+
+        if (snap) {
+          for (const raw of snap.clientSessions) {
+            const sid = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : null;
+            if (!sid || sid === env.dpop_session_id || seenSessionIds.has(sid)) continue;
+            const client =
+              raw['client'] && typeof raw['client'] === 'object'
+                ? (raw['client'] as Record<string, unknown>)
+                : null;
+            const clientLabel = typeof client?.['label'] === 'string' ? client['label'] : null;
+            const deviceType =
+              typeof client?.['deviceType'] === 'string' ? client['deviceType'] : null;
+            const connected = typeof raw['connected'] === 'boolean' ? raw['connected'] : null;
+            const suffix = extractDeviceIdFromLabel(clientLabel);
+            if (otherIssuedBySid.has(sid) || suffix === otherDevId) {
+              seenSessionIds.add(sid);
+              hasSameNodeEvidence = true;
+              const obs = latestIso(
+                typeof raw['lastConnectedAt'] === 'string' ? raw['lastConnectedAt'] : null,
+                typeof raw['issuedAt'] === 'string' ? raw['issuedAt'] : otherIssuedBySid.get(sid)?.created_at ?? null,
+              );
+              const stale = isTimestampStale(obs, connected);
+              latestSeenAt = latestIso(latestSeenAt, obs);
+              const epId = otherIssuedBySid.get(sid)?.endpoint_id ?? null;
+              const ep = epId ? epById.get(epId) ?? null : null;
+              evidence.push({
+                source: 'same_tailscale_node',
+                confidence: 'inferred',
+                stale,
+                sessionId: sid,
+                clientLabel: clientLabel ?? otherDev.label,
+                deviceType: deviceType ?? otherDev.surface,
+                connected,
+                endpointId: ep?.id ?? null,
+                routeLabel: ep ? ep.label ?? ep.transport_class : null,
+                transportClass: ep?.transport_class ?? null,
+                observedAt: obs,
+                summary: `Same Tailscale node previously paired as "${otherDev.label}"`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Unattributed surface-matching human sessions on host (honestly marked UNVERIFIED)
+    let hasUnattributedEvidence = false;
+    if (snap && thisDeviceLiveCount === 0 && !hasSameNodeEvidence) {
+      const knownDevicesById = new Map(this.db.listDevices().map((d) => [d.id, d]));
+      const allActiveIssued = this.db.listIssuedSessions({ envId: env.id, onlyActive: true });
+      const issuedBySidAll = new Map(allActiveIssued.map((r) => [r.session_id, r]));
+      for (const raw of snap.clientSessions) {
+        const sid = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : null;
+        if (!sid || sid === env.dpop_session_id || raw['current'] === true || seenSessionIds.has(sid)) {
+          continue;
+        }
+        const subject = typeof raw['subject'] === 'string' ? raw['subject'] : null;
+        const issuedAny = issuedBySidAll.get(sid) ?? null;
+        if (subject === 'mcp-client' || issuedAny?.kind === 'peer-link') continue;
+        const client =
+          raw['client'] && typeof raw['client'] === 'object'
+            ? (raw['client'] as Record<string, unknown>)
+            : null;
+        const clientLabel = typeof client?.['label'] === 'string' ? client['label'] : null;
+        const deviceType = typeof client?.['deviceType'] === 'string' ? client['deviceType'] : null;
+        const suffix = extractDeviceIdFromLabel(clientLabel);
+        // Skip sessions already attributed to another registered hub device on a different node
+        if (issuedAny?.device_id && knownDevicesById.has(issuedAny.device_id)) continue;
+        if (suffix && knownDevicesById.has(suffix)) continue;
+        if (!doesDeviceTypeMatchSurface(deviceType, session.surface)) continue;
+
+        const connected = typeof raw['connected'] === 'boolean' ? raw['connected'] : null;
+        const obs = latestIso(
+          typeof raw['lastConnectedAt'] === 'string' ? raw['lastConnectedAt'] : null,
+          typeof raw['issuedAt'] === 'string' ? raw['issuedAt'] : null,
+        );
+        const stale = isTimestampStale(obs, connected);
+        hasUnattributedEvidence = true;
+        latestSeenAt = latestIso(latestSeenAt, obs);
+        evidence.push({
+          source: 'unattributed_host_session',
+          confidence: 'unverified',
+          stale,
+          sessionId: sid,
+          clientLabel,
+          deviceType,
+          connected,
+          endpointId: null,
+          routeLabel: null,
+          transportClass: null,
+          observedAt: obs,
+          summary: `Unattributed ${deviceType || session.surface} session observed on host (${clientLabel || sid}) — cannot verify if it is this device`,
+        });
+      }
+    }
+
+    const pairedRouteCount = routeStatuses.filter((r) => r.paired).length;
+    const unpairedRouteCount = routeStatuses.filter(
+      (r) => !r.paired && r.routeState !== 'REVOKED' && r.routeState !== 'REMOVED',
+    ).length;
+    const totalRouteCount = routeStatuses.length;
+
+    let status: HostProbeStatus;
+    let recommendedExperience: HostGuidanceMode;
+    let overallStale = false;
+
+    if (thisDeviceFreshLiveCount > 0) {
+      status = 'paired_live';
+      recommendedExperience = unpairedRouteCount > 0 ? 'add_route' : 'paired_all_routes';
+      overallStale = false;
+    } else if (thisDeviceLiveCount > 0 || evidence.some((e) => e.source === 'cached_db')) {
+      status = 'paired_stale';
+      recommendedExperience = 'verify_then_choose';
+      overallStale = true;
+    } else if (hasSameNodeEvidence) {
+      status = 'possible_same_node';
+      recommendedExperience = 'verify_then_choose';
+      overallStale = evidence.every((e) => e.stale);
+    } else if (hasUnattributedEvidence) {
+      status = 'possible_unattributed';
+      recommendedExperience = 'verify_then_choose';
+      overallStale = evidence.every((e) => e.stale);
+    } else if (snap !== undefined) {
+      status = 'not_paired';
+      recommendedExperience = 'new_environment';
+      overallStale = false;
+    } else {
+      status = 'unverifiable';
+      recommendedExperience = 'new_environment';
+      overallStale = true;
+    }
+
+    return {
+      status,
+      recommendedExperience,
+      appStateVerifiable: false,
+      snapshotFresh: snap !== undefined,
+      snapshotCheckedAt: nowIso,
+      freshnessWindowSeconds: Math.floor(PROBE_STALE_THRESHOLD_MS / 1000),
+      lastSeenAt: latestSeenAt,
+      stale: overallStale,
+      activeSessionCount: thisDeviceLiveCount,
+      pairedRouteCount,
+      unpairedRouteCount,
+      totalRouteCount,
+      evidence,
+    };
+  }
+
   private buildSessionHostStatuses(
     session: OnboardSessionRecord,
     device: DeviceRecord,
+    snapshots?: Map<string, AuthAccessSnapshot>,
+    callerStableId: string | null = null,
   ): {
     hosts: OnboardSessionHostStatusDto[];
     sessionEnvs: EnvironmentRecord[];
     allPaired: boolean;
+    allRoutesPaired: boolean;
   } {
+    const nowMs = this.nowFn();
     const hostRows = this.db.listOnboardSessionHosts(session.id);
     const hosts: OnboardSessionHostStatusDto[] = [];
     const sessionEnvs: EnvironmentRecord[] = [];
@@ -1484,6 +2282,79 @@ export class OnboardRoutes {
       const linkState: DeviceEnvLinkState =
         link?.state ?? (env.online === 1 ? 'PENDING_SYNC' : 'OFFLINE_WAIT');
 
+      const routeLinkByEpId = new Map(
+        this.db
+          .listDeviceRouteLinks({ deviceId: device.id, envId: env.id })
+          .map((rl) => [rl.endpoint_id, rl]),
+      );
+      const sessionRouteByEpId = new Map(
+        this.db
+          .listOnboardSessionRoutes(session.id, env.id)
+          .map((sr) => [sr.endpoint_id, sr]),
+      );
+      const snap = snapshots?.get(env.id);
+      const liveConnectedBySid = new Map<string, { connected: boolean | null; lastSeenAt: string | null }>();
+      if (snap) {
+        for (const raw of snap.clientSessions) {
+          const sid = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : null;
+          if (!sid) continue;
+          const connected = typeof raw['connected'] === 'boolean' ? raw['connected'] : null;
+          const lastSeenAt = latestIso(
+            typeof raw['lastConnectedAt'] === 'string' ? raw['lastConnectedAt'] : null,
+            typeof raw['issuedAt'] === 'string' ? raw['issuedAt'] : null,
+          );
+          liveConnectedBySid.set(sid, { connected, lastSeenAt });
+        }
+      }
+
+      const routes: OnboardSessionRouteSummary[] = orderedEndpoints.map((ep) => {
+        const rl = routeLinkByEpId.get(ep.id) ?? null;
+        const sr = sessionRouteByEpId.get(ep.id) ?? null;
+        const routeState: OnboardRouteLinkState = rl?.state ?? 'UNPAIRED';
+        const paired = routeState === 'LINKED';
+        const liveMeta = rl?.session_id ? liveConnectedBySid.get(rl.session_id) ?? null : null;
+        const lastSeenAt = latestIso(liveMeta?.lastSeenAt, latestIso(rl?.last_seen_at, rl?.linked_at));
+        const stale =
+          paired &&
+          (snap === undefined
+            ? true
+            : liveMeta?.connected === true
+              ? false
+              : lastSeenAt
+                ? nowMs - Date.parse(lastSeenAt) > PROBE_STALE_THRESHOLD_MS
+                : true);
+
+        return {
+          endpointId: ep.id,
+          label: ep.label ?? null,
+          url: ep.url,
+          transportClass: ep.transport_class,
+          purpose: ep.purpose,
+          priority: ep.priority,
+          lastProbeStatus: ep.last_probe_status ?? null,
+          lastProbeLatencyMs: ep.last_probe_latency_ms ?? null,
+          routeState,
+          paired,
+          sessionId: paired ? rl?.session_id ?? null : null,
+          linkedAt: rl?.linked_at ?? null,
+          lastSeenAt,
+          stale,
+          revokedAt: rl?.revoked_at ?? null,
+          attempts: sr?.attempts ?? 0,
+          maxAttempts: MAX_ROUTE_MINT_ATTEMPTS,
+        };
+      });
+
+      const probe = this.buildHostProbe({
+        session,
+        device,
+        env,
+        approvedEndpoints: orderedEndpoints,
+        routeStatuses: routes,
+        snap,
+        callerStableId,
+      });
+
       hosts.push({
         envId: env.id,
         label: env.label,
@@ -1495,19 +2366,24 @@ export class OnboardRoutes {
         attempts: hostRow.attempts,
         maxAttempts: MAX_HOST_MINT_ATTEMPTS,
         online: env.online === 1,
-        routes: orderedEndpoints.map((ep) => ({
-          endpointId: ep.id,
-          label: ep.label ?? null,
-          url: ep.url,
-          transportClass: ep.transport_class,
-          purpose: ep.purpose,
-          priority: ep.priority,
-        })),
+        pairedRouteCount: probe.pairedRouteCount,
+        unpairedRouteCount: probe.unpairedRouteCount,
+        totalRouteCount: probe.totalRouteCount,
+        probe,
+        routes,
       });
     }
 
     const allPaired = hosts.length > 0 && hosts.every((h) => h.linkState === 'LINKED');
-    return { hosts, sessionEnvs, allPaired };
+    const allRoutesPaired =
+      hosts.length > 0 &&
+      hosts.every(
+        (h) =>
+          h.linkState === 'LINKED' &&
+          h.routes.length > 0 &&
+          h.routes.every((r) => r.paired || r.routeState === 'REVOKED' || r.routeState === 'REMOVED'),
+      );
+    return { hosts, sessionEnvs, allPaired, allRoutesPaired };
   }
 
   public planCreateOnboardSession(actor: Actor, body: Record<string, unknown>) {
@@ -1656,6 +2532,7 @@ export class OnboardRoutes {
         };
 
     const overrideDenied = body['overrideDenied'] === true;
+    const overrideRevokedRoutes = body['overrideRevokedRoutes'] === true;
     const rawDecisions = resolveDeviceFanoutTargets(this.db, {
       device: virtualDevice,
       explicitEnvIds,
@@ -1711,6 +2588,7 @@ export class OnboardRoutes {
       ttlSeconds,
       explicitEnvIds,
       overrideDenied,
+      overrideRevokedRoutes,
       allEnvs,
       decisions,
       blastRadiusSummary,
@@ -1729,6 +2607,7 @@ export class OnboardRoutes {
       mode,
       ttlSeconds,
       overrideDenied,
+      overrideRevokedRoutes,
       allEnvs,
       decisions,
       blastRadiusSummary,
@@ -1787,6 +2666,7 @@ export class OnboardRoutes {
       const envById = new Map(allEnvs.map((e) => [e.id, e]));
       const matchedEnvIds: string[] = [];
       const overriddenDeniedTargets: Array<{ envId: string; envLabel: string }> = [];
+      const overriddenRevokedRoutes: Array<{ envId: string; envLabel: string; endpointId: string }> = [];
 
       const session = this.db.transaction(() => {
         const created = this.db.insertOnboardSession({
@@ -1855,6 +2735,29 @@ export class OnboardRoutes {
               updatedAt: createdAt,
             });
           }
+          if (overrideRevokedRoutes && existingDevice) {
+            const revokedRoutes = this.db.listDeviceRouteLinks({
+              deviceId: device.id,
+              envId: env.id,
+              state: 'REVOKED',
+            });
+            for (const rr of revokedRoutes) {
+              this.db.upsertDeviceRouteLink({
+                deviceId: device.id,
+                envId: env.id,
+                endpointId: rr.endpoint_id,
+                state: 'PENDING_SYNC',
+                sessionId: null,
+                revokedAt: null,
+                updatedAt: createdAt,
+              });
+              overriddenRevokedRoutes.push({
+                envId: env.id,
+                envLabel: env.label,
+                endpointId: rr.endpoint_id,
+              });
+            }
+          }
           this.db.insertOnboardSessionHost(sessionId, env.id);
         }
 
@@ -1880,6 +2783,20 @@ export class OnboardRoutes {
             sessionId,
             deviceLabel: device.label,
             envLabel: overridden.envLabel,
+          },
+        });
+      }
+      for (const overriddenRoute of overriddenRevokedRoutes) {
+        this.audit.record({
+          actor: actor.id,
+          action: 'device.route.revoked_override',
+          target: `${device.id}:${overriddenRoute.envId}:${overriddenRoute.endpointId}`,
+          outcome: 'ok',
+          detail: {
+            sessionId,
+            deviceLabel: device.label,
+            envLabel: overriddenRoute.envLabel,
+            endpointId: overriddenRoute.endpointId,
           },
         });
       }
@@ -1986,7 +2903,14 @@ export class OnboardRoutes {
     const snapshots = await this.getSessionPollSnapshots(session.id, sessionEnvs, false);
     this.syncSessionHostLiveStates(session, device, sessionEnvs, snapshots);
 
-    const { hosts, allPaired } = this.buildSessionHostStatuses(session, device);
+    const callerStableId =
+      opts.authMode === 'ticket' ? opts.callerStableId ?? null : session.bound_stable_id;
+    const { hosts, allPaired, allRoutesPaired } = this.buildSessionHostStatuses(
+      session,
+      device,
+      snapshots,
+      callerStableId,
+    );
     const decisions = resolveDeviceFanoutTargets(this.db, {
       device,
       explicitEnvIds: sessionEnvs.map((e) => e.id),
@@ -2015,6 +2939,7 @@ export class OnboardRoutes {
       bound: session.bound_stable_id !== null,
       blastRadiusSummary,
       allPaired,
+      allRoutesPaired,
       hosts,
     };
   }
@@ -2024,8 +2949,12 @@ export class OnboardRoutes {
     device: DeviceRecord;
     env: EnvironmentRecord;
     actorId: string;
+    endpointId?: string;
+    intent?: HostMintIntent;
   }): Promise<{
     envId: string;
+    endpointId: string | null;
+    intent: HostMintIntent;
     label: string;
     trustTier: string;
     pairingCode: string;
@@ -2034,27 +2963,55 @@ export class OnboardRoutes {
     autoRevokeAt: string;
     attempts: number;
     maxAttempts: number;
+    route: OnboardSessionMintedRoute;
     routes: OnboardSessionMintedRoute[];
   }> {
-    const { session, device, env, actorId } = params;
+    const { session, device, env, actorId, endpointId } = params;
+    const intent: HostMintIntent = params.intent ?? 'pair';
     const hostRow = this.db.getOnboardSessionHost(session.id, env.id);
     if (!hostRow) {
       throw new CoreError('NOT_FOUND', 'host_not_in_session', 'Environment is not part of this enrollment session', 404);
     }
 
-    const orderedEndpoints = orderApprovedEndpointsForHuman(
-      this.db.listEnvironmentEndpoints(env.id),
-    );
+    const allEnvEndpoints = this.db.listEnvironmentEndpoints(env.id);
+    const orderedEndpoints = orderApprovedEndpointsForHuman(allEnvEndpoints);
     if (orderedEndpoints.length === 0) {
       throw new CoreError('CONFLICT', 'no_approved_routes', `No approved routes for "${env.label}"`, 409);
+    }
+
+    let targetEndpoint: EnvironmentEndpointRecord | null = null;
+    if (endpointId) {
+      const rawMatch = allEnvEndpoints.find((ep) => ep.id === endpointId) ?? null;
+      if (!rawMatch) {
+        throw new CoreError(
+          'NOT_FOUND',
+          'route_not_found',
+          `Route "${endpointId}" was not found on "${env.label}"`,
+          404,
+        );
+      }
+      if (rawMatch.approval_status !== 'approved') {
+        throw new CoreError(
+          'FORBIDDEN',
+          'route_not_approved',
+          `Route "${endpointId}" on "${env.label}" is not approved for human onboarding`,
+          403,
+        );
+      }
+      targetEndpoint = orderedEndpoints.find((ep) => ep.id === endpointId) ?? rawMatch;
     }
 
     const controlUrl = this.reconciler.resolveControlUrl(env);
     const { auth } = await this.reconciler.getValidAuthContext(env);
 
     // Best-effort revoke prior pairing link on retry before minting a fresh token
-    if (hostRow.last_pairing_link_id) {
-      const priorId = hostRow.last_pairing_link_id;
+    const priorRouteRow = targetEndpoint
+      ? this.db.getOnboardSessionRoute(session.id, env.id, targetEndpoint.id)
+      : null;
+    const priorId = targetEndpoint
+      ? priorRouteRow?.last_pairing_link_id ?? null
+      : hostRow.last_pairing_link_id;
+    if (priorId) {
       this.cancelAutoRevoke(env.id, priorId);
       try {
         await this.t3Client.revokePairingLink(controlUrl, auth, priorId);
@@ -2065,10 +3022,14 @@ export class OnboardRoutes {
       }
     }
 
-    // Pre-mint revocation, freeze & env eligibility re-check immediately before calling createPairingToken
+    // Pre-mint revocation, freeze, host/route link & env eligibility re-check immediately before calling createPairingToken
     const preSession = this.db.getOnboardSessionById(session.id);
     const preDevice = this.db.getDeviceById(device.id);
     const preEnv = this.db.getEnvironmentById(env.id);
+    const preEnvLink = this.db.getDeviceEnvLink(device.id, env.id);
+    const preRouteLink = targetEndpoint
+      ? this.db.getDeviceRouteLink(device.id, env.id, targetEndpoint.id)
+      : null;
     if (
       !preSession ||
       preSession.revoked_at !== null ||
@@ -2092,10 +3053,34 @@ export class OnboardRoutes {
         409,
       );
     }
+    if (
+      preEnvLink &&
+      (preEnvLink.state === 'DENIED' ||
+        preEnvLink.state === 'REVOKED' ||
+        preEnvLink.state === 'REMOVED')
+    ) {
+      throw new CoreError(
+        'CONFLICT',
+        'host_link_denied_or_revoked',
+        `Link to "${env.label}" is ${preEnvLink.state}`,
+        409,
+      );
+    }
+    if (preRouteLink && (preRouteLink.state === 'REVOKED' || preRouteLink.state === 'REMOVED')) {
+      throw new CoreError(
+        'CONFLICT',
+        'route_link_revoked',
+        `Route "${targetEndpoint?.label || targetEndpoint?.transport_class || endpointId}" on "${env.label}" is ${preRouteLink.state}`,
+        409,
+      );
+    }
 
     const scopes = [...SCOPE_PROFILES[session.scope_profile]];
+    const pairingLabel = targetEndpoint
+      ? formatRoutePairingLabel(device, targetEndpoint, orderedEndpoints)
+      : device.label;
     const pt = await this.t3Client.createPairingToken(controlUrl, auth, {
-      label: device.label,
+      label: pairingLabel,
       scopes,
     });
 
@@ -2104,6 +3089,10 @@ export class OnboardRoutes {
     const postSession = this.db.getOnboardSessionById(session.id);
     const postDevice = this.db.getDeviceById(device.id);
     const postEnv = this.db.getEnvironmentById(env.id);
+    const postEnvLink = this.db.getDeviceEnvLink(device.id, env.id);
+    const postRouteLink = targetEndpoint
+      ? this.db.getDeviceRouteLink(device.id, env.id, targetEndpoint.id)
+      : null;
     const postRevokedOrFrozen =
       !postSession ||
       postSession.revoked_at !== null ||
@@ -2113,16 +3102,38 @@ export class OnboardRoutes {
       this.db.getReconcileFrozen().deviceFanout;
     const postEnvIneligible =
       !postEnv || !this.isEnvStatusEligibleForDevicePair(postEnv, session.surface);
-    if (postRevokedOrFrozen || postEnvIneligible) {
+    const postLinkRevoked =
+      (postEnvLink !== null &&
+        (postEnvLink.state === 'DENIED' ||
+          postEnvLink.state === 'REVOKED' ||
+          postEnvLink.state === 'REMOVED')) ||
+      (postRouteLink !== null &&
+        (postRouteLink.state === 'REVOKED' || postRouteLink.state === 'REMOVED'));
+
+    if (postRevokedOrFrozen || postEnvIneligible || postLinkRevoked) {
       try {
         await this.t3Client.revokePairingLink(controlUrl, auth, pt.id);
       } catch {
         this.db.enqueuePendingAction({
           envId: env.id,
           actionType: 'revoke_pairing_link',
-          payload: { pairingLinkId: pt.id, deviceId: device.id },
+          payload: {
+            pairingLinkId: pt.id,
+            deviceId: device.id,
+            ...(targetEndpoint ? { endpointId: targetEndpoint.id } : {}),
+          },
           createdBy: `race-abort:${actorId}`,
         });
+      }
+      if (!postRevokedOrFrozen && postLinkRevoked) {
+        throw new CoreError(
+          'CONFLICT',
+          postRouteLink && (postRouteLink.state === 'REVOKED' || postRouteLink.state === 'REMOVED')
+            ? 'route_link_revoked'
+            : 'host_link_denied_or_revoked',
+          `Route or host link on "${env.label}" was revoked while minting pairing token`,
+          409,
+        );
       }
       if (!postRevokedOrFrozen && postEnvIneligible) {
         throw new CoreError(
@@ -2143,11 +3154,12 @@ export class OnboardRoutes {
     const nowMs = this.nowFn();
     const nowIso = new Date(nowMs).toISOString();
     const autoRevokeAt = new Date(nowMs + DEFAULT_AUTO_REVOKE_MS).toISOString();
+    const recordedEndpoint = targetEndpoint ?? orderedEndpoints[0]!;
 
     this.db.recordMintedPairingLink({
       envId: env.id,
       pairingLinkId: pt.id,
-      endpointId: orderedEndpoints[0]!.id,
+      endpointId: recordedEndpoint.id,
       deviceId: device.id,
       createdBy: actorId,
       createdAt: nowIso,
@@ -2155,14 +3167,49 @@ export class OnboardRoutes {
     const pendingAction = this.db.enqueuePendingAction({
       envId: env.id,
       actionType: 'revoke_pairing_link',
-      payload: { pairingLinkId: pt.id, deviceId: device.id, sessionId: session.id },
+      payload: {
+        pairingLinkId: pt.id,
+        endpointId: recordedEndpoint.id,
+        deviceId: device.id,
+        sessionId: session.id,
+      },
       createdBy: `auto-revoke:${actorId}`,
       notBefore: autoRevokeAt,
     });
     this.scheduleAutoRevoke(env.id, pt.id, DEFAULT_AUTO_REVOKE_MS, actorId, pendingAction.id);
-    const updatedHostRow = this.db.recordOnboardSessionHostMint(session.id, env.id, pt.id, nowIso);
 
-    const routes: OnboardSessionMintedRoute[] = orderedEndpoints.map((ep) => {
+    let effectiveAttempts: number;
+    let effectiveMaxAttempts: number;
+    if (targetEndpoint) {
+      const updatedRouteRow = this.db.recordOnboardSessionRouteMint(
+        session.id,
+        env.id,
+        targetEndpoint.id,
+        pt.id,
+        nowIso,
+      );
+      effectiveAttempts = updatedRouteRow.attempts;
+      effectiveMaxAttempts = MAX_ROUTE_MINT_ATTEMPTS;
+      // Record last_pairing_link_id on device_route_links without clobbering LINKED state during re-pair
+      const existingRl = this.db.getDeviceRouteLink(device.id, env.id, targetEndpoint.id);
+      this.db.upsertDeviceRouteLink({
+        deviceId: device.id,
+        envId: env.id,
+        endpointId: targetEndpoint.id,
+        state: existingRl?.state === 'LINKED' ? 'LINKED' : 'PENDING_SYNC',
+        lastPairingLinkId: pt.id,
+        updatedAt: nowIso,
+      });
+    } else {
+      const updatedHostRow = this.db.recordOnboardSessionHostMint(session.id, env.id, pt.id, nowIso);
+      effectiveAttempts = updatedHostRow?.attempts ?? hostRow.attempts + 1;
+      effectiveMaxAttempts = MAX_HOST_MINT_ATTEMPTS;
+    }
+
+    const responseEndpoints = targetEndpoint
+      ? [targetEndpoint, ...orderedEndpoints.filter((ep) => ep.id !== targetEndpoint.id)]
+      : orderedEndpoints;
+    const routes: OnboardSessionMintedRoute[] = responseEndpoints.map((ep) => {
       const builtLinks = buildPairingLinks(ep.url, pt.credential);
       return {
         endpointId: ep.id,
@@ -2180,14 +3227,17 @@ export class OnboardRoutes {
 
     return {
       envId: env.id,
+      endpointId: targetEndpoint?.id ?? null,
+      intent,
       label: env.label,
       trustTier: env.trust_tier,
       pairingCode: pt.credential,
       pairingLinkId: pt.id,
       expiresAt: pt.expiresAt,
       autoRevokeAt,
-      attempts: updatedHostRow?.attempts ?? hostRow.attempts + 1,
-      maxAttempts: MAX_HOST_MINT_ATTEMPTS,
+      attempts: effectiveAttempts,
+      maxAttempts: effectiveMaxAttempts,
+      route: routes[0]!,
       routes,
     };
   }
@@ -2343,12 +3393,18 @@ export class OnboardRoutes {
       peerKey: string;
       callerStableId: string | null | undefined;
       actorId?: string;
+      endpointId?: string;
+      intent?: HostMintIntent;
     },
   ) {
     const cleanEnvId = envId.trim();
     if (!cleanEnvId) {
       throw new CoreError('VALIDATION', 'invalid_payload', 'envId is required', 400);
     }
+    const cleanEndpointId =
+      typeof ctx.endpointId === 'string' && ctx.endpointId.trim() ? ctx.endpointId.trim() : undefined;
+    const intent: HostMintIntent =
+      ctx.intent ?? (cleanEndpointId ? 'add-route' : 'pair');
 
     const { session, device } = this.verifyOnboardSessionTicket({
       sessionId,
@@ -2400,19 +3456,11 @@ export class OnboardRoutes {
         );
       }
 
-      // Check live snapshot for this single host to avoid re-minting an already-paired host
+      // Check live snapshot for this single host to sync per-route and host state
       const snapshots = await this.fetchLiveSnapshots([env]);
       this.syncSessionHostLiveStates(freshSession, freshDevice, [env], snapshots);
 
       const link = this.db.getDeviceEnvLink(freshDevice.id, env.id);
-      if (link?.state === 'LINKED') {
-        return {
-          sessionId: freshSession.id,
-          alreadyLinked: true,
-          envId: env.id,
-          label: env.label,
-        };
-      }
       if (link?.state === 'PENDING_APPROVAL' || link?.approval_status === 'pending') {
         throw new CoreError(
           'FORBIDDEN',
@@ -2429,14 +3477,69 @@ export class OnboardRoutes {
           409,
         );
       }
-      if (hostRow.attempts >= MAX_HOST_MINT_ATTEMPTS) {
-        throw new CoreError(
-          'UPSTREAM_ERROR',
-          'host_retry_limit_exceeded',
-          `Maximum of ${MAX_HOST_MINT_ATTEMPTS} mint attempts reached for "${env.label}"`,
-          429,
+
+      if (cleanEndpointId) {
+        // Per-route minting (pair / add-route / re-pair): enforce endpoint approval, non-revoked route state, and per-route retry limit
+        const allEps = this.db.listEnvironmentEndpoints(env.id);
+        const epMatch = allEps.find((e) => e.id === cleanEndpointId) ?? null;
+        if (!epMatch) {
+          throw new CoreError(
+            'NOT_FOUND',
+            'route_not_found',
+            `Route "${cleanEndpointId}" was not found on "${env.label}"`,
+            404,
+          );
+        }
+        if (epMatch.approval_status !== 'approved') {
+          throw new CoreError(
+            'FORBIDDEN',
+            'route_not_approved',
+            `Route "${cleanEndpointId}" on "${env.label}" is not approved for human onboarding`,
+            403,
+          );
+        }
+        const routeLink = this.db.getDeviceRouteLink(freshDevice.id, env.id, cleanEndpointId);
+        if (routeLink && (routeLink.state === 'REVOKED' || routeLink.state === 'REMOVED')) {
+          throw new CoreError(
+            'CONFLICT',
+            'route_link_revoked',
+            `Route "${epMatch.label || epMatch.transport_class}" on "${env.label}" is ${routeLink.state}; owner override required`,
+            409,
+          );
+        }
+        const sessionRouteRow = this.db.getOnboardSessionRoute(
+          freshSession.id,
+          env.id,
+          cleanEndpointId,
         );
+        if ((sessionRouteRow?.attempts ?? 0) >= MAX_ROUTE_MINT_ATTEMPTS) {
+          throw new CoreError(
+            'UPSTREAM_ERROR',
+            'route_retry_limit_exceeded',
+            `Maximum of ${MAX_ROUTE_MINT_ATTEMPTS} mint attempts reached for route "${epMatch.label || epMatch.transport_class}" on "${env.label}"`,
+            429,
+          );
+        }
+      } else {
+        // Legacy host-level minting without endpointId preserves alreadyLinked short-circuit when intent === 'pair'
+        if (link?.state === 'LINKED' && intent === 'pair') {
+          return {
+            sessionId: freshSession.id,
+            alreadyLinked: true,
+            envId: env.id,
+            label: env.label,
+          };
+        }
+        if (hostRow.attempts >= MAX_HOST_MINT_ATTEMPTS) {
+          throw new CoreError(
+            'UPSTREAM_ERROR',
+            'host_retry_limit_exceeded',
+            `Maximum of ${MAX_HOST_MINT_ATTEMPTS} mint attempts reached for "${env.label}"`,
+            429,
+          );
+        }
       }
+
       if (env.online !== 1) {
         throw new CoreError(
           'CONFLICT',
@@ -2447,24 +3550,42 @@ export class OnboardRoutes {
       }
 
       const actorId = ctx.actorId || ctx.callerStableId || ctx.peerKey;
+      const effectiveIntent: HostMintIntent =
+        ctx.intent ??
+        (cleanEndpointId
+          ? link?.state === 'LINKED'
+            ? this.db.getDeviceRouteLink(freshDevice.id, env.id, cleanEndpointId)?.state === 'LINKED'
+              ? 're-pair'
+              : 'add-route'
+            : 'pair'
+          : 'pair');
+
       const minted = await this.mintSingleHostForSessionUnlocked({
         session: freshSession,
         device: freshDevice,
         env,
         actorId,
+        endpointId: cleanEndpointId,
+        intent: effectiveIntent,
       });
 
       this.sessionPollCache.delete(freshSession.id);
 
       this.audit.record({
         actor: actorId,
-        action: 'onboard.session.mint_host',
-        target: `${freshSession.id}:${env.id}`,
+        action: cleanEndpointId ? 'onboard.session.mint_route' : 'onboard.session.mint_host',
+        target: cleanEndpointId
+          ? `${freshSession.id}:${env.id}:${cleanEndpointId}`
+          : `${freshSession.id}:${env.id}`,
         outcome: 'ok',
         detail: {
           deviceId: freshDevice.id,
           envId: env.id,
           envLabel: env.label,
+          endpointId: cleanEndpointId ?? null,
+          routeUrl: minted.route.url,
+          transportClass: minted.route.transportClass,
+          intent: effectiveIntent,
           attempts: minted.attempts,
           pairingLinkId: minted.pairingLinkId,
         },
@@ -2491,26 +3612,41 @@ export class OnboardRoutes {
 
     return this.withDeviceLock(session.device_id, async () => {
       const hostRows = this.db.listOnboardSessionHosts(session.id);
-      let revokedPairingLinkCount = 0;
-
+      const routeRows = this.db.listOnboardSessionRoutes(session.id);
+      const linksByEnv = new Map<string, Set<string>>();
       for (const hr of hostRows) {
         if (!hr.last_pairing_link_id) continue;
-        const plId = hr.last_pairing_link_id;
-        this.cancelAutoRevoke(hr.env_id, plId);
-        const env = this.db.getEnvironmentById(hr.env_id);
+        const set = linksByEnv.get(hr.env_id) ?? new Set<string>();
+        set.add(hr.last_pairing_link_id);
+        linksByEnv.set(hr.env_id, set);
+      }
+      for (const rr of routeRows) {
+        if (!rr.last_pairing_link_id) continue;
+        const set = linksByEnv.get(rr.env_id) ?? new Set<string>();
+        set.add(rr.last_pairing_link_id);
+        linksByEnv.set(rr.env_id, set);
+      }
+
+      let revokedPairingLinkCount = 0;
+
+      for (const [envId, plIds] of linksByEnv.entries()) {
+        const env = this.db.getEnvironmentById(envId);
         if (!env) continue;
-        if (env.online === 1) {
-          try {
-            const { auth } = await this.reconciler.getValidAuthContext(env);
-            await this.t3Client.revokePairingLink(this.reconciler.resolveControlUrl(env), auth, plId);
-            this.db.markMintedPairingLinkRevoked(env.id, plId);
-            this.db.completePendingPairingLinkRevoke(env.id, plId);
-            revokedPairingLinkCount += 1;
-          } catch {
+        for (const plId of plIds) {
+          this.cancelAutoRevoke(envId, plId);
+          if (env.online === 1) {
+            try {
+              const { auth } = await this.reconciler.getValidAuthContext(env);
+              await this.t3Client.revokePairingLink(this.reconciler.resolveControlUrl(env), auth, plId);
+              this.db.markMintedPairingLinkRevoked(env.id, plId);
+              this.db.completePendingPairingLinkRevoke(env.id, plId);
+              revokedPairingLinkCount += 1;
+            } catch {
+              this.db.expeditePendingPairingLinkRevokesForDevice(env.id, session.device_id);
+            }
+          } else {
             this.db.expeditePendingPairingLinkRevokesForDevice(env.id, session.device_id);
           }
-        } else {
-          this.db.expeditePendingPairingLinkRevokesForDevice(env.id, session.device_id);
         }
       }
 
@@ -2571,8 +3707,22 @@ export class OnboardRoutes {
       throw new CoreError('NOT_FOUND', 'device_not_found', `Device "${rawDeviceId}" not found`, 404);
     }
     const envById = new Map(this.db.listEnvironments().map((e) => [e.id, e]));
+    const routeLinksByEnv = new Map<string, Map<string, DeviceRouteLinkRecord>>();
+    for (const rl of this.db.listDeviceRouteLinks({ deviceId: device.id })) {
+      let map = routeLinksByEnv.get(rl.env_id);
+      if (!map) {
+        map = new Map();
+        routeLinksByEnv.set(rl.env_id, map);
+      }
+      map.set(rl.endpoint_id, rl);
+    }
+
     const links = this.db.listDeviceEnvLinks({ deviceId: device.id }).map((link) => {
       const env = envById.get(link.env_id);
+      const approvedEndpoints = env
+        ? orderApprovedEndpointsForHuman(this.db.listEnvironmentEndpoints(env.id))
+        : [];
+      const rlMap = routeLinksByEnv.get(link.env_id) ?? new Map<string, DeviceRouteLinkRecord>();
       return {
         deviceId: link.device_id,
         envId: link.env_id,
@@ -2587,9 +3737,332 @@ export class OnboardRoutes {
         approvedBy: link.approved_by,
         lastSyncedAt: link.last_synced_at,
         updatedAt: link.updated_at,
+        routes: approvedEndpoints.map((ep) => {
+          const rl = rlMap.get(ep.id) ?? null;
+          return {
+            endpointId: ep.id,
+            label: ep.label ?? null,
+            url: ep.url,
+            transportClass: ep.transport_class,
+            purpose: ep.purpose,
+            state: rl?.state ?? 'UNPAIRED',
+            paired: rl?.state === 'LINKED',
+            sessionId: rl?.state === 'LINKED' ? rl.session_id : null,
+            linkedAt: rl?.linked_at ?? null,
+            lastSeenAt: rl?.last_seen_at ?? null,
+            revokedAt: rl?.revoked_at ?? null,
+          };
+        }),
       };
     });
     return { device, links };
+  }
+
+  public planRevokeDeviceRoute(
+    actor: Actor,
+    rawDeviceId: string,
+    rawEnvId: string,
+    rawEndpointId: string,
+  ): {
+    device: DeviceRecord;
+    env: EnvironmentRecord;
+    endpoint: EnvironmentEndpointRecord;
+    existing: DeviceRouteLinkRecord | null;
+  } {
+    this.assertOwnerOnlyActor(actor, 'device.route.revoke');
+    const cleanDevice = rawDeviceId.trim();
+    const cleanEnv = rawEnvId.trim();
+    const cleanEndpoint = rawEndpointId.trim();
+    if (!cleanDevice || !cleanEnv || !cleanEndpoint) {
+      throw new CoreError(
+        'VALIDATION',
+        'invalid_payload',
+        'device id, envId, and endpointId are required',
+        400,
+      );
+    }
+    const device =
+      this.db.getDeviceById(cleanDevice.toLowerCase()) ?? this.db.getDeviceByLabel(cleanDevice);
+    if (!device) {
+      throw new CoreError('NOT_FOUND', 'device_not_found', `Device "${rawDeviceId}" not found`, 404);
+    }
+    const env =
+      this.db.getEnvironmentById(cleanEnv) ?? this.db.getEnvironmentByLabel(cleanEnv);
+    if (!env) {
+      throw new CoreError('NOT_FOUND', 'env_not_found', `Environment "${rawEnvId}" not found`, 404);
+    }
+    const endpoint =
+      this.db.listEnvironmentEndpoints(env.id).find((ep) => ep.id === cleanEndpoint) ?? null;
+    if (!endpoint) {
+      throw new CoreError(
+        'NOT_FOUND',
+        'route_not_found',
+        `Route "${cleanEndpoint}" not found on "${env.label}"`,
+        404,
+      );
+    }
+    const existing = this.db.getDeviceRouteLink(device.id, env.id, endpoint.id);
+    if (existing?.session_id && this.db.isProtectedSession(env.id, existing.session_id)) {
+      throw new CoreError(
+        'CONFLICT',
+        'session_protected',
+        `Session ${existing.session_id} on "${env.label}" is protected; unprotect it before revoking this route`,
+        409,
+      );
+    }
+    return { device, env, endpoint, existing };
+  }
+
+  public async handleRevokeDeviceRoute(
+    actor: Actor,
+    rawDeviceId: string,
+    rawEnvId: string,
+    rawEndpointId: string,
+  ): Promise<{
+    deviceId: string;
+    envId: string;
+    endpointId: string;
+    routeLink: DeviceRouteLinkRecord;
+    revokedSessionIds: string[];
+    revokedPairingLinkIds: string[];
+    queuedOffline: boolean;
+    remainingPairedRouteCount: number;
+  }> {
+    const initial = this.planRevokeDeviceRoute(actor, rawDeviceId, rawEnvId, rawEndpointId);
+    const nowIso = new Date(this.nowFn()).toISOString();
+
+    // Synchronously tombstone this route BEFORE awaiting device lock so concurrent route mint fails closed!
+    this.db.markDeviceRouteLinkRevoked(
+      initial.device.id,
+      initial.env.id,
+      initial.endpoint.id,
+      nowIso,
+    );
+
+    return this.withDeviceLock(initial.device.id, async () => {
+      const { device, env, endpoint } = this.planRevokeDeviceRoute(
+        actor,
+        initial.device.id,
+        initial.env.id,
+        initial.endpoint.id,
+      );
+      const lockedNowIso = new Date(this.nowFn()).toISOString();
+
+      // Gather session IDs attributed specifically to this (device, env, endpoint)
+      const sessionIds = new Set<string>();
+      if (initial.existing?.session_id) {
+        sessionIds.add(initial.existing.session_id);
+      }
+      for (const isRow of this.db.listIssuedSessions({
+        envId: env.id,
+        deviceId: device.id,
+        onlyActive: true,
+      })) {
+        if (isRow.endpoint_id === endpoint.id) {
+          sessionIds.add(isRow.session_id);
+        }
+      }
+
+      // Gather unredeemed pairing links for this (device, env, endpoint)
+      const pairingLinkIds = new Set<string>();
+      if (initial.existing?.last_pairing_link_id) {
+        pairingLinkIds.add(initial.existing.last_pairing_link_id);
+      }
+      for (const sess of this.db.listOnboardSessions({ deviceId: device.id })) {
+        const sr = this.db.getOnboardSessionRoute(sess.id, env.id, endpoint.id);
+        if (sr?.last_pairing_link_id) pairingLinkIds.add(sr.last_pairing_link_id);
+        this.sessionPollCache.delete(sess.id);
+      }
+      for (const ml of this.db.listMintedPairingLinks({
+        envId: env.id,
+        deviceId: device.id,
+        endpointId: endpoint.id,
+        onlyActive: true,
+      })) {
+        pairingLinkIds.add(ml.pairing_link_id);
+      }
+
+      // Verify none of the targeted sessions are protected before revoking
+      for (const sid of sessionIds) {
+        if (this.db.isProtectedSession(env.id, sid)) {
+          throw new CoreError(
+            'CONFLICT',
+            'session_protected',
+            `Session ${sid} on "${env.label}" is protected; unprotect it before revoking this route`,
+            409,
+          );
+        }
+      }
+
+      const routeLink = this.db.markDeviceRouteLinkRevoked(
+        device.id,
+        env.id,
+        endpoint.id,
+        lockedNowIso,
+      );
+
+      const revokedPairingLinkIds: string[] = [];
+      const revokedSessionIds: string[] = [];
+      let queuedOffline = false;
+
+      if (env.online === 1) {
+        try {
+          const controlUrl = this.reconciler.resolveControlUrl(env);
+          const { auth } = await this.reconciler.getValidAuthContext(env);
+
+          // Revoke any unredeemed pairing links for this specific route
+          for (const plId of pairingLinkIds) {
+            this.cancelAutoRevoke(env.id, plId);
+            try {
+              await this.t3Client.revokePairingLink(controlUrl, auth, plId);
+              this.db.markMintedPairingLinkRevoked(env.id, plId);
+              this.db.completePendingPairingLinkRevoke(env.id, plId);
+              revokedPairingLinkIds.push(plId);
+            } catch {
+              this.db.enqueuePendingAction({
+                envId: env.id,
+                actionType: 'revoke_pairing_link',
+                payload: { pairingLinkId: plId, deviceId: device.id, endpointId: endpoint.id },
+                createdBy: `route-revoke:${actor.id}`,
+              });
+              queuedOffline = true;
+            }
+          }
+
+          // Also discover any live route-tagged session on host matching this endpoint for this device
+          const approvedEndpoints = orderApprovedEndpointsForHuman(
+            this.db.listEnvironmentEndpoints(env.id),
+          );
+          try {
+            const snap = await this.t3Client.getAuthAccessSnapshot(env.primary_url, auth);
+            for (const s of snap.clientSessions) {
+              const sid = typeof s['sessionId'] === 'string' ? s['sessionId'] : null;
+              if (
+                !sid ||
+                sid === env.dpop_session_id ||
+                s['current'] === true ||
+                this.db.isProtectedSession(env.id, sid)
+              ) {
+                continue;
+              }
+              const client =
+                s['client'] && typeof s['client'] === 'object'
+                  ? (s['client'] as Record<string, unknown>)
+                  : null;
+              const clientLabel = typeof client?.['label'] === 'string' ? client['label'] : null;
+              if (extractDeviceIdFromLabel(clientLabel) === device.id) {
+                const labelEp = matchEndpointFromClientLabel(clientLabel, approvedEndpoints);
+                if (labelEp && labelEp.id === endpoint.id) {
+                  sessionIds.add(sid);
+                }
+              }
+            }
+          } catch {
+            // Proceed with tracked sessionIds
+          }
+
+          for (const sid of sessionIds) {
+            if (sid === env.dpop_session_id || this.db.isProtectedSession(env.id, sid)) continue;
+            try {
+              await this.t3Client.revokeClientSession(env.primary_url, auth, sid);
+              this.db.markIssuedSessionRevoked(env.id, sid);
+              revokedSessionIds.push(sid);
+            } catch {
+              this.enqueueOrMergeRevokeSession(env.id, device.id, [sid], actor.id, {
+                deviceLabel: device.label,
+              });
+              queuedOffline = true;
+            }
+          }
+        } catch {
+          for (const plId of pairingLinkIds) {
+            this.cancelAutoRevoke(env.id, plId);
+            this.db.enqueuePendingAction({
+              envId: env.id,
+              actionType: 'revoke_pairing_link',
+              payload: { pairingLinkId: plId, deviceId: device.id, endpointId: endpoint.id },
+              createdBy: `route-revoke:${actor.id}`,
+            });
+          }
+          if (sessionIds.size > 0) {
+            this.enqueueOrMergeRevokeSession(env.id, device.id, sessionIds, actor.id, {
+              deviceLabel: device.label,
+            });
+          }
+          queuedOffline = true;
+        }
+      } else {
+        for (const plId of pairingLinkIds) {
+          this.cancelAutoRevoke(env.id, plId);
+          this.db.enqueuePendingAction({
+            envId: env.id,
+            actionType: 'revoke_pairing_link',
+            payload: { pairingLinkId: plId, deviceId: device.id, endpointId: endpoint.id },
+            createdBy: `route-revoke:${actor.id}`,
+          });
+        }
+        if (sessionIds.size > 0) {
+          this.enqueueOrMergeRevokeSession(env.id, device.id, sessionIds, actor.id, {
+            deviceLabel: device.label,
+          });
+        }
+        queuedOffline = true;
+      }
+
+      // Check remaining paired routes for (device, env): if none remain linked, step device_env_links out of LINKED
+      const remainingLinkedRoutes = this.db
+        .listDeviceRouteLinks({ deviceId: device.id, envId: env.id, state: 'LINKED' });
+      const remainingActiveIssued = this.db
+        .listIssuedSessions({ envId: env.id, deviceId: device.id, onlyActive: true })
+        .filter((s) => !revokedSessionIds.includes(s.session_id) && s.endpoint_id !== endpoint.id);
+      const existingEnvLink = this.db.getDeviceEnvLink(device.id, env.id);
+      if (
+        existingEnvLink?.state === 'LINKED' &&
+        remainingLinkedRoutes.length === 0 &&
+        remainingActiveIssued.length === 0
+      ) {
+        this.db.upsertDeviceEnvLink({
+          deviceId: device.id,
+          envId: env.id,
+          desiredProfile: existingEnvLink.desired_profile,
+          linkedProfile: null,
+          state: env.online === 1 ? 'PENDING_SYNC' : 'OFFLINE_WAIT',
+          approvalStatus: existingEnvLink.approval_status,
+          updatedAt: lockedNowIso,
+        });
+      }
+
+      this.audit.record({
+        actor: actor.id,
+        action: 'device.route.revoke',
+        target: `${device.id}:${env.id}:${endpoint.id}`,
+        outcome: 'ok',
+        detail: {
+          deviceId: device.id,
+          deviceLabel: device.label,
+          envId: env.id,
+          envLabel: env.label,
+          endpointId: endpoint.id,
+          routeUrl: endpoint.url,
+          transportClass: endpoint.transport_class,
+          revokedSessionIds,
+          revokedPairingLinkIds,
+          queuedOffline,
+          remainingPairedRouteCount: remainingLinkedRoutes.length,
+        },
+      });
+
+      return {
+        deviceId: device.id,
+        envId: env.id,
+        endpointId: endpoint.id,
+        routeLink,
+        revokedSessionIds,
+        revokedPairingLinkIds,
+        queuedOffline,
+        remainingPairedRouteCount: remainingLinkedRoutes.length,
+      };
+    });
   }
 
   public planApproveDeviceLink(
@@ -2804,7 +4277,7 @@ export class OnboardRoutes {
     const revokedOnline: Array<{ envId: string; sessionId: string }> = [];
     const queuedOfflineHosts: string[] = [];
 
-    // Also collect any unredeemed pairing link IDs tracked on onboard_session_hosts for this device
+    // Also collect any unredeemed pairing link IDs tracked on onboard_session_hosts & onboard_session_routes for this device
     const sessionPairingLinksByEnv = new Map<string, Set<string>>();
     for (const sess of this.db.listOnboardSessions({ deviceId: cleanId })) {
       for (const hr of this.db.listOnboardSessionHosts(sess.id)) {
@@ -2812,6 +4285,12 @@ export class OnboardRoutes {
         const set = sessionPairingLinksByEnv.get(hr.env_id) ?? new Set<string>();
         set.add(hr.last_pairing_link_id);
         sessionPairingLinksByEnv.set(hr.env_id, set);
+      }
+      for (const rr of this.db.listOnboardSessionRoutes(sess.id)) {
+        if (!rr.last_pairing_link_id) continue;
+        const set = sessionPairingLinksByEnv.get(rr.env_id) ?? new Set<string>();
+        set.add(rr.last_pairing_link_id);
+        sessionPairingLinksByEnv.set(rr.env_id, set);
       }
     }
 
@@ -2956,6 +4435,7 @@ export class OnboardRoutes {
       }
       this.db.revokeOpenOnboardSessionsForDevice(cleanId, nowIso);
       this.db.markDeviceEnvLinksRevoked(cleanId, nowIso);
+      this.db.markDeviceRouteLinksRevoked(cleanId, nowIso);
     });
 
     return this.withDeviceLock(cleanId, () =>
@@ -3142,6 +4622,7 @@ export class OnboardRoutes {
           this.db.markDeviceRevoked(device.id, nowIso);
           this.db.revokeOpenOnboardSessionsForDevice(device.id, nowIso);
           this.db.markDeviceEnvLinksRevoked(device.id, nowIso);
+          this.db.markDeviceRouteLinksRevoked(device.id, nowIso);
         });
         const panicRes = await this.panicRevokeUnlocked(actor, device.id, device.id, {
           deviceLabel: device.label,
@@ -3319,6 +4800,7 @@ export class OnboardRoutes {
         this.db.setReconcileFrozen(reconcileFrozen);
         revokedOnboardSessionCount = this.db.revokeAllOpenOnboardSessions(nowIso);
         this.db.markAllDeviceEnvLinksRevoked(nowIso, protectedDeviceEnvKeys);
+        this.db.markAllDeviceRouteLinksRevoked(nowIso, protectedDeviceEnvKeys);
       });
     }
 
@@ -3567,6 +5049,7 @@ export class OnboardRoutes {
     // revoke all device_env_links targeting lostEnv, and purge onboard_session_hosts rows (P0-2).
     const lostNowIso = new Date(this.nowFn()).toISOString();
     const affectedSessionHostRows = this.db.listOnboardSessionHostsByEnv(lostEnv.id);
+    const affectedSessionRouteRows = this.db.listOnboardSessionRoutesByEnv(lostEnv.id);
     this.db.transaction(() => {
       this.db.updateEnvironmentPolicy(lostEnv.id, {
         status: 'quarantined',
@@ -3574,18 +5057,28 @@ export class OnboardRoutes {
         quarantineReason: 'lost_host',
       });
       this.db.markDeviceEnvLinksRevokedForEnv(lostEnv.id, lostNowIso);
+      this.db.markDeviceRouteLinksRevokedForEnv(lostEnv.id, lostNowIso);
       this.db.deleteOnboardSessionHostsForEnv(lostEnv.id);
+      this.db.deleteOnboardSessionRoutesForEnv(lostEnv.id);
     });
     for (const hr of affectedSessionHostRows) {
       this.sessionPollCache.delete(hr.session_id);
     }
+    for (const rr of affectedSessionRouteRows) {
+      this.sessionPollCache.delete(rr.session_id);
+    }
 
-    // Best-effort revoke any unredeemed pairing links recorded in onboard_session_hosts for lostEnv
+    // Best-effort revoke any unredeemed pairing links recorded in onboard_session_hosts & onboard_session_routes for lostEnv
     const lostControlUrl = this.reconciler.resolveControlUrl(lostEnv);
     const lostSessionPairingLinkIds = new Set<string>();
     for (const hr of affectedSessionHostRows) {
       if (hr.last_pairing_link_id) {
         lostSessionPairingLinkIds.add(hr.last_pairing_link_id);
+      }
+    }
+    for (const rr of affectedSessionRouteRows) {
+      if (rr.last_pairing_link_id) {
+        lostSessionPairingLinkIds.add(rr.last_pairing_link_id);
       }
     }
     let lostEnvQueuedPairingRevokes = 0;

@@ -176,8 +176,8 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
       rawDb20.close();
 
       const db1 = new HubDatabase(dbPath20, masterKey);
-      assert.equal(CURRENT_SCHEMA_VERSION, 22);
-      assert.equal(db1.getSchemaVersion(), 22);
+      assert.ok(CURRENT_SCHEMA_VERSION >= 22);
+      assert.equal(db1.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
 
       const legacyDev = db1.getDeviceById('aa11');
       assert.ok(legacyDev);
@@ -206,7 +206,7 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
 
       // Reopen (simulating daemon restart) -> MUST NOT clobber Phase 1A device to manual!
       const db2 = new HubDatabase(dbPath20, masterKey);
-      assert.equal(db2.getSchemaVersion(), 22);
+      assert.equal(db2.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
       const afterRestartLegacy = db2.getDeviceById('aa11');
       const afterRestartNew = db2.getDeviceById('bb22');
       assert.equal(afterRestartLegacy?.policy_preset, 'manual');
@@ -232,7 +232,7 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
       rawDb21.close();
 
       const dbFrom21 = new HubDatabase(dbPath21, masterKey);
-      assert.equal(dbFrom21.getSchemaVersion(), 22);
+      assert.equal(dbFrom21.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
       const v21Dev = dbFrom21.getDeviceById('cc21');
       assert.equal(v21Dev?.policy_preset, 'manual');
       assert.equal(v21Dev?.fanout_mode, 'manual');
@@ -3065,8 +3065,8 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
     try {
       await server.listenAdminUnix(adminSock);
 
-      // P2-2: Schema stays at v22 AND idx_onboard_sessions_expiry exists!
-      assert.equal(CURRENT_SCHEMA_VERSION, 22);
+      // P2-2: Schema >= v22 AND idx_onboard_sessions_expiry exists!
+      assert.ok(CURRENT_SCHEMA_VERSION >= 22);
       const inspectDb = new DatabaseSync(config.dbPath);
       try {
         const idxRow = inspectDb

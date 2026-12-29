@@ -974,6 +974,7 @@ describe('auth-hardening-fixes: P1-1..P1-5 and P2-1..P2-6 regression suite', () 
         'device.delete',
         'device.link.approve',
         'device.link.deny',
+        'device.route.revoke',
         'session.protected.add',
         'session.protected.remove',
         'session.lockdown',
