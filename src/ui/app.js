@@ -62,6 +62,11 @@
     environments: [],
     envFilter: '',
     mesh: null,
+    policy: null,
+    policyPreview: null,
+    policyBuilderFrom: new Set(['tier:workstation']),
+    policyBuilderTo: new Set(['tier:worker']),
+    policyBuilderExclude: new Set(),
     meshView: 'graph',
     meshGraphSearch: '',
     meshGraphStatusFilter: 'all',
@@ -1034,6 +1039,7 @@
       const err = new Error(msg);
       err.status = res.status;
       err.code = errCode;
+      err.data = json;
       throw err;
     }
     return json;
@@ -3275,6 +3281,199 @@
     epSection.appendChild(epForm);
     wrap.appendChild(epSection);
 
+    // ---- Policy v1A: Owner-Managed Tags Editor ----
+    const tagsSection = el('div', { class: 'drawer-section' });
+    tagsSection.appendChild(el('h4', { text: 'Owner-Managed Tags (Hub-Governed)' }));
+    tagsSection.appendChild(
+      el('p', {
+        class: 'hint',
+        text: 'Used by meshing policy selectors (tag:* and same-tag). Never self-declared by hosts or agent tokens.',
+      }),
+    );
+    const currentTags = Array.isArray(env.tags) ? [...env.tags] : [];
+    const tagListWrap = el('div', { class: 'tag-chip-list' });
+    const renderTagChips = () => {
+      if (currentTags.length === 0) {
+        tagListWrap.replaceChildren(el('span', { class: 'hint', text: 'No tags assigned.' }));
+        return;
+      }
+      tagListWrap.replaceChildren(
+        ...currentTags.map((t) =>
+          el('span', { class: 'tag-chip' }, [
+            el('span', { text: t }),
+            el('button', {
+              type: 'button',
+              class: 'tag-chip-remove',
+              'aria-label': `Remove ${t}`,
+              text: '×',
+              onclick: () => {
+                const idx = currentTags.indexOf(t);
+                if (idx >= 0) currentTags.splice(idx, 1);
+                renderTagChips();
+              },
+            }),
+          ]),
+        ),
+      );
+    };
+    renderTagChips();
+
+    const tagInput = el('input', {
+      type: 'text',
+      placeholder: 'tag:prod-db',
+      'aria-label': 'Add environment tag',
+      maxlength: '68',
+    });
+    const addTagLocal = () => {
+      let val = tagInput.value.trim().toLowerCase();
+      if (!val) return;
+      if (!val.startsWith('tag:')) val = `tag:${val}`;
+      if (!/^tag:[a-z0-9][a-z0-9._/-]{0,62}$/.test(val)) {
+        showToast('Invalid tag format (must match tag:[a-z0-9][a-z0-9._/-]{0,62}).', true);
+        return;
+      }
+      if (!currentTags.includes(val)) {
+        currentTags.push(val);
+        currentTags.sort();
+      }
+      tagInput.value = '';
+      renderTagChips();
+    };
+    const tagForm = el(
+      'form',
+      {
+        onsubmit: async (ev) => {
+          ev.preventDefault();
+          if (tagInput.value.trim()) addTagLocal();
+          try {
+            const res = await api(`/hub/api/v1/environments/${encodeURIComponent(env.id)}/tags`, {
+              method: 'PUT',
+              body: { tags: currentTags },
+            });
+            showToast(`Saved ${res.tags.length} tag(s) on ${env.label}.`);
+            await refreshActiveTabAfterMutation('environments');
+            if (res.environment) openEnvDrawer(res.environment);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        },
+      },
+      [
+        tagListWrap,
+        el('div', { class: 'form-actions' }, [
+          tagInput,
+          el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            text: 'Add Tag',
+            onclick: addTagLocal,
+          }),
+          el('button', { type: 'submit', class: 'btn btn-primary btn-sm', text: 'Save Tags' }),
+        ]),
+      ],
+    );
+    tagsSection.appendChild(tagForm);
+    wrap.appendChild(tagsSection);
+
+    // ---- Policy v1A: Node Meshing Policy Preset & Client Consent ----
+    const nodePolicySection = el('div', { class: 'drawer-section' });
+    nodePolicySection.appendChild(el('h4', { text: 'Node Meshing Policy & Client Consent' }));
+    const existingNodePolicy =
+      state.policy && state.policy.canonical && state.policy.canonical.nodes
+        ? state.policy.canonical.nodes[env.id] || null
+        : null;
+    const nodePresetSel = el(
+      'select',
+      { 'aria-label': `Meshing policy preset for ${env.label}` },
+      [
+        el('option', { value: '', text: '(Inherit default environment preset)' }),
+        ...['tier-default', 'grants-only', 'hub-and-spoke', 'same-tag', 'trusted-only', 'inbound-only', 'isolated'].map(
+          (p) => {
+            const o = el('option', { value: p, text: p });
+            if (existingNodePolicy && existingNodePolicy.preset === p) o.selected = true;
+            return o;
+          },
+        ),
+      ],
+    );
+    const defaultAllowClients = env.trustTier === 'core' || env.trustTier === 'workstation';
+    const allowClientsChk = el('input', { type: 'checkbox' });
+    allowClientsChk.checked =
+      existingNodePolicy && existingNodePolicy.clientConsent
+        ? Boolean(existingNodePolicy.clientConsent.allowClients)
+        : defaultAllowClients;
+    const maxClientProfSel = el(
+      'select',
+      { 'aria-label': `Client consent max profile for ${env.label}` },
+      ['full', 'operate', 'read-only', 'none'].map((p) => {
+        const o = el('option', { value: p, text: p });
+        const curProf =
+          existingNodePolicy && existingNodePolicy.clientConsent && existingNodePolicy.clientConsent.defaultMaxProfile
+            ? existingNodePolicy.clientConsent.defaultMaxProfile
+            : defaultAllowClients
+              ? 'full'
+              : 'none';
+        if (curProf === p) o.selected = true;
+        return o;
+      }),
+    );
+    const nodePolForm = el(
+      'form',
+      {
+        onsubmit: async (ev) => {
+          ev.preventDefault();
+          const body = {
+            clientConsent: {
+              allowClients: allowClientsChk.checked,
+              defaultMaxProfile: allowClientsChk.checked ? maxClientProfSel.value : 'none',
+            },
+          };
+          if (nodePresetSel.value) body.preset = nodePresetSel.value;
+          try {
+            const res = await api(`/hub/api/v1/environments/${encodeURIComponent(env.id)}/policy`, {
+              method: 'PUT',
+              body,
+            });
+            showToast(`Saved node policy for ${env.label} (Rev #${res.revision}).`);
+            await loadMeshPolicy();
+            await refreshActiveTabAfterMutation('environments');
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        },
+      },
+      [
+        el('label', {}, [el('span', { text: 'Node Preset' }), nodePresetSel]),
+        el('label', { class: 'checkbox-item' }, [
+          allowClientsChk,
+          el('span', { text: 'Allow human client device links (clientConsent.allowClients)' }),
+        ]),
+        el('label', {}, [el('span', { text: 'Client Max Profile' }), maxClientProfSel]),
+        el('div', { class: 'form-actions' }, [
+          el('button', { type: 'submit', class: 'btn btn-primary btn-sm', text: 'Save Node Policy' }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm',
+            text: 'Reset to Default',
+            onclick: async () => {
+              try {
+                const res = await api(`/hub/api/v1/environments/${encodeURIComponent(env.id)}/policy`, {
+                  method: 'PUT',
+                  body: { clear: true },
+                });
+                showToast(`Cleared node policy override for ${env.label} (Rev #${res.revision}).`);
+                await loadMeshPolicy();
+              } catch (err) {
+                showToast(err.message, true);
+              }
+            },
+          }),
+        ]),
+      ],
+    );
+    nodePolicySection.appendChild(nodePolForm);
+    wrap.appendChild(nodePolicySection);
+
     openDrawer(`Environment · ${env.label}`, wrap);
   }
 
@@ -4475,7 +4674,912 @@
     renderMeshMatrix(data);
     applyMeshViewUI();
     renderTierMatrixTable(data.tierMatrix);
+    await loadMeshPolicy();
     updateNavBadges();
+  }
+
+  // ---- Policy v1A Cockpit, Selector Builder, Diff Graph Preview & Explain-Why ----
+  const ENV_PRESET_NAMES = [
+    'tier-default',
+    'grants-only',
+    'hub-and-spoke',
+    'same-tag',
+    'trusted-only',
+    'inbound-only',
+    'isolated',
+  ];
+
+  const DEVICE_PRESET_NAMES = [
+    'all-enrolled',
+    'trusted-only',
+    'core-only',
+    'manual',
+    'isolated',
+    'custom',
+  ];
+
+  function collectKnownSelectorAtoms() {
+    const base = [
+      '*',
+      'tier:core',
+      'tier:workstation',
+      'tier:worker',
+      'tier:sandbox',
+      'kind:persistent',
+      'kind:ephemeral',
+      'transport:tailnet',
+      'transport:lan-https',
+      'transport:public-https',
+      'transport:t3-relay',
+      'same-tag',
+    ];
+    const tags = new Set();
+    const envs = (state.mesh && state.mesh.environments) || state.environments || [];
+    for (const env of envs) {
+      if (Array.isArray(env.tags)) {
+        for (const t of env.tags) tags.add(t);
+      }
+    }
+    return [...base, ...[...tags].sort()];
+  }
+
+  function renderPolicySelectorBuilder() {
+    const fromWrap = $('policy-builder-from-chips');
+    const toWrap = $('policy-builder-to-chips');
+    const exWrap = $('policy-builder-exclude-chips');
+    if (!fromWrap || !toWrap || !exWrap) return;
+
+    const atoms = collectKnownSelectorAtoms();
+    const makeChipRow = (container, setRef, isExclude) => {
+      container.replaceChildren(
+        ...atoms.map((atom) => {
+          const active = setRef.has(atom);
+          return el('button', {
+            type: 'button',
+            class: isExclude ? 'policy-chip-btn policy-chip-exclude' : 'policy-chip-btn',
+            'aria-pressed': active ? 'true' : 'false',
+            text: atom,
+            onclick: () => {
+              if (setRef.has(atom)) setRef.delete(atom);
+              else setRef.add(atom);
+              renderPolicySelectorBuilder();
+            },
+          });
+        }),
+      );
+    };
+
+    makeChipRow(fromWrap, state.policyBuilderFrom, false);
+    makeChipRow(toWrap, state.policyBuilderTo, false);
+    makeChipRow(exWrap, state.policyBuilderExclude, true);
+
+    const kindSel = $('policy-builder-kind');
+    const isDeny = kindSel && kindSel.value === 'deny';
+    const accessWrap = $('policy-builder-access-wrap');
+    const bidirWrap = $('policy-builder-bidir-wrap');
+    if (accessWrap) accessWrap.classList.toggle('hidden', isDeny);
+    if (bidirWrap) bidirWrap.classList.toggle('hidden', isDeny);
+  }
+
+  function renderPolicyErrors(err) {
+    const box = $('mesh-policy-errors');
+    if (!box) return;
+    if (!err) {
+      box.classList.add('hidden');
+      box.replaceChildren();
+      return;
+    }
+    const issues =
+      err.data && Array.isArray(err.data.issues) && err.data.issues.length > 0
+        ? err.data.issues
+        : [{ code: err.code || 'invalid_policy', pointer: '#', message: err.message }];
+    box.classList.remove('hidden');
+    box.replaceChildren(
+      el('strong', { text: `Policy validation failed (${issues.length} issue${issues.length === 1 ? '' : 's'}):` }),
+      el(
+        'ul',
+        { class: 'policy-errors-list mono' },
+        issues.map((issue) => {
+          const loc =
+            typeof issue.line === 'number' && typeof issue.col === 'number'
+              ? `line ${issue.line}:${issue.col} · `
+              : '';
+          return el('li', {
+            text: `${loc}${issue.pointer || '#'} [${issue.code || 'error'}]: ${issue.message}`,
+          });
+        }),
+      ),
+    );
+  }
+
+  function renderPolicyDiffGraphSvg(graph) {
+    const envNodes = (graph && graph.envNodes) || [];
+    const deviceNodes = (graph && graph.deviceNodes) || [];
+    const envEdges = (graph && graph.envEdges) || [];
+    const deviceEdges = (graph && graph.deviceEdges) || [];
+
+    const width = 760;
+    const colGap = 170;
+    const rowGap = 76;
+    const leftCount = Math.max(1, deviceNodes.length);
+    const rightCount = Math.max(1, envNodes.length);
+    const height = Math.max(220, Math.max(leftCount, rightCount) * rowGap + 70);
+
+    const svg = svgEl('svg', {
+      class: 'policy-diff-svg',
+      viewBox: `0 0 ${width} ${height}`,
+      role: 'img',
+      'aria-label': 'Desired versus actual policy diff graph across environments and devices',
+    });
+
+    const defs = svgEl('defs');
+    const addMarker = (id, color) => {
+      defs.appendChild(
+        svgEl(
+          'marker',
+          {
+            id,
+            viewBox: '0 0 10 10',
+            refX: '9',
+            refY: '5',
+            markerWidth: '6',
+            markerHeight: '6',
+            orient: 'auto-start-reverse',
+          },
+          svgEl('path', { d: 'M 0 1 L 10 5 L 0 9 z', fill: color }),
+        ),
+      );
+    };
+    addMarker('pd-arrow-added', '#10b981');
+    addMarker('pd-arrow-removed', '#ef4444');
+    addMarker('pd-arrow-changed', '#f59e0b');
+    addMarker('pd-arrow-unchanged', '#64748b');
+    svg.appendChild(defs);
+
+    const envPos = new Map();
+    const envCx = deviceNodes.length > 0 ? 480 : 380;
+    const envCy = height / 2;
+    const radius = Math.min(180, Math.max(85, envNodes.length * 26));
+    envNodes.forEach((n, idx) => {
+      const angle = (2 * Math.PI * idx) / Math.max(1, envNodes.length) - Math.PI / 2;
+      const x = envNodes.length === 1 ? envCx : Math.round(envCx + Math.cos(angle) * radius);
+      const y = envNodes.length === 1 ? envCy : Math.round(envCy + Math.sin(angle) * (radius * 0.62));
+      envPos.set(n.id, { x, y });
+    });
+
+    const devPos = new Map();
+    deviceNodes.forEach((d, idx) => {
+      const x = 95;
+      const y = 50 + idx * rowGap;
+      devPos.set(d.id, { x, y });
+    });
+
+    const markerFor = (kind) =>
+      kind === 'added'
+        ? 'url(#pd-arrow-added)'
+        : kind === 'removed'
+          ? 'url(#pd-arrow-removed)'
+          : kind === 'upgraded' || kind === 'downgraded'
+            ? 'url(#pd-arrow-changed)'
+            : 'url(#pd-arrow-unchanged)';
+
+    // Draw env -> env edges
+    for (const edge of envEdges) {
+      const a = envPos.get(edge.sourceEnvId);
+      const b = envPos.get(edge.targetEnvId);
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const curve = 18;
+      const mx = (a.x + b.x) / 2 + nx * curve;
+      const my = (a.y + b.y) / 2 + ny * curve;
+      const pad = 34;
+      const sx = a.x + (dx / dist) * pad;
+      const sy = a.y + (dy / dist) * pad;
+      const ex = b.x - (dx / dist) * pad;
+      const ey = b.y - (dy / dist) * pad;
+      svg.appendChild(
+        svgEl('path', {
+          d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+          class: `policy-diff-edge-${edge.changeKind}`,
+          'marker-end': markerFor(edge.changeKind),
+        }),
+      );
+    }
+
+    // Draw device -> env edges
+    for (const de of deviceEdges) {
+      const a = devPos.get(de.deviceId);
+      const b = envPos.get(de.envId);
+      if (!a || !b) continue;
+      const sx = a.x + 56;
+      const sy = a.y;
+      const ex = b.x - 42;
+      const ey = b.y;
+      const cx = (sx + ex) / 2;
+      svg.appendChild(
+        svgEl('path', {
+          d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${((sy + ey) / 2 - 12).toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+          class: `policy-diff-edge-${de.changeKind}`,
+          'marker-end': markerFor(de.changeKind),
+        }),
+      );
+    }
+
+    // Draw device nodes
+    for (const d of deviceNodes) {
+      const p = devPos.get(d.id);
+      if (!p) continue;
+      const g = svgEl('g');
+      g.appendChild(
+        svgEl('rect', {
+          x: p.x - 56,
+          y: p.y - 20,
+          width: 112,
+          height: 40,
+          rx: 6,
+          class: 'policy-diff-node-device',
+        }),
+      );
+      g.appendChild(
+        svgEl('text', {
+          x: p.x,
+          y: p.y - 3,
+          'text-anchor': 'middle',
+          class: 'policy-diff-label',
+          text: String(d.label).slice(0, 14),
+        }),
+      );
+      g.appendChild(
+        svgEl('text', {
+          x: p.x,
+          y: p.y + 12,
+          'text-anchor': 'middle',
+          class: 'policy-diff-sublabel',
+          text: `${d.surface} · ${d.preset}`,
+        }),
+      );
+      svg.appendChild(g);
+    }
+
+    // Draw env nodes
+    for (const n of envNodes) {
+      const p = envPos.get(n.id);
+      if (!p) continue;
+      const g = svgEl('g');
+      g.appendChild(
+        svgEl('rect', {
+          x: p.x - 58,
+          y: p.y - 22,
+          width: 116,
+          height: 44,
+          rx: 8,
+          class: 'policy-diff-node-env',
+        }),
+      );
+      g.appendChild(
+        svgEl('text', {
+          x: p.x,
+          y: p.y - 3,
+          'text-anchor': 'middle',
+          class: 'policy-diff-label',
+          text: String(n.label).slice(0, 15),
+        }),
+      );
+      g.appendChild(
+        svgEl('text', {
+          x: p.x,
+          y: p.y + 12,
+          'text-anchor': 'middle',
+          class: 'policy-diff-sublabel',
+          text: `${n.trustTier} · ${n.preset}`,
+        }),
+      );
+      svg.appendChild(g);
+    }
+
+    void colGap;
+    return el('div', { class: 'policy-diff-graph-wrap' }, [
+      svg,
+      el('div', { class: 'policy-preview-summary' }, [
+        el('span', { class: 'badge badge-ok', text: '--- Added' }),
+        el('span', { class: 'badge badge-danger', text: '--- Removed' }),
+        el('span', { class: 'badge badge-warn', text: '── Upgraded / Downgraded' }),
+        el('span', { class: 'badge badge-muted', text: '── Unchanged' }),
+      ]),
+    ]);
+  }
+
+  function renderPolicyPreview(preview) {
+    const wrap = $('mesh-policy-preview-wrap');
+    if (!wrap) return;
+    if (!preview) {
+      wrap.classList.add('hidden');
+      wrap.replaceChildren();
+      return;
+    }
+    wrap.classList.remove('hidden');
+    const a1 = preview.axis1.summary;
+    const a2 = preview.axis2.summary;
+
+    const nodes = [
+      el('div', { class: 'policy-preview-summary' }, [
+        el('strong', { text: 'Dry-Run Desired-vs-Actual Diff:' }),
+        el('span', { class: 'badge badge-ok', text: `Env +${a1.added}` }),
+        el('span', { class: 'badge badge-danger', text: `Env -${a1.removed}` }),
+        el('span', { class: 'badge badge-warn', text: `Env ↑${a1.upgraded} ↓${a1.downgraded}` }),
+        el('span', { class: 'badge badge-info', text: `Dev +${a2.added} -${a2.removed} ↑${a2.upgraded} ↓${a2.downgraded}` }),
+        a2.pendingApproval > 0
+          ? el('span', { class: 'badge badge-warn', text: `${a2.pendingApproval} pending approval` })
+          : null,
+      ]),
+    ];
+
+    if (Array.isArray(preview.warnings) && preview.warnings.length > 0) {
+      nodes.push(
+        el('div', { class: 'warning-banner' }, [
+          el('strong', { text: 'Warnings: ' }),
+          el('span', { text: preview.warnings.join(' · ') }),
+        ]),
+      );
+    }
+
+    if (preview.graph) {
+      nodes.push(renderPolicyDiffGraphSvg(preview.graph));
+    }
+
+    const changedA1 = (preview.axis1.deltas || []).filter((d) => d.changeKind !== 'unchanged');
+    if (changedA1.length > 0) {
+      nodes.push(el('h4', { text: `Axis 1 — Environment Edge Deltas (${changedA1.length})` }));
+      nodes.push(
+        el(
+          'div',
+          { class: 'table-wrap' },
+          el('table', { class: 'data-table' }, [
+            el(
+              'thead',
+              {},
+              el('tr', {}, [
+                el('th', { text: 'Edge' }),
+                el('th', { text: 'Change' }),
+                el('th', { text: 'Current / Observed' }),
+                el('th', { text: 'Candidate' }),
+                el('th', { text: 'Explain' }),
+              ]),
+            ),
+            el(
+              'tbody',
+              {},
+              changedA1.map((d) => {
+                const badgeCls =
+                  d.changeKind === 'added'
+                    ? 'badge badge-ok'
+                    : d.changeKind === 'removed'
+                      ? 'badge badge-danger'
+                      : 'badge badge-warn';
+                return el('tr', {}, [
+                  el('td', { class: 'mono', text: `${d.sourceLabel} → ${d.targetLabel}` }),
+                  el('td', {}, el('span', { class: badgeCls, text: d.changeKind })),
+                  el('td', { class: 'mono', text: `${d.currentDesired} / ${d.observedAccess || 'none'}` }),
+                  el('td', { class: 'mono', text: d.candidateDesired }),
+                  el('td', { text: d.explainSummary }),
+                ]);
+              }),
+            ),
+          ]),
+        ),
+      );
+    }
+
+    const changedA2 = (preview.axis2.deltas || []).filter((d) => d.changeKind !== 'unchanged');
+    if (changedA2.length > 0) {
+      nodes.push(el('h4', { text: `Axis 2 — Device Link Deltas (${changedA2.length})` }));
+      nodes.push(
+        el(
+          'div',
+          { class: 'table-wrap' },
+          el('table', { class: 'data-table' }, [
+            el(
+              'thead',
+              {},
+              el('tr', {}, [
+                el('th', { text: 'Device → Host' }),
+                el('th', { text: 'Change' }),
+                el('th', { text: 'Current' }),
+                el('th', { text: 'Candidate' }),
+                el('th', { text: 'Explain' }),
+              ]),
+            ),
+            el(
+              'tbody',
+              {},
+              changedA2.map((d) => {
+                const badgeCls =
+                  d.changeKind === 'added'
+                    ? 'badge badge-ok'
+                    : d.changeKind === 'removed'
+                      ? 'badge badge-danger'
+                      : 'badge badge-warn';
+                return el('tr', {}, [
+                  el('td', { class: 'mono', text: `${d.deviceLabel} → ${d.envLabel}` }),
+                  el('td', {}, el('span', { class: badgeCls, text: d.changeKind })),
+                  el('td', { class: 'mono', text: `${d.currentLinkedProfile || 'none'} (${d.currentState || 'none'})` }),
+                  el('td', {
+                    class: 'mono',
+                    text: `${d.candidateDesiredProfile}${d.candidateRequiresApproval ? ' [approval]' : ''}`,
+                  }),
+                  el('td', { text: d.explainSummary }),
+                ]);
+              }),
+            ),
+          ]),
+        ),
+      );
+    }
+
+    if (changedA1.length === 0 && changedA2.length === 0) {
+      nodes.push(el('p', { class: 'hint', text: 'Zero edge or device-link changes compared to current active policy.' }));
+    }
+
+    wrap.replaceChildren(...nodes);
+  }
+
+  async function loadMeshPolicy() {
+    try {
+      const data = await api('/hub/api/v1/mesh/policy');
+      state.policy = data;
+      renderPolicySummaryAndEditor(data);
+    } catch (err) {
+      showToast(`Failed to load meshing policy: ${err.message}`, true);
+    }
+  }
+
+  function renderPolicySummaryAndEditor(data) {
+    const corruptBanner = $('mesh-policy-corrupt-banner');
+    const summaryBar = $('mesh-policy-summary-bar');
+    const editor = $('mesh-policy-editor');
+    const etagBadge = $('mesh-policy-etag-badge');
+    const defEnvSel = $('policy-default-env-preset');
+    const defFanoutSel = $('policy-default-fanout');
+
+    if (corruptBanner) {
+      if (data && data.compileError) {
+        corruptBanner.classList.remove('hidden');
+        const lkg = data.lastKnownGoodRevision;
+        corruptBanner.replaceChildren(
+          el('div', {}, [
+            el('strong', { text: `FAIL-CLOSED: Active Policy Rev #${data.revision ?? '?'} Failed to Compile` }),
+            el('p', { class: 'mono', text: data.compileError }),
+          ]),
+          lkg
+            ? el('button', {
+                type: 'button',
+                class: 'btn btn-danger-solid btn-sm',
+                text: `Rollback to Last Known Good (Rev #${lkg.revision})`,
+                onclick: async () => {
+                  try {
+                    const res = await api('/hub/api/v1/mesh/policy/rollback', {
+                      method: 'POST',
+                      body: { targetRevision: lkg.revision },
+                    });
+                    showToast(`Rolled back to Rev #${lkg.revision} (committed Rev #${res.revision}).`);
+                    await loadMesh();
+                  } catch (err) {
+                    showToast(err.message, true);
+                  }
+                },
+              })
+            : null,
+        );
+      } else {
+        corruptBanner.classList.add('hidden');
+        corruptBanner.replaceChildren();
+      }
+    }
+
+    if (summaryBar && data) {
+      const envDef = data.canonical && data.canonical.defaults && data.canonical.defaults.environment;
+      const devDef = data.canonical && data.canonical.defaults && data.canonical.defaults.clientDevice;
+      summaryBar.replaceChildren(
+        el('div', { class: 'policy-summary-metrics' }, [
+          el('span', { class: 'badge badge-info mono', text: `Policy Rev #${data.revision ?? '—'}` }),
+          el('span', {
+            class: 'badge badge-muted',
+            text: `Env Default: ${(envDef && envDef.preset) || '—'}`,
+          }),
+          el('span', {
+            class: 'badge badge-muted',
+            text: `Client Fan-Out: ${(devDef && devDef.fanoutMode) || '—'}`,
+          }),
+          el('span', {
+            class: 'badge badge-muted mono',
+            text: `ETag: ${data.etag || '—'}`,
+          }),
+        ]),
+        el('div', { class: 'actions' }, [
+          el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            text: 'History & Rollback',
+            onclick: () => void openPolicyHistoryDrawer(),
+          }),
+        ]),
+      );
+    }
+
+    if (etagBadge && data) {
+      etagBadge.textContent = `ETag: ${data.etag || '—'}`;
+    }
+    if (editor && data && typeof data.rawSource === 'string') {
+      editor.value = data.rawSource;
+    }
+    if (defEnvSel && data && data.canonical && data.canonical.defaults && data.canonical.defaults.environment) {
+      defEnvSel.value = data.canonical.defaults.environment.preset || 'tier-default';
+    }
+    if (defFanoutSel && data && data.canonical && data.canonical.defaults && data.canonical.defaults.clientDevice) {
+      defFanoutSel.value = data.canonical.defaults.clientDevice.fanoutMode || 'continuous';
+    }
+    renderPolicyErrors(null);
+    renderPolicySelectorBuilder();
+  }
+
+  async function previewMeshPolicy() {
+    const editor = $('mesh-policy-editor');
+    if (!editor) return;
+    renderPolicyErrors(null);
+    try {
+      const preview = await api('/hub/api/v1/mesh/policy/preview', {
+        method: 'POST',
+        body: { rawSource: editor.value },
+      });
+      state.policyPreview = preview;
+      renderPolicyPreview(preview);
+      showToast('Policy preview computed.');
+    } catch (err) {
+      renderPolicyErrors(err);
+      showToast(err.message, true);
+    }
+  }
+
+  async function applyMeshPolicy() {
+    const editor = $('mesh-policy-editor');
+    const summaryInput = $('mesh-policy-summary-input');
+    const approveChk = $('mesh-policy-approve-upgrades');
+    if (!editor) return;
+    renderPolicyErrors(null);
+
+    const expectedEtag = state.policy && state.policy.etag;
+    const summary = (summaryInput && summaryInput.value.trim()) || 'Policy updated via UI';
+    const approveUpgrades = Boolean(approveChk && approveChk.checked);
+
+    try {
+      const res = await api('/hub/api/v1/mesh/policy', {
+        method: 'PUT',
+        body: {
+          rawSource: editor.value,
+          expectedEtag,
+          summary,
+          approveUpgrades,
+          reconcileNow: true,
+        },
+      });
+      showToast(`Applied Policy Rev #${res.revision} (${res.etag}).`);
+      if (summaryInput) summaryInput.value = '';
+      if (approveChk) approveChk.checked = false;
+      state.policyPreview = null;
+      renderPolicyPreview(null);
+      await loadMesh();
+    } catch (err) {
+      renderPolicyErrors(err);
+      showToast(err.message, true);
+    }
+  }
+
+  async function openPolicyHistoryDrawer() {
+    const wrap = el('div');
+    wrap.appendChild(el('p', { class: 'hint', text: 'Loading policy revision history…' }));
+    openDrawer('Meshing Policy Revision History', wrap);
+
+    try {
+      const data = await api('/hub/api/v1/mesh/policy/history?limit=50');
+      const revs = Array.isArray(data.revisions) ? data.revisions : [];
+      if (revs.length === 0) {
+        wrap.replaceChildren(el('p', { class: 'hint', text: 'No policy revisions recorded.' }));
+        return;
+      }
+      const previewArea = el('div', { class: 'drawer-section' });
+      const rows = revs.map((r) =>
+        el('tr', {}, [
+          el('td', { class: 'mono' }, [
+            el('strong', { text: `#${r.revision}` }),
+            r.active ? el('span', { class: 'badge badge-ok', text: ' active' }) : null,
+            r.rolledBackFrom
+              ? el('span', { class: 'badge badge-warn', text: ` ← #${r.rolledBackFrom}` })
+              : null,
+          ]),
+          el('td', { class: 'mono', text: r.etag }),
+          el('td', { text: r.summary || '—' }),
+          el('td', { class: 'mono', text: r.createdBy || '—' }),
+          el(
+            'td',
+            {},
+            r.active
+              ? el('span', { class: 'hint', text: 'Current' })
+              : el('div', { class: 'actions' }, [
+                  el('button', {
+                    type: 'button',
+                    class: 'btn btn-secondary btn-sm',
+                    text: 'Preview',
+                    onclick: async () => {
+                      try {
+                        const dry = await api('/hub/api/v1/mesh/policy/rollback', {
+                          method: 'POST',
+                          body: { targetRevision: r.revision, dryRun: true },
+                        });
+                        const a1 = dry.axis1.summary;
+                        const a2 = dry.axis2.summary;
+                        previewArea.replaceChildren(
+                          el('div', { class: 'info-banner' }, [
+                            el('strong', { text: `Rollback to Rev #${r.revision} Dry-Run: ` }),
+                            el('span', {
+                              text: `Env +${a1.added}/-${a1.removed}/↑${a1.upgraded}/↓${a1.downgraded} · Dev +${a2.added}/-${a2.removed}`,
+                            }),
+                          ]),
+                        );
+                      } catch (err) {
+                        showToast(err.message, true);
+                      }
+                    },
+                  }),
+                  el('button', {
+                    type: 'button',
+                    class: 'btn btn-danger btn-sm',
+                    text: 'Rollback',
+                    onclick: () => {
+                      openConfirmModal({
+                        title: `Rollback Policy to Rev #${r.revision}`,
+                        confirmLabel: `Rollback to #${r.revision}`,
+                        confirmClass: 'btn btn-danger-solid',
+                        bodyNode: el('p', {
+                          text: `Append a new revision reverting active policy to Rev #${r.revision} (${r.summary || r.etag})?`,
+                        }),
+                        onConfirm: async () => {
+                          const res = await api('/hub/api/v1/mesh/policy/rollback', {
+                            method: 'POST',
+                            body: {
+                              targetRevision: r.revision,
+                              expectedEtag: state.policy && state.policy.etag,
+                            },
+                          });
+                          showToast(`Rolled back to Rev #${r.revision} (committed Rev #${res.revision}).`);
+                          closeDrawer();
+                          await loadMesh();
+                        },
+                      });
+                    },
+                  }),
+                ]),
+          ),
+        ]),
+      );
+
+      wrap.replaceChildren(
+        previewArea,
+        el(
+          'div',
+          { class: 'table-wrap' },
+          el('table', { class: 'data-table' }, [
+            el(
+              'thead',
+              {},
+              el('tr', {}, [
+                el('th', { text: 'Rev' }),
+                el('th', { text: 'ETag' }),
+                el('th', { text: 'Summary' }),
+                el('th', { text: 'Actor' }),
+                el('th', { text: 'Actions' }),
+              ]),
+            ),
+            el('tbody', {}, rows),
+          ]),
+        ),
+      );
+    } catch (err) {
+      wrap.replaceChildren(el('div', { class: 'warning-banner', text: err.message }));
+    }
+  }
+
+  function renderEdgeExplainTraceNode(trace) {
+    if (!trace || !trace.steps) {
+      return el('div', { class: 'explain-trace-box', text: (trace && trace.summary) || 'No trace available.' });
+    }
+    const st = trace.steps;
+    const stepRow = (label, value) =>
+      el('div', { class: 'explain-trace-step' }, [
+        el('span', { class: 'kv-key', text: label }),
+        el('span', { class: 'mono', text: value }),
+      ]);
+    return el('div', { class: 'explain-trace-box' }, [
+      el('strong', { text: `Explain-Why (Rev #${trace.revision ?? '?'}) · Final: ${trace.desiredAccess}` }),
+      el('p', { class: 'hint', text: trace.summary }),
+      stepRow('1. Hard Safety Gate', st.hardSafetyGate.blocked ? `BLOCKED (${st.hardSafetyGate.reason})` : 'pass'),
+      stepRow(
+        '2. Owner Override',
+        st.ownerOverride.applied ? `APPLIED (${st.ownerOverride.access} by ${st.ownerOverride.approvedBy || 'owner'})` : 'none',
+      ),
+      stepRow(
+        '3. Global Denies',
+        st.explicitDeny.matched ? `DENIED (rule #${st.explicitDeny.ruleIndex}${st.explicitDeny.reason ? `: ${st.explicitDeny.reason}` : ''})` : 'none',
+      ),
+      stepRow(
+        '4. Mutual Consent',
+        `min(offer=${st.mutualConsent.sourceOffer} [${st.mutualConsent.sourcePreset}], cap=${st.mutualConsent.targetCap} [${st.mutualConsent.targetPreset}]) = ${st.mutualConsent.nodeEdge}`,
+      ),
+      stepRow(
+        '4b. Global Grants',
+        st.globalGrants.gatedOut
+          ? 'gated out (allowGlobalGrants=false)'
+          : `${st.globalGrants.grantEdge} (${st.globalGrants.matchedGrantIndices.length} matched)`,
+      ),
+      stepRow(
+        '5. Non-Owner Cap',
+        st.nonOwnerCap.applied
+          ? `${st.nonOwnerCap.source} cap=${st.nonOwnerCap.overrideAccess} vs compiled=${trace.compiledAccess}`
+          : 'none',
+      ),
+    ]);
+  }
+
+  async function openDeviceExplainDrawer(deviceId, deviceLabel, envId, envLabel) {
+    const wrap = el('div');
+    wrap.appendChild(el('p', { class: 'hint', text: `Loading policy explain trace for ${deviceLabel} → ${envLabel}…` }));
+    openDrawer(`Device Explain-Why · ${deviceLabel} → ${envLabel}`, wrap);
+    try {
+      const trace = await api(
+        `/hub/api/v1/devices/${encodeURIComponent(deviceId)}/explain?envId=${encodeURIComponent(envId)}`,
+      );
+      const st = trace.steps || {};
+      const stepRow = (label, value) =>
+        el('div', { class: 'explain-trace-step' }, [
+          el('span', { class: 'kv-key', text: label }),
+          el('span', { class: 'mono', text: value }),
+        ]);
+      wrap.replaceChildren(
+        el('div', { class: 'explain-trace-box' }, [
+          el('strong', { text: `Desired Profile: ${trace.desiredProfile}` }),
+          el('p', { class: 'hint', text: trace.summary }),
+          st.hardSafetyGate
+            ? stepRow(
+                '1. Hard Safety Gate',
+                st.hardSafetyGate.blocked ? `BLOCKED (${st.hardSafetyGate.reason})` : 'pass',
+              )
+            : null,
+          st.clientConsent
+            ? stepRow(
+                '2. Host Client Consent',
+                `allowClients=${st.clientConsent.allowClients}, cap=${st.clientConsent.cap}`,
+              )
+            : null,
+          st.devicePolicy
+            ? stepRow(
+                '3. Device Policy',
+                `preset=${st.devicePolicy.preset}, fanout=${st.devicePolicy.fanoutMode}, offer=${st.devicePolicy.offer}`,
+              )
+            : null,
+          st.approvalGate
+            ? stepRow(
+                '4. Approval Gate',
+                st.approvalGate.required ? `REQUIRED (${st.approvalGate.reasons.join(', ')})` : 'auto-approved',
+              )
+            : null,
+          stepRow(
+            '5. Actual Link State',
+            trace.actual
+              ? `state=${trace.actual.state}, linked=${trace.actual.linkedProfile || 'none'}`
+              : 'not linked',
+          ),
+        ]),
+      );
+    } catch (err) {
+      wrap.replaceChildren(el('div', { class: 'warning-banner', text: err.message }));
+    }
+  }
+
+  function openDevicePolicyDrawer(regRec) {
+    const wrap = el('div');
+    const devKey = String(regRec.id || '').toLowerCase();
+    const curPolicy =
+      state.policy && state.policy.canonical && state.policy.canonical.devices
+        ? state.policy.canonical.devices[devKey] || null
+        : null;
+    const presetSel = el(
+      'select',
+      { 'aria-label': `Device policy preset for ${regRec.label}` },
+      DEVICE_PRESET_NAMES.map((p) => {
+        const o = el('option', { value: p, text: p });
+        if ((curPolicy && curPolicy.preset ? curPolicy.preset : regRec.policy_preset) === p) o.selected = true;
+        return o;
+      }),
+    );
+    const profSel = el(
+      'select',
+      { 'aria-label': `Device scope profile for ${regRec.label}` },
+      ['read-only', 'operate', 'full'].map((p) => {
+        const o = el('option', { value: p, text: p });
+        if ((curPolicy && curPolicy.scopeProfile ? curPolicy.scopeProfile : regRec.default_profile) === p)
+          o.selected = true;
+        return o;
+      }),
+    );
+    const fanoutSel = el(
+      'select',
+      { 'aria-label': `Device fan-out mode for ${regRec.label}` },
+      ['continuous', 'snapshot', 'manual'].map((m) => {
+        const o = el('option', { value: m, text: m });
+        if ((curPolicy && curPolicy.fanoutMode ? curPolicy.fanoutMode : regRec.fanout_mode) === m)
+          o.selected = true;
+        return o;
+      }),
+    );
+    const targetsInput = el('textarea', {
+      class: 'policy-editor-textarea mono',
+      rows: '4',
+      spellcheck: 'false',
+      placeholder: '{"match": ["tier:core", "tag:prod"], "exclude": ["kind:ephemeral"]}',
+      'aria-label': 'Custom selector JSON for custom preset',
+    });
+    if (curPolicy && curPolicy.targets) {
+      targetsInput.value = JSON.stringify(curPolicy.targets, null, 2);
+    }
+
+    const form = el(
+      'form',
+      {
+        onsubmit: async (ev) => {
+          ev.preventDefault();
+          const body = {
+            preset: presetSel.value,
+            scopeProfile: profSel.value,
+            fanoutMode: fanoutSel.value,
+          };
+          if (presetSel.value === 'custom') {
+            try {
+              body.targets = JSON.parse(targetsInput.value.trim());
+            } catch {
+              showToast('Custom preset requires valid JSON in targets selector.', true);
+              return;
+            }
+          }
+          try {
+            const res = await api(`/hub/api/v1/devices/${encodeURIComponent(regRec.id)}/policy`, {
+              method: 'PUT',
+              body,
+            });
+            showToast(`Updated policy for ${regRec.label} (Rev #${res.revision}).`);
+            closeDrawer();
+            await loadMeshPolicy();
+            await loadDevices();
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        },
+      },
+      [
+        el('label', {}, [el('span', { text: 'Device Preset' }), presetSel]),
+        el('label', {}, [el('span', { text: 'Scope Profile' }), profSel]),
+        el('label', {}, [el('span', { text: 'Fan-Out Mode' }), fanoutSel]),
+        el('label', {}, [el('span', { text: 'Custom Selector JSON (for custom preset)' }), targetsInput]),
+        el('div', { class: 'form-actions' }, [
+          el('button', { type: 'submit', class: 'btn btn-primary btn-sm', text: 'Save Device Policy' }),
+        ]),
+      ],
+    );
+
+    wrap.appendChild(form);
+    openDrawer(`Device Policy · ${regRec.label}`, wrap);
   }
 
   function buildEdgeDirectionPanel(edge, isPrimary = true) {
@@ -4641,6 +5745,29 @@
     );
 
     panel.appendChild(form);
+
+    // Policy v1A: Deterministic Explain-Why rule trace for this directed edge
+    const explainWrap = el('div', { class: 'drawer-section' });
+    const explainBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      text: 'Explain Why (Policy Trace)',
+      onclick: async () => {
+        explainBtn.disabled = true;
+        explainWrap.replaceChildren(el('p', { class: 'hint', text: 'Loading explain trace…' }));
+        try {
+          const trace = await api(
+            `/hub/api/v1/mesh/explain?sourceEnvId=${encodeURIComponent(edge.sourceEnvId)}&targetEnvId=${encodeURIComponent(edge.targetEnvId)}`,
+          );
+          explainWrap.replaceChildren(renderEdgeExplainTraceNode(trace));
+        } catch (err) {
+          explainWrap.replaceChildren(el('div', { class: 'warning-banner', text: err.message }));
+        }
+      },
+    });
+    explainWrap.appendChild(explainBtn);
+    panel.appendChild(explainWrap);
+
     return panel;
   }
 
@@ -5546,12 +6673,30 @@
                   : cell.status === 'paired' && cell.totalRouteCount > 1
                     ? `paired (${cell.pairedRouteCount || cell.totalRouteCount}/${cell.totalRouteCount})`
                     : cell.status;
-              return el('td', {}, el('span', { class: cls, text: badgeText }));
+              const linkState = cell.linkState || null;
+              const needsResync = linkState === 'PENDING_SYNC' || linkState === 'PENDING_APPROVAL';
+              return el('td', {}, [
+                el('button', {
+                  type: 'button',
+                  class: 'btn btn-ghost btn-sm',
+                  title: `Explain policy for ${row.deviceLabel} → ${h.label}`,
+                  onclick: () => void openDeviceExplainDrawer(row.deviceId, row.deviceLabel, h.id, h.label),
+                }, [
+                  el('span', { class: cls, text: badgeText }),
+                  needsResync ? el('span', { class: 'badge badge-warn', text: ' re-sync' }) : null,
+                ]),
+              ]);
             }),
             el(
               'td',
               {},
               el('div', { class: 'actions' }, [
+                el('button', {
+                  type: 'button',
+                  class: 'btn btn-secondary btn-sm',
+                  text: 'Policy',
+                  onclick: () => openDevicePolicyDrawer(regRec),
+                }),
                 blastEntry
                   ? el('button', {
                       type: 'button',
@@ -8452,6 +9597,82 @@
         },
       });
     });
+
+    // Policy v1A Cockpit Controls
+    const btnPolicyPreview = $('btn-policy-preview');
+    if (btnPolicyPreview) btnPolicyPreview.addEventListener('click', () => void previewMeshPolicy());
+    const btnPolicyApply = $('btn-policy-apply');
+    if (btnPolicyApply) btnPolicyApply.addEventListener('click', () => void applyMeshPolicy());
+    const btnPolicyHistory = $('btn-policy-history');
+    if (btnPolicyHistory) btnPolicyHistory.addEventListener('click', () => void openPolicyHistoryDrawer());
+    const btnPolicyReload = $('btn-policy-reload');
+    if (btnPolicyReload) btnPolicyReload.addEventListener('click', () => void loadMeshPolicy());
+    const builderKindSel = $('policy-builder-kind');
+    if (builderKindSel) builderKindSel.addEventListener('change', () => renderPolicySelectorBuilder());
+    const btnSyncDefaults = $('btn-policy-apply-defaults');
+    if (btnSyncDefaults) {
+      btnSyncDefaults.addEventListener('click', () => {
+        const editor = $('mesh-policy-editor');
+        const defEnvSel = $('policy-default-env-preset');
+        const defFanoutSel = $('policy-default-fanout');
+        if (!editor) return;
+        let doc = state.policy && state.policy.canonical ? JSON.parse(JSON.stringify(state.policy.canonical)) : null;
+        try {
+          doc = JSON.parse(editor.value);
+        } catch {
+          // fallback to last canonical snapshot when editor has HuJSON comments
+        }
+        if (!doc || typeof doc !== 'object') {
+          showToast('Load or fix JSON in the policy editor before syncing defaults.', true);
+          return;
+        }
+        doc.defaults = doc.defaults || {};
+        doc.defaults.environment = doc.defaults.environment || {};
+        doc.defaults.clientDevice = doc.defaults.clientDevice || {};
+        if (defEnvSel) doc.defaults.environment.preset = defEnvSel.value;
+        if (defFanoutSel) doc.defaults.clientDevice.fanoutMode = defFanoutSel.value;
+        editor.value = `${JSON.stringify(doc, null, 2)}\n`;
+        void previewMeshPolicy();
+      });
+    }
+    const btnBuilderInsert = $('btn-policy-builder-insert');
+    if (btnBuilderInsert) {
+      btnBuilderInsert.addEventListener('click', () => {
+        const editor = $('mesh-policy-editor');
+        if (!editor) return;
+        const fromAtoms = [...state.policyBuilderFrom];
+        const toAtoms = [...state.policyBuilderTo];
+        const excludeAtoms = [...state.policyBuilderExclude];
+        if (fromAtoms.length === 0 || toAtoms.length === 0) {
+          showToast('Select at least one From atom and one To atom.', true);
+          return;
+        }
+        let doc = state.policy && state.policy.canonical ? JSON.parse(JSON.stringify(state.policy.canonical)) : null;
+        try {
+          doc = JSON.parse(editor.value);
+        } catch {
+          // fallback to last canonical snapshot
+        }
+        if (!doc || typeof doc !== 'object') {
+          showToast('Load valid policy JSON before inserting a rule.', true);
+          return;
+        }
+        const kind = ($('policy-builder-kind') && $('policy-builder-kind').value) || 'grant';
+        const fromSel = { match: fromAtoms, ...(excludeAtoms.length > 0 ? { exclude: excludeAtoms } : {}) };
+        const toSel = { match: toAtoms, ...(excludeAtoms.length > 0 ? { exclude: excludeAtoms } : {}) };
+        if (kind === 'deny') {
+          doc.denies = Array.isArray(doc.denies) ? doc.denies : [];
+          doc.denies.push({ from: fromSel, to: toSel, reason: 'added via selector builder' });
+        } else {
+          doc.grants = Array.isArray(doc.grants) ? doc.grants : [];
+          const access = ($('policy-builder-access') && $('policy-builder-access').value) || 'tier-default';
+          const bidir = Boolean($('policy-builder-bidir') && $('policy-builder-bidir').checked);
+          doc.grants.push({ from: fromSel, to: toSel, access, ...(bidir ? { bidirectional: true } : {}) });
+        }
+        editor.value = `${JSON.stringify(doc, null, 2)}\n`;
+        void previewMeshPolicy();
+      });
+    }
 
     // Devices
     $('btn-toggle-onboard').addEventListener('click', () => {

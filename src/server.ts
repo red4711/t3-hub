@@ -2196,6 +2196,27 @@ export class HubServer {
       return;
     }
 
+    const envTagsMatch = /^\/hub\/api\/v1\/environments\/([^/]+)\/tags$/.exec(pathname);
+    if (method === 'PUT' && envTagsMatch?.[1]) {
+      await runOp('env.tags.set', await mergeBody({ id: decodePathParam(envTagsMatch[1]) }));
+      return;
+    }
+
+    const envPolicyMatch = /^\/hub\/api\/v1\/environments\/([^/]+)\/policy$/.exec(pathname);
+    if (method === 'PUT' && envPolicyMatch?.[1]) {
+      const ifMatchHeader = typeof req.headers['if-match'] === 'string'
+        ? req.headers['if-match'].trim().replace(/^W\//i, '').replace(/^"|"$/g, '')
+        : undefined;
+      await runOp(
+        'env.policy.set',
+        await mergeBody({
+          id: decodePathParam(envPolicyMatch[1]),
+          ...(ifMatchHeader ? { ifMatch: ifMatchHeader } : {}),
+        }),
+      );
+      return;
+    }
+
     const envRenewMatch = /^\/hub\/api\/v1\/environments\/([^/]+)\/renew$/.exec(pathname);
     if (method === 'POST' && envRenewMatch?.[1]) {
       await runOp('env.renew', await mergeBody({ id: decodePathParam(envRenewMatch[1]) }));
@@ -2233,12 +2254,69 @@ export class HubServer {
 
     // ---- Mesh Routes ----
     if (method === 'GET' && pathname === '/hub/api/v1/mesh') {
-      await runOp('mesh.get');
+      const incRaw = parsedUrl.searchParams.get('includeNone');
+      const includeNone = incRaw === 'false' || incRaw === '0' ? false : undefined;
+      await runOp('mesh.get', includeNone === false ? { includeNone: false } : {});
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/hub/api/v1/mesh/policy') {
+      await runOp('mesh.policy.get');
+      return;
+    }
+
+    if (method === 'PUT' && pathname === '/hub/api/v1/mesh/policy') {
+      const ifMatchHeader = typeof req.headers['if-match'] === 'string'
+        ? req.headers['if-match'].trim().replace(/^W\//i, '').replace(/^"|"$/g, '')
+        : undefined;
+      await runOp(
+        'mesh.policy.apply',
+        await mergeBody(ifMatchHeader ? { ifMatch: ifMatchHeader } : {}),
+      );
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/hub/api/v1/mesh/policy/preview') {
+      await runOp('mesh.policy.preview', await mergeBody());
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/hub/api/v1/mesh/policy/history') {
+      const limitParam = parsedUrl.searchParams.get('limit');
+      const limitNum = limitParam !== null ? Number.parseInt(limitParam, 10) : Number.NaN;
+      await runOp(
+        'mesh.policy.history',
+        Number.isInteger(limitNum) && limitNum > 0 ? { limit: limitNum } : {},
+      );
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/hub/api/v1/mesh/policy/rollback') {
+      const ifMatchHeader = typeof req.headers['if-match'] === 'string'
+        ? req.headers['if-match'].trim().replace(/^W\//i, '').replace(/^"|"$/g, '')
+        : undefined;
+      await runOp(
+        'mesh.policy.rollback',
+        await mergeBody(ifMatchHeader ? { ifMatch: ifMatchHeader } : {}),
+      );
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/hub/api/v1/mesh/explain') {
+      const sourceEnvId = parsedUrl.searchParams.get('sourceEnvId')?.trim() ?? '';
+      const targetEnvId = parsedUrl.searchParams.get('targetEnvId')?.trim() ?? '';
+      await runOp('mesh.explain', { sourceEnvId, targetEnvId });
       return;
     }
 
     if (method === 'POST' && pathname === '/hub/api/v1/mesh/policy') {
-      await runOp('mesh.policy.set', await mergeBody());
+      const ifMatchHeader = typeof req.headers['if-match'] === 'string'
+        ? req.headers['if-match'].trim().replace(/^W\//i, '').replace(/^"|"$/g, '')
+        : undefined;
+      await runOp(
+        'mesh.policy.set',
+        await mergeBody(ifMatchHeader ? { ifMatch: ifMatchHeader } : {}),
+      );
       return;
     }
 
@@ -2271,7 +2349,13 @@ export class HubServer {
     }
 
     if (method === 'PUT' && pathname === '/hub/api/v1/onboard/policy') {
-      await runOp('onboard.policy.set', await mergeBody());
+      const ifMatchHeader = typeof req.headers['if-match'] === 'string'
+        ? req.headers['if-match'].trim().replace(/^W\//i, '').replace(/^"|"$/g, '')
+        : undefined;
+      await runOp(
+        'onboard.policy.set',
+        await mergeBody(ifMatchHeader ? { ifMatch: ifMatchHeader } : {}),
+      );
       return;
     }
 
@@ -2325,6 +2409,31 @@ export class HubServer {
 
     if (method === 'POST' && pathname === '/hub/api/v1/devices/panic-revoke') {
       await runOp('device.panic_revoke', await mergeBody());
+      return;
+    }
+
+    const devExplainMatch = /^\/hub\/api\/v1\/devices\/([^/]+)\/explain$/.exec(pathname);
+    if (method === 'GET' && devExplainMatch?.[1]) {
+      const envId = parsedUrl.searchParams.get('envId')?.trim() ?? '';
+      await runOp('device.explain', {
+        id: decodePathParam(devExplainMatch[1]),
+        envId,
+      });
+      return;
+    }
+
+    const devPolicyMatch = /^\/hub\/api\/v1\/devices\/([^/]+)\/policy$/.exec(pathname);
+    if (method === 'PUT' && devPolicyMatch?.[1]) {
+      const ifMatchHeader = typeof req.headers['if-match'] === 'string'
+        ? req.headers['if-match'].trim().replace(/^W\//i, '').replace(/^"|"$/g, '')
+        : undefined;
+      await runOp(
+        'device.policy.set',
+        await mergeBody({
+          id: decodePathParam(devPolicyMatch[1]),
+          ...(ifMatchHeader ? { ifMatch: ifMatchHeader } : {}),
+        }),
+      );
       return;
     }
 
@@ -2608,6 +2717,7 @@ export class HubServer {
         error: err.code,
         coreCode: err.coreCode,
         message: err.message,
+        ...(err.details ?? {}),
       });
       return;
     }

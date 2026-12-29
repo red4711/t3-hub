@@ -201,6 +201,7 @@ export class HubCore {
       db: this.db,
       audit: this.audit,
       reconciler: this.reconciler,
+      withDeviceLock: (deviceId, fn) => this.onboardRoutes.withDeviceLock(deviceId, fn),
       nowFn: this.nowFn,
     });
     this.workerRoutes = new WorkerRoutes({
@@ -808,7 +809,78 @@ export class HubCore {
 
     this.registry.register({
       descriptor: this.getRequiredDescriptor('mesh.get'),
-      handler: (actor) => this.meshRoutes.handleGetMesh(actor),
+      handler: (actor, input) =>
+        this.meshRoutes.handleGetMesh(actor, {
+          includeNone: input['includeNone'] === false ? false : true,
+        }),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('mesh.policy.get'),
+      handler: () => this.meshRoutes.handleGetPolicy(),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('mesh.policy.preview'),
+      handler: (_actor, input) => this.meshRoutes.handlePreviewPolicy(input),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('mesh.policy.apply'),
+      handler: (actor, input) => this.meshRoutes.handleApplyPolicy(actor, input),
+      dryRunHandler: (_actor, input) => {
+        const preview = this.meshRoutes.handlePreviewPolicy(input);
+        return {
+          ...preview,
+          dryRun: true,
+          operationId: 'mesh.policy.apply',
+          target: 'mesh_policy',
+          plan: {
+            summary: `Preview policy update (${preview.axis1.summary.added}+/${preview.axis1.summary.removed}- edges, ${preview.axis2.summary.added}+/${preview.axis2.summary.removed}- device links)`,
+            warnings: preview.warnings,
+          },
+        };
+      },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('mesh.policy.history'),
+      handler: (_actor, input) =>
+        this.meshRoutes.handlePolicyHistory(
+          typeof input['limit'] === 'number' ? input['limit'] : undefined,
+        ),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('mesh.policy.rollback'),
+      handler: (actor, input) => this.meshRoutes.handleRollbackPolicy(actor, input),
+      dryRunHandler: (actor, input) =>
+        this.meshRoutes.handleRollbackPolicy(actor, { ...input, dryRun: true }),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('mesh.explain'),
+      handler: (_actor, input) =>
+        this.meshRoutes.handleExplainEdge(
+          String(input['sourceEnvId']),
+          String(input['targetEnvId']),
+        ),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('env.tags.set'),
+      handler: (actor, input) =>
+        this.meshRoutes.handleSetEnvTags(actor, String(input['id']), input),
+      dryRunHandler: (actor, input) =>
+        this.meshRoutes.handleSetEnvTags(actor, String(input['id']), { ...input, dryRun: true }),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('env.policy.set'),
+      handler: (actor, input) =>
+        this.meshRoutes.handleSetEnvPolicy(actor, String(input['id']), input),
+      dryRunHandler: (actor, input) =>
+        this.meshRoutes.handleSetEnvPolicy(actor, String(input['id']), { ...input, dryRun: true }),
     });
 
     this.registry.register({
@@ -1291,6 +1363,23 @@ export class HubCore {
           },
         };
       },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('device.explain'),
+      handler: (_actor, input) =>
+        this.meshRoutes.handleExplainDevice(String(input['id']), String(input['envId'])),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('device.policy.set'),
+      handler: (actor, input) =>
+        this.meshRoutes.handleSetDevicePolicy(actor, String(input['id']), input),
+      dryRunHandler: (actor, input) =>
+        this.meshRoutes.handleSetDevicePolicy(actor, String(input['id']), {
+          ...input,
+          dryRun: true,
+        }),
     });
 
     this.registry.register({
@@ -1991,7 +2080,8 @@ export class HubCore {
       }
       nextTrustTier = body['trustTier'] as TrustTier;
 
-      // P1-1: Agent tokens may NEVER assign trustTier "core"
+      // P1-1 + Policy v1A P0-1: Agent tokens may NEVER promote trustTier upward
+      // (neither to core nor sandbox/worker -> workstation); only owner passkey/local-admin may promote trustTier!
       if (actor.kind === 'agent-token' && nextTrustTier === 'core') {
         this.audit.record({
           actor: actor.id,
@@ -2008,6 +2098,36 @@ export class HubCore {
           'FORBIDDEN',
           'core_tier_requires_owner_auth',
           'Agent tokens cannot assign trustTier "core"; owner passkey or local-admin authentication is required',
+          403,
+        );
+      }
+
+      const tierRank: Record<TrustTier, number> = {
+        sandbox: 1,
+        worker: 2,
+        workstation: 3,
+        core: 4,
+      };
+      if (
+        actor.kind === 'agent-token' &&
+        tierRank[nextTrustTier] > tierRank[existing.trust_tier]
+      ) {
+        this.audit.record({
+          actor: actor.id,
+          action: 'env.update',
+          target: existing.id,
+          outcome: 'denied',
+          detail: {
+            reason: 'trust_tier_promotion_requires_owner_auth',
+            currentTrustTier: existing.trust_tier,
+            requestedTrustTier: nextTrustTier,
+            actorKind: actor.kind,
+          },
+        });
+        throw new CoreError(
+          'FORBIDDEN',
+          'trust_tier_promotion_requires_owner_auth',
+          `Agent tokens cannot promote trustTier upward (${existing.trust_tier} -> ${nextTrustTier}); owner passkey or local-admin authentication is required`,
           403,
         );
       }
@@ -2223,11 +2343,41 @@ export class HubCore {
       nextEgressZones,
     } = plan;
 
+    const willTransitionToActive =
+      (existing.status === 'quarantined' || existing.status === 'observe_only') &&
+      (nextStatus ?? existing.status) === 'active';
+    const tierRankForActivation: Record<TrustTier, number> = {
+      sandbox: 1,
+      worker: 2,
+      workstation: 3,
+      core: 4,
+    };
+    const ownerPromotedActiveTier =
+      actor.kind !== 'agent-token' &&
+      (nextStatus ?? existing.status) === 'active' &&
+      nextTrustTier !== undefined &&
+      tierRankForActivation[nextTrustTier] > tierRankForActivation[existing.trust_tier];
+    const ownerExplicitlyApproved =
+      actor.kind !== 'agent-token' && body['approveActivation'] === true;
+
+    // P1-1: NEVER silently clear activated_by_kind='agent-token' on unrelated owner metadata edits
+    // (label, alwaysOn, reapAfterMinutes, egressZones) or quarantine! Only flip to 'owner' on explicit
+    // owner activation, explicit approveActivation, or active trustTier promotion.
+    const nextActivatedByKind = willTransitionToActive
+      ? actor.kind === 'agent-token'
+        ? 'agent-token'
+        : 'owner'
+      : (ownerPromotedActiveTier || ownerExplicitlyApproved) &&
+          existing.activated_by_kind === 'agent-token'
+        ? 'owner'
+        : undefined;
+
     const updated = this.db.updateEnvironmentPolicy(existing.id, {
       label: nextLabel,
       trustTier: nextTrustTier,
       meshEnabled: nextMeshEnabled,
       status: nextStatus,
+      activatedByKind: nextActivatedByKind,
       alwaysOn: nextAlwaysOn,
       reapAfterMinutes: nextReapMinutes,
       egressZones: nextEgressZones,

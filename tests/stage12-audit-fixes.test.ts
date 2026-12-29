@@ -391,12 +391,22 @@ describe('Stage 12: Pre-Deploy Audit Fixes (ALL 5 P1s + ALL 13 P2s)', () => {
       assert.equal(setCore.status, 403);
       assert.equal(setCore.json?.['error'], 'core_tier_requires_owner_auth');
 
-      // Agent token CAN promote lane1_pending host to workstation + active
-      const promoteL1 = await unixRequest(hubSock, {
+      // Policy v1A P0-1: Agent token CANNOT promote trustTier upward (sandbox -> workstation) even on a lane1_pending host!
+      const promoteUpL1 = await unixRequest(hubSock, {
         method: 'PATCH',
         path: `/hub/api/v1/environments/${hostL1.id}`,
         headers: { 'x-forwarded-for': otherAgentIp, authorization: `Bearer ${tokOther.token}` },
         body: { status: 'active', trustTier: 'workstation', meshEnabled: true },
+      });
+      assert.equal(promoteUpL1.status, 403);
+      assert.equal(promoteUpL1.json?.['error'], 'trust_tier_promotion_requires_owner_auth');
+
+      // Agent token CAN activate lane1_pending host at its current sandbox tier
+      const promoteL1 = await unixRequest(hubSock, {
+        method: 'PATCH',
+        path: `/hub/api/v1/environments/${hostL1.id}`,
+        headers: { 'x-forwarded-for': otherAgentIp, authorization: `Bearer ${tokOther.token}` },
+        body: { status: 'active', meshEnabled: true },
       });
       assert.equal(promoteL1.status, 200);
       assert.equal((promoteL1.json?.['environment'] as Record<string, unknown>)['quarantineReason'], null);

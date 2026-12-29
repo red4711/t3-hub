@@ -71,7 +71,11 @@ export class OperationRegistry {
     // 0. Owner-only enforcement (never accessible to agent-tokens regardless of scopes)
     if (descriptor.ownerOnly && actor.kind === 'agent-token') {
       const code =
-        descriptor.id === 'backup.create' ? 'backup_requires_owner_auth' : 'owner_auth_required';
+        descriptor.id === 'backup.create'
+          ? 'backup_requires_owner_auth'
+          : descriptor.id === 'mesh.policy.set'
+            ? 'tier_matrix_requires_owner_auth'
+            : 'owner_auth_required';
       throw new CoreError(
         'FORBIDDEN',
         code,

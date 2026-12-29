@@ -528,6 +528,7 @@ export class WorkerRoutes {
       // H-06: Atomically insert environment, control endpoint, AND all token-baked mesh edge
       // policies inside ONE SQLite transaction so a mid-join failure can NEVER enroll a worker
       // with missing restrictive overrides (privilege expansion)!
+      const tokenActorKind = tokenRow.created_by.startsWith('token:') ? 'agent-token' : 'owner';
       record = this.db.transaction(() => {
         const inserted = this.db.insertEnvironment({
           id,
@@ -545,6 +546,7 @@ export class WorkerRoutes {
           trustTier: tokenRow.trust_tier,
           meshEnabled,
           status,
+          activatedByKind: tokenActorKind,
           capabilities:
             descriptor.capabilities && typeof descriptor.capabilities === 'object'
               ? descriptor.capabilities
@@ -559,7 +561,9 @@ export class WorkerRoutes {
           online: true,
         });
 
-        // Apply token-baked inbound-only edge policies against existing hosts atomically
+        // Apply token-baked inbound-only edge policies against existing hosts atomically.
+        // P0-2: Strictly mark overrideSource = 'worker_token' so these rows NEVER trigger
+        // Step 2 owner break-glass override and only act as min_rank() caps!
         const existingOthers = this.db.listEnvironments().filter((e) => e.id !== inserted.id);
         for (const peer of existingOthers) {
           if (peer.trust_tier === 'core') {
@@ -568,6 +572,7 @@ export class WorkerRoutes {
               targetEnvId: inserted.id,
               accessOverride: tokenRow.inbound_from_core,
               approvedBy: `worker-token:${tokenRow.id}`,
+              overrideSource: 'worker_token',
             });
           } else if (peer.trust_tier === 'workstation') {
             this.db.upsertMeshEdgePolicy({
@@ -575,6 +580,7 @@ export class WorkerRoutes {
               targetEnvId: inserted.id,
               accessOverride: tokenRow.inbound_from_ws,
               approvedBy: `worker-token:${tokenRow.id}`,
+              overrideSource: 'worker_token',
             });
           }
           // Explicitly bake outbound access policy (default 'none' -> inbound-only!)
@@ -583,6 +589,7 @@ export class WorkerRoutes {
             targetEnvId: peer.id,
             accessOverride: tokenRow.outbound_access,
             approvedBy: `worker-token:${tokenRow.id}`,
+            overrideSource: 'worker_token',
           });
         }
         return inserted;

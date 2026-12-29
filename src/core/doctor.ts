@@ -730,6 +730,36 @@ function runMeshAndRevocationChecks(
   nowMs: number,
   checks: DoctorCheck[],
 ): void {
+  // Policy v1A compile integrity check (fail-closed alerting)
+  if (!scopedEnvId) {
+    const loadedPolicy = db.loadActiveCompiledPolicy();
+    if (loadedPolicy.ok) {
+      checks.push(
+        makeCheck({
+          id: 'mesh.policy',
+          category: 'mesh',
+          status: 'pass',
+          summary: `Active mesh policy Rev #${loadedPolicy.revision.revision} compiled cleanly`,
+          detail: `revision=${loadedPolicy.revision.revision}, etag=${loadedPolicy.revision.etag}, defaultEnvPreset=${loadedPolicy.policy.defaults.environment.preset}`,
+        }),
+      );
+    } else {
+      const lkg = db.findLastKnownGoodPolicyRevision(loadedPolicy.revision?.revision);
+      checks.push(
+        makeCheck({
+          id: 'mesh.policy',
+          category: 'mesh',
+          status: 'fail',
+          summary: `Active mesh policy failed to compile (fail-closed mode active)`,
+          detail: `revision=${loadedPolicy.revision?.revision ?? 'none'}, error=${loadedPolicy.error}`,
+          remediation: lkg
+            ? `Rollback to last known good Rev #${lkg.revision} via \`t3-hub mesh policy rollback ${lkg.revision}\` or the Policy Cockpit alert banner`
+            : 'Repair and apply a valid mesh policy via `t3-hub mesh policy apply`',
+        }),
+      );
+    }
+  }
+
   const envById = new Map(allEnvs.map((e) => [e.id, e]));
   const allEdges = db.listMeshEdgeState();
   const edges = scopedEnvId
