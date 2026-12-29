@@ -966,6 +966,64 @@ export class HubCore {
     });
 
     this.registry.register({
+      descriptor: this.getRequiredDescriptor('device.delete'),
+      handler: (actor, input) => {
+        const id = typeof input['id'] === 'string' ? input['id'] : '';
+        const revokeSessions = input['revokeSessions'] === true;
+        return this.onboardRoutes.handleDeleteDevice(actor.id, id, { revokeSessions });
+      },
+      dryRunHandler: async (_actor, input) => {
+        const id = typeof input['id'] === 'string' ? input['id'] : '';
+        const revokeSessions = input['revokeSessions'] === true;
+        const plan = await this.onboardRoutes.planDeleteDevice(id, { revokeSessions });
+        const affectedHosts = (plan.blastEntry?.environments ?? []).map((e) => ({
+          envId: e.envId,
+          envLabel: e.envLabel,
+          trustTier: e.trustTier,
+          online: e.online,
+          sessionCount: e.sessionIds.length,
+          protected: e.protected,
+        }));
+        const warnings: string[] = [];
+        if (plan.blastEntry?.protected) {
+          warnings.push(
+            'Blocked: device holds protected session(s); unprotect them before removing this device.',
+          );
+        } else if (plan.hasActiveSessions && !revokeSessions) {
+          warnings.push(
+            'Blocked unless revokeSessions is true: device still has active session(s) on fleet hosts.',
+          );
+        } else if (plan.hasActiveSessions && revokeSessions) {
+          warnings.push(
+            `Destructive operation: will revoke ${plan.activeSessionCount} active session(s) across ${affectedHosts.length} host(s) and remove device from inventory.`,
+          );
+        } else {
+          warnings.push(
+            'Removes device from hub inventory and revokes any unredeemed pairing links (0 active sessions).',
+          );
+        }
+        return {
+          dryRun: true,
+          operationId: 'device.delete',
+          valid: true,
+          target: plan.device.id,
+          plan: {
+            summary: `Remove device ${plan.device.label} (${plan.device.id}) from hub inventory`,
+            changes: {
+              deviceId: plan.device.id,
+              label: plan.device.label,
+              activeSessionCount: plan.activeSessionCount,
+              affectedHosts,
+              protected: Boolean(plan.blastEntry?.protected),
+              revokeSessions,
+            },
+            warnings,
+          },
+        };
+      },
+    });
+
+    this.registry.register({
       descriptor: this.getRequiredDescriptor('session.protected.list'),
       handler: (_actor, input) =>
         this.onboardRoutes.handleListProtectedSessions(

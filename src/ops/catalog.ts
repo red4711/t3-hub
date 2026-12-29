@@ -809,6 +809,41 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
     },
   },
   {
+    id: 'device.delete',
+    summary: 'Remove device from hub inventory',
+    description:
+      'Removes a registered device record from hub inventory and revokes unredeemed pairing links. Refuses 409 if active sessions remain unless revokeSessions is true; refuses 409 if protected sessions exist.',
+    scope: 'security:revoke',
+    mutating: true,
+    destructive: true,
+    supportsDryRun: true,
+    http: {
+      method: 'DELETE',
+      path: '/hub/api/v1/devices/:id',
+      successStatus: 200,
+      pathParams: ['id'],
+    },
+    mcp: {
+      name: 'device_delete',
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: {
+        id: { type: 'string', minLength: 1 },
+        revokeSessions: { type: 'boolean' },
+        dryRun: { type: 'boolean' },
+      },
+    },
+  },
+  {
     id: 'session.protected.list',
     summary: 'List protected sessions',
     description: 'Lists sessions protected from Safe Fleet Lockdown.',

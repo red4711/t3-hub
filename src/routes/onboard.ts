@@ -6,6 +6,7 @@ import { defaultDnsLookup, type DnsLookupFn } from '../auth/url-guard.ts';
 import type { HubConfig } from '../config.ts';
 import {
   computeDeviceBlastRadius,
+  type DeviceBlastRadiusEntry,
   type DeviceBlastRadiusReport,
 } from '../core/blast-radius.ts';
 import type {
@@ -900,6 +901,172 @@ export class OnboardRoutes {
     });
 
     return { deviceId: cleanId, revokedOnline, queuedOfflineHosts };
+  }
+
+  public async planDeleteDevice(
+    rawDeviceId: string,
+    opts?: { revokeSessions?: boolean },
+  ): Promise<{
+    device: DeviceRecord;
+    blastEntry: DeviceBlastRadiusEntry | null;
+    activeSessionCount: number;
+    hasActiveSessions: boolean;
+    revokeSessions: boolean;
+  }> {
+    const raw = rawDeviceId.trim();
+    if (!raw) {
+      throw new CoreError('VALIDATION', 'invalid_device_id', 'device id is required', 400);
+    }
+    const device = this.db.getDeviceById(raw.toLowerCase()) ?? this.db.getDeviceByLabel(raw);
+    if (!device) {
+      throw new CoreError('NOT_FOUND', 'device_not_found', `Device "${raw}" not found`, 404);
+    }
+
+    const report = await computeDeviceBlastRadius(
+      {
+        db: this.db,
+        fetchLiveSnapshots: (envs) => this.fetchLiveSnapshots(envs),
+      },
+      device.id,
+    );
+    const blastEntry = report.devices.find((d) => d.deviceId === device.id) ?? null;
+
+    // Count active sessions (live/cached) and open non-pairing-link revoke_session actions.
+    // Ignore revoke_pairing_link auto-revoke timers so an unpaired 0-session device can be removed cleanly.
+    const hasOpenRevokeSessionPending = this.db.listPendingActions(true).some((action) => {
+      if (action.action_type !== 'revoke_session') return false;
+      try {
+        const p = JSON.parse(action.payload_json) as Record<string, unknown>;
+        return typeof p['deviceId'] === 'string' && p['deviceId'].trim().toLowerCase() === device.id;
+      } catch {
+        return false;
+      }
+    });
+    const activeSessionCount = blastEntry?.sessionIds.length ?? 0;
+
+    return {
+      device,
+      blastEntry,
+      activeSessionCount,
+      hasActiveSessions: activeSessionCount > 0 || hasOpenRevokeSessionPending,
+      revokeSessions: Boolean(opts?.revokeSessions),
+    };
+  }
+
+  public async handleDeleteDevice(
+    actor: string,
+    rawDeviceId: string,
+    opts?: { revokeSessions?: boolean },
+  ): Promise<{
+    deleted: true;
+    device: {
+      id: string;
+      label: string;
+      surface: DeviceSurface;
+      defaultProfile: ScopeProfile;
+    };
+    revokedOnline: Array<{ envId: string; sessionId: string }>;
+    queuedOfflineHosts: string[];
+  }> {
+    const plan = await this.planDeleteDevice(rawDeviceId, opts);
+    const { device, blastEntry } = plan;
+
+    if (blastEntry?.protected) {
+      throw new CoreError(
+        'CONFLICT',
+        'device_has_protected_sessions',
+        'Device holds protected session(s); unprotect them before removing this device',
+        409,
+      );
+    }
+
+    if (plan.hasActiveSessions && !plan.revokeSessions) {
+      throw new CoreError(
+        'CONFLICT',
+        'device_has_active_sessions',
+        'Device still has active session(s) on fleet hosts; pass revokeSessions: true to revoke sessions and remove, or run device.panic_revoke first',
+        409,
+      );
+    }
+
+    let revokedOnline: Array<{ envId: string; sessionId: string }> = [];
+    let queuedOfflineHosts: string[] = [];
+
+    if (plan.revokeSessions && plan.hasActiveSessions) {
+      const panicRes = await this.handlePanicRevoke(actor, device.id);
+      revokedOnline = panicRes.revokedOnline;
+      queuedOfflineHosts = panicRes.queuedOfflineHosts;
+    }
+
+    // Always clean up any open revoke_pairing_link pending actions and local auto-revoke timers
+    // so a removed device's unredeemed QR code cannot be redeemed afterward.
+    for (const env of this.db.listEnvironments()) {
+      const openActions = this.db.listPendingActions(true, env.id);
+      for (const openAction of openActions) {
+        if (openAction.action_type !== 'revoke_pairing_link') continue;
+        let pairingLinkId: string | null = null;
+        try {
+          const p = JSON.parse(openAction.payload_json) as Record<string, unknown>;
+          if (
+            typeof p['deviceId'] === 'string' &&
+            p['deviceId'].trim().toLowerCase() === device.id &&
+            typeof p['pairingLinkId'] === 'string' &&
+            p['pairingLinkId'].trim() !== ''
+          ) {
+            pairingLinkId = p['pairingLinkId'].trim();
+          }
+        } catch {
+          pairingLinkId = null;
+        }
+        if (!pairingLinkId) continue;
+
+        this.cancelAutoRevoke(env.id, pairingLinkId);
+        if (env.online === 1) {
+          try {
+            const { auth } = await this.reconciler.getValidAuthContext(env);
+            await this.t3Client.revokePairingLink(
+              this.reconciler.resolveControlUrl(env),
+              auth,
+              pairingLinkId,
+            );
+            this.db.markMintedPairingLinkRevoked(env.id, pairingLinkId);
+            this.db.markPendingActionCompleted(openAction.id);
+          } catch {
+            this.db.expeditePendingPairingLinkRevokesForDevice(env.id, device.id);
+          }
+        } else {
+          this.db.expeditePendingPairingLinkRevokesForDevice(env.id, device.id);
+        }
+      }
+    }
+
+    this.db.deleteDevice(device.id);
+
+    this.audit.record({
+      actor,
+      action: 'device.delete',
+      target: device.id,
+      outcome: 'ok',
+      detail: {
+        label: device.label,
+        surface: device.surface,
+        revokeSessions: plan.revokeSessions,
+        revokedOnlineCount: revokedOnline.length,
+        queuedOfflineHosts,
+      },
+    });
+
+    return {
+      deleted: true,
+      device: {
+        id: device.id,
+        label: device.label,
+        surface: device.surface,
+        defaultProfile: device.default_profile,
+      },
+      revokedOnline,
+      queuedOfflineHosts,
+    };
   }
 
   /**

@@ -2681,6 +2681,11 @@ export class HubDatabase {
     return row;
   }
 
+  public deleteDevice(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM devices WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
   public listIssuedSessions(
     opts: {
       envId?: string;

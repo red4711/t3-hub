@@ -1,11 +1,50 @@
 'use strict';
 
 (() => {
+  const THEME_STORAGE_KEY = 't3hub_theme';
+
+  const SECTION_META = {
+    overview: {
+      title: 'Fleet Overview',
+      subtitle: 'Real-time fleet posture, mesh convergence, and operational readiness',
+    },
+    environments: {
+      title: 'Environments',
+      subtitle: 'Enrolled T3 hosts, transport profiles, DPoP windows, and multi-route health',
+    },
+    mesh: {
+      title: 'Directed Mesh',
+      subtitle: 'N × N peer access matrix, reconciler telemetry, and trust-tier defaults',
+    },
+    devices: {
+      title: 'Devices & Sessions',
+      subtitle: 'Registered device inventory, host coverage, blast radius, and containment',
+    },
+    workers: {
+      title: 'Workers & Pools',
+      subtitle: 'Lane 2 WhoIs-verified workers, declarative pools, recipes, and join tokens',
+    },
+    tokens: {
+      title: 'Agent Tokens',
+      subtitle: 'Scoped, WhoIs-bound t3h_ credentials for CLI and MCP automation',
+    },
+    doctor: {
+      title: 'Doctor & DR',
+      subtitle: 'Read-only diagnostics, upgrade canaries, backup passkeys, and encrypted snapshots',
+    },
+    audit: {
+      title: 'Audit Log',
+      subtitle: 'Scrubbed local control-plane event trail with live SSE streaming',
+    },
+  };
+
   const state = {
     activeTab: 'overview',
+    theme: 'auto',
     auth: { authenticated: false, ownerLogin: '', hasPasskeys: false, sessionExpiresAt: null },
     overview: null,
     environments: [],
+    envFilter: '',
     mesh: null,
     devices: null,
     blastRadius: null,
@@ -17,8 +56,12 @@
     onboardShowIneligible: false,
     onboardInitialized: false,
     tokens: [],
+    tokensLoaded: false,
     doctor: null,
     audit: [],
+    auditHasMore: false,
+    auditFilter: '',
+    auditOutcomeFilter: 'all',
     auditLive: false,
     auditEventSource: null,
     lastMintedLinks: [],
@@ -26,6 +69,8 @@
     doctorWizardOpen: false,
     backupSavedInSession: false,
     canaryResultsByEnv: {},
+    confirmHandler: null,
+    confirmBusy: false,
   };
 
   const AGENT_SCOPES = [
@@ -53,8 +98,17 @@
   };
 
   const RECIPE_PROVIDERS = ['antigravity', 'muse', 'claudeAgent', 'codex', 'opencode'];
+  const TRUST_TIERS = ['core', 'workstation', 'worker', 'sandbox'];
+  const PEER_ACCESS_LEVELS = [
+    'none',
+    'read-only',
+    'approval-required',
+    'auto-accept-edits',
+    'auto',
+    'full-access',
+  ];
 
-  // ---- DOM helpers ----
+  // ---- DOM helpers (strictly DOM-API only) ----
   const $ = (id) => document.getElementById(id);
 
   function el(tag, attrs = {}, children = []) {
@@ -80,12 +134,44 @@
   let toastTimer = null;
   function showToast(msg, isError = false) {
     const toast = $('toast');
+    if (!toast) return;
     toast.textContent = msg;
     toast.className = isError ? 'toast toast-error' : 'toast';
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toast.classList.add('hidden');
     }, 4500);
+  }
+
+  // ---- Theme Switcher ----
+  function applyTheme(choice) {
+    const normalized = choice === 'dark' || choice === 'light' ? choice : 'auto';
+    state.theme = normalized;
+    if (normalized === 'auto') {
+      document.documentElement.removeAttribute('data-theme');
+    } else {
+      document.documentElement.setAttribute('data-theme', normalized);
+    }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
+    } catch {
+      // ignore storage unavailability
+    }
+    for (const btn of document.querySelectorAll('.theme-btn')) {
+      const isMatch = btn.getAttribute('data-theme-choice') === normalized;
+      btn.classList.toggle('active', isMatch);
+      btn.setAttribute('aria-pressed', String(isMatch));
+    }
+  }
+
+  function initTheme() {
+    let saved = 'auto';
+    try {
+      saved = window.localStorage.getItem(THEME_STORAGE_KEY) || 'auto';
+    } catch {
+      saved = 'auto';
+    }
+    applyTheme(saved);
   }
 
   // ---- Base64URL helpers for standard browser WebAuthn ----
@@ -138,7 +224,154 @@
     return json;
   }
 
-  // ---- WebAuthn Passkey Bootstrap & Unlock ----
+  // ---- Sidebar Nav Badges ----
+  function setNavBadge(id, text, tone = '') {
+    const node = $(id);
+    if (!node) return;
+    if (!text) {
+      node.classList.add('hidden');
+      node.textContent = '';
+      return;
+    }
+    node.textContent = text;
+    node.className = tone ? `nav-badge nav-badge-${tone}` : 'nav-badge';
+  }
+
+  function updateNavBadges() {
+    const envs = state.environments || [];
+    if (envs.length > 0 || state.overview) {
+      const total = state.overview ? state.overview.totalHosts : envs.length;
+      const quarantined = state.overview
+        ? state.overview.quarantinedHosts
+        : envs.filter((e) => e.status === 'quarantined').length;
+      const offline = state.overview
+        ? Math.max(0, state.overview.totalHosts - state.overview.onlineHosts)
+        : envs.filter((e) => !e.online).length;
+      const tone = quarantined > 0 || offline > 0 ? 'warn' : '';
+      setNavBadge('nav-badge-environments', String(total), tone);
+    }
+
+    if (state.overview && state.overview.meshEdgesTotal > 0) {
+      const ok = state.overview.meshEdgesConverged === state.overview.meshEdgesTotal;
+      setNavBadge(
+        'nav-badge-mesh',
+        `${state.overview.meshEdgesConverged}/${state.overview.meshEdgesTotal}`,
+        ok ? 'ok' : 'warn',
+      );
+    } else if (state.mesh && Array.isArray(state.mesh.edges)) {
+      const active = state.mesh.edges.filter((e) => e.desiredAccess !== 'none');
+      if (active.length > 0) {
+        const conv = active.filter((e) => e.state === 'CONVERGED').length;
+        setNavBadge('nav-badge-mesh', `${conv}/${active.length}`, conv === active.length ? 'ok' : 'warn');
+      } else {
+        setNavBadge('nav-badge-mesh', '');
+      }
+    }
+
+    if (state.devices && Array.isArray(state.devices.devices)) {
+      setNavBadge('nav-badge-devices', String(state.devices.devices.length));
+    } else if (state.blastRadius && Array.isArray(state.blastRadius.devices)) {
+      setNavBadge('nav-badge-devices', String(state.blastRadius.devices.length));
+    }
+
+    const workerCount =
+      state.workers && Array.isArray(state.workers.workers)
+        ? state.workers.workers.length
+        : state.overview
+          ? state.overview.ephemeralWorkers
+          : 0;
+    const poolCount = Array.isArray(state.pools) ? state.pools.length : 0;
+    if (workerCount > 0 || poolCount > 0) {
+      setNavBadge('nav-badge-workers', String(workerCount + poolCount));
+    } else {
+      setNavBadge('nav-badge-workers', '');
+    }
+
+    if (state.tokensLoaded) {
+      const activeToks = (state.tokens || []).filter((t) => t.active && !t.revokedAt).length;
+      setNavBadge('nav-badge-tokens', String(activeToks));
+    }
+
+    if (state.doctor && state.doctor.overallStatus) {
+      const st = String(state.doctor.overallStatus).toLowerCase();
+      const tone = st === 'pass' ? 'ok' : st === 'warn' ? 'warn' : 'danger';
+      setNavBadge('nav-badge-doctor', st.toUpperCase(), tone);
+    }
+  }
+
+  // ---- Reusable In-App Confirmation Modal ----
+  function closeConfirmModal() {
+    if (state.confirmBusy) return;
+    state.confirmHandler = null;
+    const modal = $('confirm-modal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  function openConfirmModal(opts) {
+    const modal = $('confirm-modal');
+    const titleEl = $('confirm-modal-title');
+    const bodyEl = $('confirm-modal-body');
+    const acceptBtn = $('btn-confirm-accept');
+    const cancelBtn = $('btn-confirm-cancel');
+    const closeBtn = $('btn-confirm-close');
+    if (!modal || !titleEl || !bodyEl || !acceptBtn) return;
+
+    titleEl.textContent = opts.title || 'Confirm Action';
+    const contentNodes = [];
+    if (opts.bodyNode) contentNodes.push(opts.bodyNode);
+
+    let checkbox = null;
+    if (opts.requireCheckboxLabel) {
+      checkbox = el('input', { type: 'checkbox', id: 'confirm-modal-optin' });
+      contentNodes.push(
+        el('label', { class: 'checkbox-item' }, [
+          checkbox,
+          el('span', { text: opts.requireCheckboxLabel }),
+        ]),
+      );
+    }
+
+    bodyEl.replaceChildren(...contentNodes);
+    acceptBtn.textContent = opts.confirmLabel || 'Confirm';
+    acceptBtn.className = opts.confirmClass || 'btn btn-danger';
+    acceptBtn.disabled = Boolean(checkbox);
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (closeBtn) closeBtn.disabled = false;
+
+    if (checkbox) {
+      checkbox.addEventListener('change', () => {
+        acceptBtn.disabled = !checkbox.checked;
+      });
+    }
+
+    state.confirmHandler = async () => {
+      if (state.confirmBusy) return;
+      state.confirmBusy = true;
+      const origLabel = acceptBtn.textContent;
+      acceptBtn.textContent = opts.busyLabel || 'Working…';
+      acceptBtn.disabled = true;
+      if (cancelBtn) cancelBtn.disabled = true;
+      if (closeBtn) closeBtn.disabled = true;
+      try {
+        await opts.onConfirm(Boolean(checkbox && checkbox.checked));
+        state.confirmBusy = false;
+        closeConfirmModal();
+      } catch (err) {
+        state.confirmBusy = false;
+        acceptBtn.textContent = origLabel;
+        acceptBtn.disabled = Boolean(checkbox && !checkbox.checked);
+        if (cancelBtn) cancelBtn.disabled = false;
+        if (closeBtn) closeBtn.disabled = false;
+        showToast(err.message || 'Action failed', true);
+      }
+    };
+
+    modal.classList.remove('hidden');
+    if (checkbox) checkbox.focus();
+    else acceptBtn.focus();
+  }
+
+  // ---- WebAuthn Passkey Bootstrap, Backup Registration & Unlock ----
   async function refreshAuthStatus() {
     const data = await api('/hub/api/v1/auth/status');
     state.auth = data;
@@ -147,6 +380,7 @@
     const btnUnlock = $('btn-unlock');
     const btnBootstrap = $('btn-bootstrap-passkey');
     const btnLogout = $('btn-logout');
+    const railHint = $('rail-auth-hint');
 
     if (data.authenticated) {
       const minsLeft = data.sessionExpiresAt
@@ -157,25 +391,28 @@
       btnUnlock.classList.add('hidden');
       btnBootstrap.classList.add('hidden');
       btnLogout.classList.remove('hidden');
+      if (railHint) railHint.textContent = 'Write session unlocked';
     } else if (!data.hasPasskeys) {
       pill.textContent = 'Bootstrap Required';
       pill.className = 'badge badge-warn';
       btnUnlock.classList.add('hidden');
       btnBootstrap.classList.remove('hidden');
       btnLogout.classList.add('hidden');
+      if (railHint) railHint.textContent = 'Bootstrap required';
     } else {
       pill.textContent = 'Locked (Read-Only)';
       pill.className = 'badge badge-warn';
       btnUnlock.classList.remove('hidden');
       btnBootstrap.classList.add('hidden');
       btnLogout.classList.add('hidden');
+      if (railHint) railHint.textContent = 'Read-only mode';
     }
   }
 
   async function unlockWithPasskey() {
     if (!window.PublicKeyCredential || !navigator.credentials) {
       showToast('WebAuthn is not supported in this browser.', true);
-      return;
+      return false;
     }
     try {
       const start = await api('/hub/api/v1/auth/webauthn/login/options', { method: 'POST', body: {} });
@@ -209,19 +446,22 @@
       });
       await refreshAuthStatus();
       showToast('Passkey verified. Session unlocked for 10 minutes.');
+      if (state.activeTab === 'tokens') await loadTokens();
+      return true;
     } catch (err) {
       showToast(`Passkey unlock failed: ${err.message}`, true);
+      return false;
     }
   }
 
-  async function registerBootstrapPasskey(bootstrapToken, label) {
+  async function registerPasskeyCeremony(payloadBody, label) {
     if (!window.PublicKeyCredential || !navigator.credentials) {
       showToast('WebAuthn is not supported in this browser.', true);
       return;
     }
     const start = await api('/hub/api/v1/auth/webauthn/register/options', {
       method: 'POST',
-      body: { bootstrapToken, label },
+      body: payloadBody,
     });
     const pubKey = {
       ...start.options,
@@ -254,12 +494,23 @@
       method: 'POST',
       body: { challengeId: start.challengeId, response, label },
     });
-    $('bootstrap-modal').classList.add('hidden');
     await refreshAuthStatus();
+  }
+
+  async function registerBootstrapPasskey(bootstrapToken, label) {
+    await registerPasskeyCeremony({ bootstrapToken, label }, label);
+    $('bootstrap-modal').classList.add('hidden');
     showToast('Passkey registered and session unlocked.');
   }
 
-  // ---- Layer 2 Drawer ----
+  async function registerBackupPasskey(label) {
+    await registerPasskeyCeremony({ label }, label);
+    $('add-passkey-modal').classList.add('hidden');
+    showToast(`Backup passkey "${label}" registered.`);
+    if (state.activeTab === 'doctor') await loadDoctor();
+  }
+
+  // ---- Slide-Over Detail Drawer ----
   function openDrawer(title, contentNode) {
     $('drawer-title').textContent = title;
     const body = $('drawer-body');
@@ -340,6 +591,11 @@
     return `${days}d`;
   }
 
+  function formatShortTime(iso) {
+    if (!iso) return '—';
+    return String(iso).replace('T', ' ').replace(/\.\d+Z$/, 'Z');
+  }
+
   function formatOverrideExpiryPill(iso) {
     if (!iso) return '';
     const diffMs = Date.parse(iso) - Date.now();
@@ -397,6 +653,7 @@
     ]);
   }
 
+  // ---- Getting Started Wizard ----
   function computeWizardSteps() {
     const hasPasskey = Boolean(state.auth && state.auth.hasPasskeys);
     const doctorChecks = (state.doctor && state.doctor.checks) || [];
@@ -435,7 +692,7 @@
         detail: !hasPasskey
           ? 'Register a hardware WebAuthn passkey using your one-time bootstrap token.'
           : bootstrapStillSet
-            ? 'Passkey registered, but bootstrap token is still configured. Remove /etc/credstore.encrypted/t3-hub-bootstrap.token and restart t3-hub.'
+            ? 'Passkey registered, but bootstrap token is still configured. Remove the bootstrap credential and restart t3-hub.'
             : 'Owner WebAuthn passkey registered and bootstrap token hygiene is clean.',
         actionLabel: !hasPasskey
           ? 'Register Passkey'
@@ -625,86 +882,564 @@
     });
   }
 
-  async function refreshWizardContext() {
-    const tasks = [];
-    tasks.push(
-      api('/hub/api/v1/environments')
-        .then((d) => {
-          state.environments = d.environments || [];
-        })
-        .catch(() => {}),
+  // ---- TAB 1: OVERVIEW COMMAND CENTER ----
+  function renderOverviewVerdict() {
+    const elVerdict = $('overview-verdict');
+    if (!elVerdict || !state.overview) return;
+
+    const ov = state.overview;
+    const envs = state.environments || [];
+    const doc = state.doctor;
+    const docFail = doc && doc.summary ? Number(doc.summary.fail || 0) : 0;
+    const docWarn = doc && doc.summary ? Number(doc.summary.warn || 0) : 0;
+    const reauthHosts = envs.filter((e) => e.status === 'needs_reauth');
+    const quarantinedHosts = envs.filter((e) => e.status === 'quarantined');
+    const offlineHosts = envs.filter((e) => !e.online && e.status !== 'decommissioning');
+    const driftReasons = Array.isArray(ov.driftReasons) ? ov.driftReasons : [];
+
+    let level = 'ok';
+    let badgeText = 'HEALTHY';
+    let badgeClass = 'badge badge-ok';
+    let summary = `${ov.onlineHosts}/${ov.totalHosts} hosts online · ${ov.meshEdgesConverged}/${ov.meshEdgesTotal} mesh edges converged · reconciler ${ov.reconcilerRunning ? 'active' : 'idle'}.`;
+    let ctaLabel = 'Run Doctor';
+    let ctaAction = () => void switchTab('doctor');
+
+    if (docFail > 0 || reauthHosts.length > 0 || driftReasons.length > 0) {
+      level = 'danger';
+      badgeText = 'DEGRADED';
+      badgeClass = 'badge badge-danger';
+      const parts = [];
+      if (docFail > 0) parts.push(`${docFail} doctor failure(s)`);
+      if (reauthHosts.length > 0) parts.push(`${reauthHosts.length} host(s) require re-authentication`);
+      if (driftReasons.length > 0) parts.push(`drift alert (${driftReasons.join(', ')})`);
+      summary = `Action required: ${parts.join(' · ')}.`;
+      if (reauthHosts.length > 0) {
+        ctaLabel = `Inspect ${reauthHosts[0].label}`;
+        ctaAction = () => {
+          void switchTab('environments').then(() => openEnvDrawer(reauthHosts[0]));
+        };
+      } else {
+        ctaLabel = 'Inspect Doctor Failures';
+        ctaAction = () => void switchTab('doctor');
+      }
+    } else if (
+      quarantinedHosts.length > 0 ||
+      offlineHosts.length > 0 ||
+      ov.expiringLinks > 0 ||
+      ov.pendingActions > 0 ||
+      docWarn > 0
+    ) {
+      level = 'warn';
+      badgeText = 'ATTENTION NEEDED';
+      badgeClass = 'badge badge-warn';
+      const parts = [];
+      if (quarantinedHosts.length > 0) parts.push(`${quarantinedHosts.length} quarantined host(s) awaiting approval`);
+      if (offlineHosts.length > 0) parts.push(`${offlineHosts.length} host(s) offline`);
+      if (ov.expiringLinks > 0) parts.push(`${ov.expiringLinks} mesh link(s) expiring within 7d`);
+      if (ov.pendingActions > 0) parts.push(`${ov.pendingActions} queued offline revocation(s)`);
+      if (docWarn > 0) parts.push(`${docWarn} doctor warning(s)`);
+      summary = parts.join(' · ');
+
+      if (quarantinedHosts.length > 0) {
+        ctaLabel = `Approve ${quarantinedHosts[0].label}`;
+        ctaAction = () => openEnvDrawer(quarantinedHosts[0]);
+      } else if (ov.expiringLinks > 0) {
+        ctaLabel = 'Inspect Mesh';
+        ctaAction = () => void switchTab('mesh');
+      } else if (ov.pendingActions > 0) {
+        ctaLabel = 'Inspect Devices';
+        ctaAction = () => void switchTab('devices');
+      } else {
+        ctaLabel = 'Review in Doctor';
+        ctaAction = () => void switchTab('doctor');
+      }
+    } else if (ov.totalHosts === 0) {
+      level = 'warn';
+      badgeText = 'READY TO ENROLL';
+      badgeClass = 'badge badge-info';
+      summary = 'Control plane is healthy with no environments enrolled yet. Pull-enroll your first core host to begin.';
+      ctaLabel = 'Enroll First Host';
+      ctaAction = async () => {
+        await switchTab('environments');
+        $('form-enroll').classList.remove('hidden');
+      };
+    }
+
+    elVerdict.className = `verdict-banner verdict-${level}`;
+    elVerdict.replaceChildren(
+      el('div', { class: 'verdict-main' }, [
+        el('div', { class: 'verdict-head' }, [
+          el('span', { class: badgeClass, text: badgeText }),
+          el('strong', { text: 'Fleet Posture Verdict' }),
+        ]),
+        el('div', { class: 'verdict-summary', text: summary }),
+      ]),
+      el('button', {
+        type: 'button',
+        class: level === 'ok' ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm',
+        text: ctaLabel,
+        onclick: ctaAction,
+      }),
     );
-    tasks.push(
-      api('/hub/api/v1/doctor')
-        .then((d) => {
-          state.doctor = d;
-        })
-        .catch(() => {}),
-    );
-    tasks.push(
-      api('/hub/api/v1/audit?limit=50')
-        .then((d) => {
-          state.audit = d.entries || [];
-        })
-        .catch(() => {}),
-    );
-    await Promise.all(tasks);
-    renderAllOnboardingWizards();
   }
 
-  // ---- Tab Renderers ----
+  function renderOverviewAlerts() {
+    const alerts = $('overview-alerts');
+    if (!alerts || !state.overview) return;
+    const ov = state.overview;
+    const envs = state.environments || [];
+    const items = [];
+
+    const quarantined = envs.filter((e) => e.status === 'quarantined');
+    for (const host of quarantined) {
+      items.push(
+        el('div', { class: 'attention-card' }, [
+          el('div', { class: 'attention-copy' }, [
+            el('strong', { text: `Quarantined host: ${host.label}` }),
+            el('span', {
+              class: 'hint',
+              text: `${host.primaryUrl} (${host.transportClass}) is awaiting owner trust-tier approval.`,
+            }),
+          ]),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            text: 'Review & Approve',
+            onclick: () => openEnvDrawer(host),
+          }),
+        ]),
+      );
+    }
+
+    if (Array.isArray(ov.driftReasons) && ov.driftReasons.length > 0) {
+      items.push(
+        el('div', { class: 'attention-card attention-card-danger' }, [
+          el('div', { class: 'attention-copy' }, [
+            el('strong', { text: 'Active Drift Alerts' }),
+            el('span', { class: 'hint', text: ov.driftReasons.join(', ') }),
+          ]),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            text: 'Inspect Mesh',
+            onclick: () => void switchTab('mesh'),
+          }),
+        ]),
+      );
+    }
+
+    const meshEdges = (state.mesh && state.mesh.edges) || [];
+    const expiringOverrides = meshEdges.filter((e) => e.accessOverride && e.overrideExpiresAt);
+    if (expiringOverrides.length > 0) {
+      items.push(
+        el('div', { class: 'attention-card' }, [
+          el('div', { class: 'attention-copy' }, [
+            el('strong', { text: `${expiringOverrides.length} time-boxed mesh override(s) active` }),
+            el('span', {
+              class: 'hint',
+              text: expiringOverrides
+                .slice(0, 3)
+                .map((e) => `${e.sourceLabel} → ${e.targetLabel} (${formatOverrideExpiryPill(e.overrideExpiresAt)})`)
+                .join(' · '),
+            }),
+          ]),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            text: 'Open Mesh',
+            onclick: () => void switchTab('mesh'),
+          }),
+        ]),
+      );
+    }
+
+    if (ov.pendingActions > 0) {
+      items.push(
+        el('div', { class: 'attention-card' }, [
+          el('div', { class: 'attention-copy' }, [
+            el('strong', { text: `${ov.pendingActions} pending offline revocation(s)` }),
+            el('span', {
+              class: 'hint',
+              text: 'Queued revocations drain automatically when target hosts reconnect.',
+            }),
+          ]),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            text: 'View Devices',
+            onclick: () => void switchTab('devices'),
+          }),
+        ]),
+      );
+    }
+
+    const docChecks = (state.doctor && state.doctor.checks) || [];
+    for (const chk of docChecks) {
+      if (
+        (chk.id === 'auth.bootstrap_token' || chk.id === 'auth.passkeys') &&
+        (chk.status === 'warn' || chk.status === 'fail')
+      ) {
+        items.push(
+          el('div', { class: chk.status === 'fail' ? 'attention-card attention-card-danger' : 'attention-card' }, [
+            el('div', { class: 'attention-copy' }, [
+              el('strong', { text: `Auth Hygiene: ${chk.summary}` }),
+              el('span', { class: 'hint', text: chk.detail }),
+            ]),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              text: 'Open Doctor & DR',
+              onclick: () => void switchTab('doctor'),
+            }),
+          ]),
+        );
+      }
+    }
+
+    alerts.replaceChildren(...items);
+  }
+
+  function renderOverviewSnapshots() {
+    // 1. Environments & Mesh Pulse
+    const fleetBody = $('overview-snap-fleet-body');
+    if (fleetBody) {
+      const envs = state.environments || [];
+      const nodes = [];
+      if (envs.length === 0) {
+        nodes.push(el('p', { class: 'hint', text: 'No environments enrolled yet.' }));
+      } else {
+        nodes.push(
+          el(
+            'div',
+            { class: 'snapshot-list' },
+            envs.slice(0, 6).map((env) =>
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'snapshot-row',
+                  onclick: () => openEnvDrawer(env),
+                },
+                [
+                  el('span', { class: 'snapshot-row-left' }, [
+                    el('span', {
+                      class: env.online ? 'host-dot host-dot-online' : 'host-dot host-dot-offline',
+                      'aria-hidden': 'true',
+                    }),
+                    el('span', { class: 'snapshot-row-title', text: env.label }),
+                    el('span', { class: 'badge badge-info', text: env.trustTier }),
+                  ]),
+                  el('span', { class: 'snapshot-row-meta' }, [
+                    el('span', { text: env.serverVersion || '—' }),
+                    el('span', { text: `DPoP ${formatDaysLeft(env.dpopWindowExpiresAt)}` }),
+                  ]),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+
+      const ov = state.overview;
+      const overridesCount =
+        state.mesh && Array.isArray(state.mesh.overrides) ? state.mesh.overrides.length : 0;
+      nodes.push(el('div', { class: 'snapshot-divider', text: 'Mesh Convergence' }));
+      nodes.push(
+        el('div', { class: 'snapshot-row-meta' }, [
+          el('span', {
+            class:
+              ov && ov.meshEdgesTotal > 0 && ov.meshEdgesConverged === ov.meshEdgesTotal
+                ? 'badge badge-ok'
+                : 'badge badge-muted',
+            text: ov ? `${ov.meshEdgesConverged}/${ov.meshEdgesTotal} converged` : '0/0 converged',
+          }),
+          el('span', { class: 'badge badge-muted', text: `${overridesCount} overrides` }),
+          el('span', {
+            class: ov && ov.reconcilerRunning ? 'badge badge-ok' : 'badge badge-warn',
+            text: ov && ov.reconcilerRunning ? 'reconciler running' : 'reconciler idle',
+          }),
+        ]),
+      );
+      fleetBody.replaceChildren(...nodes);
+    }
+
+    // 2. Devices & Worker Pools
+    const devBody = $('overview-snap-devices-body');
+    if (devBody) {
+      const blastDevices = (state.blastRadius && state.blastRadius.devices) || [];
+      const pools = state.pools || [];
+      const nodes = [];
+      if (blastDevices.length === 0) {
+        nodes.push(el('p', { class: 'hint', text: 'No devices or active sessions recorded.' }));
+      } else {
+        nodes.push(
+          el(
+            'div',
+            { class: 'snapshot-list' },
+            blastDevices.slice(0, 4).map((entry) =>
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'snapshot-row',
+                  onclick: () => openDeviceBlastRadiusDrawer(entry),
+                },
+                [
+                  el('span', { class: 'snapshot-row-left' }, [
+                    el('span', { class: 'snapshot-row-title', text: entry.label }),
+                    el('span', {
+                      class: blastTierBadgeClass(entry.highestAccessTier),
+                      text: (entry.highestAccessTier || 'none').toUpperCase(),
+                    }),
+                  ]),
+                  el('span', { class: 'snapshot-row-meta' }, [
+                    el('span', { text: `${entry.hostCount} ${entry.hostCount === 1 ? 'host' : 'hosts'}` }),
+                    el('span', { text: `${(entry.sessionIds || []).length} sess` }),
+                  ]),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+
+      nodes.push(el('div', { class: 'snapshot-divider', text: 'Worker Pools' }));
+      if (pools.length === 0) {
+        nodes.push(el('p', { class: 'hint', text: 'No declarative worker pools configured.' }));
+      } else {
+        nodes.push(
+          el(
+            'div',
+            { class: 'snapshot-list' },
+            pools.slice(0, 3).map((p) =>
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'snapshot-row',
+                  onclick: () => void switchTab('workers'),
+                },
+                [
+                  el('span', { class: 'snapshot-row-left' }, [
+                    el('span', { class: 'snapshot-row-title', text: p.name }),
+                    renderScaleIntentBadge(p.scaleIntent),
+                  ]),
+                  el('span', { class: 'snapshot-row-meta' }, [
+                    el('span', { text: `${p.observedRunning} run · ${p.observedIdle} idle` }),
+                  ]),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+      devBody.replaceChildren(...nodes);
+    }
+
+    // 3. Recent Audit Activity
+    const auditBody = $('overview-snap-audit-body');
+    if (auditBody) {
+      const entries = (state.audit || []).slice(0, 6);
+      if (entries.length === 0) {
+        auditBody.replaceChildren(el('p', { class: 'hint', text: 'No recent audit events.' }));
+      } else {
+        auditBody.replaceChildren(
+          el('div', { class: 'table-wrap' }, [
+            el('table', { class: 'data-table' }, [
+              el(
+                'thead',
+                {},
+                el('tr', {}, [
+                  el('th', { text: 'Time (UTC)' }),
+                  el('th', { text: 'Actor' }),
+                  el('th', { text: 'Action' }),
+                  el('th', { text: 'Target' }),
+                  el('th', { text: 'Outcome' }),
+                ]),
+              ),
+              el(
+                'tbody',
+                {},
+                entries.map((row) =>
+                  el('tr', {}, [
+                    el('td', { class: 'mono', text: formatShortTime(row.ts) }),
+                    el('td', { text: row.actor }),
+                    el('td', {}, el('code', { text: row.action })),
+                    el('td', {}, el('code', { text: row.target || '—' })),
+                    el(
+                      'td',
+                      {},
+                      el('span', {
+                        class: row.outcome === 'ok' ? 'badge badge-ok' : 'badge badge-danger',
+                        text: row.outcome,
+                      }),
+                    ),
+                  ]),
+                ),
+              ),
+            ]),
+          ]),
+        );
+      }
+    }
+  }
+
   async function loadOverview() {
-    const data = await api('/hub/api/v1/overview');
-    state.overview = data;
+    const [ov, envsRes, meshRes, blastRes, poolsRes, docRes, auditRes, devRes] = await Promise.all([
+      api('/hub/api/v1/overview'),
+      api('/hub/api/v1/environments').catch(() => ({ environments: [] })),
+      api('/hub/api/v1/mesh').catch(() => null),
+      api('/hub/api/v1/devices/blast-radius').catch(() => ({ devices: [] })),
+      api('/hub/api/v1/pools').catch(() => ({ pools: [] })),
+      api('/hub/api/v1/doctor').catch(() => null),
+      api('/hub/api/v1/audit?limit=50').catch(() => ({ entries: [] })),
+      api('/hub/api/v1/devices').catch(() => null),
+    ]);
+
+    state.overview = ov;
+    state.environments = envsRes.environments || [];
+    if (meshRes) state.mesh = meshRes;
+    state.blastRadius = blastRes;
+    state.pools = poolsRes.pools || [];
+    if (docRes) state.doctor = docRes;
+    state.audit = auditRes.entries || [];
+    if (devRes) state.devices = devRes;
 
     const cards = [
-      { label: 'Online Hosts', value: `${data.onlineHosts} / ${data.totalHosts}` },
-      { label: 'Active / Quarantined', value: `${data.activeHosts} / ${data.quarantinedHosts}` },
-      { label: 'Ephemeral Workers', value: String(data.ephemeralWorkers) },
-      { label: 'Mesh Converged', value: `${data.meshEdgesConverged} / ${data.meshEdgesTotal}` },
-      { label: 'Expiring Links (<7d)', value: String(data.expiringLinks) },
-      { label: 'Pending Revocations', value: String(data.pendingActions) },
-      { label: 'Drift Health', value: data.driftStatus || 'ok' },
+      {
+        label: 'Online Hosts',
+        value: `${ov.onlineHosts} / ${ov.totalHosts}`,
+        sub: `${ov.activeHosts} active · ${ov.quarantinedHosts} quarantined`,
+        tab: 'environments',
+      },
+      {
+        label: 'Mesh Converged',
+        value: `${ov.meshEdgesConverged} / ${ov.meshEdgesTotal}`,
+        sub: `${ov.expiringLinks} expiring <7d`,
+        tab: 'mesh',
+      },
+      {
+        label: 'Devices Observed',
+        value: String((blastRes && blastRes.devices ? blastRes.devices.length : 0)),
+        sub: `${ov.pendingActions} pending revocations`,
+        tab: 'devices',
+      },
+      {
+        label: 'Workers & Pools',
+        value: `${ov.ephemeralWorkers} / ${state.pools.length}`,
+        sub: 'ephemeral workers / pools',
+        tab: 'workers',
+      },
+      {
+        label: 'Doctor Posture',
+        value: docRes ? String(docRes.overallStatus || 'ok').toUpperCase() : '—',
+        sub: docRes && docRes.summary ? `${docRes.summary.pass} pass · ${docRes.summary.warn} warn · ${docRes.summary.fail} fail` : 'run diagnostics',
+        tab: 'doctor',
+      },
+      {
+        label: 'Drift Health',
+        value: String(ov.driftStatus || 'ok').toUpperCase(),
+        sub: ov.reconcilerRunning ? 'reconciler running' : 'reconciler stopped',
+        tab: 'mesh',
+      },
     ];
 
     const grid = $('overview-cards');
     grid.replaceChildren(
       ...cards.map((c) =>
-        el('div', { class: 'stat-card' }, [
-          el('div', { class: 'stat-label', text: c.label }),
-          el('div', { class: 'stat-value', text: c.value }),
-        ]),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'stat-card stat-card-clickable',
+            onclick: () => void switchTab(c.tab),
+          },
+          [
+            el('div', { class: 'stat-label', text: c.label }),
+            el('div', { class: 'stat-value', text: c.value }),
+            el('div', { class: 'stat-sub', text: c.sub }),
+          ],
+        ),
       ),
     );
 
-    const alerts = $('overview-alerts');
-    const items = [];
-    if (data.quarantinedHosts > 0) {
-      items.push(
-        el('div', { class: 'card' }, [
-          el('strong', { text: `${data.quarantinedHosts} host(s) awaiting approval` }),
-          el('p', { class: 'hint', text: 'Inspect enrolled hosts under Environments and approve with WebAuthn.' }),
-        ]),
-      );
-    }
-    if (Array.isArray(data.driftReasons) && data.driftReasons.length > 0) {
-      items.push(
-        el('div', { class: 'warning-banner' }, [
-          el('strong', { text: 'Active Drift Alerts: ' }),
-          document.createTextNode(data.driftReasons.join(', ')),
-        ]),
-      );
-    }
-    alerts.replaceChildren(...items);
-    await refreshWizardContext();
+    renderOverviewVerdict();
+    renderOverviewAlerts();
+    renderOverviewSnapshots();
+    renderAllOnboardingWizards();
+    updateNavBadges();
   }
 
-  async function loadEnvironments() {
-    const data = await api('/hub/api/v1/environments');
-    state.environments = data.environments || [];
+  // ---- TAB 2: ENVIRONMENTS ----
+  function renderEnvironmentsTable() {
     const tbody = $('env-tbody');
+    const emptyEl = $('env-empty-state');
+    const tableWrap = $('env-table-wrap');
+    const countPill = $('env-count-pill');
+    if (!tbody) return;
+
+    const query = (state.envFilter || '').trim().toLowerCase();
+    const filtered = (state.environments || []).filter((env) => {
+      if (!query) return true;
+      const hay = `${env.label} ${env.primaryUrl} ${env.trustTier} ${env.transportClass} ${env.status} ${env.lifecycle}`.toLowerCase();
+      return hay.includes(query);
+    });
+
+    if (countPill) {
+      countPill.textContent =
+        filtered.length === state.environments.length
+          ? `${state.environments.length} ${state.environments.length === 1 ? 'host' : 'hosts'}`
+          : `${filtered.length} / ${state.environments.length} hosts`;
+    }
+
+    if (state.environments.length === 0) {
+      if (tableWrap) tableWrap.classList.add('hidden');
+      if (emptyEl) {
+        emptyEl.classList.remove('hidden');
+        emptyEl.replaceChildren(
+          el('div', { class: 'empty-state-title', text: 'No environments enrolled yet' }),
+          el('p', {
+            class: 'hint',
+            text: 'Pull-enroll your first T3 Code server over Tailscale, T3 Relay, or an allowlisted HTTPS origin.',
+          }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            text: 'Pull-Enroll Host',
+            onclick: () => $('form-enroll').classList.remove('hidden'),
+          }),
+        );
+      }
+      return;
+    }
+
+    if (filtered.length === 0) {
+      if (tableWrap) tableWrap.classList.add('hidden');
+      if (emptyEl) {
+        emptyEl.classList.remove('hidden');
+        emptyEl.replaceChildren(
+          el('div', { class: 'empty-state-title', text: 'No environments match your filter' }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm',
+            text: 'Clear Filter',
+            onclick: () => {
+              state.envFilter = '';
+              const inp = $('env-search-input');
+              if (inp) inp.value = '';
+              renderEnvironmentsTable();
+            },
+          }),
+        );
+      }
+      return;
+    }
+
+    if (emptyEl) emptyEl.classList.add('hidden');
+    if (tableWrap) tableWrap.classList.remove('hidden');
+
     tbody.replaceChildren(
-      ...state.environments.map((env) => {
+      ...filtered.map((env) => {
         const approveBtn =
           env.status === 'quarantined'
             ? el('button', {
@@ -726,19 +1461,26 @@
             openEnvDrawer(env);
           },
         });
-        return el('tr', { onclick: () => openEnvDrawer(env) }, [
-          el('td', { text: env.label }),
+        return el('tr', { class: 'row-clickable', onclick: () => openEnvDrawer(env) }, [
+          el('td', {}, el('strong', { text: env.label })),
           el('td', {}, transportBadge(env.transportClass)),
           el('td', {}, el('span', { class: 'badge badge-info', text: env.trustTier })),
           el('td', { text: env.lifecycle }),
           el('td', {}, statusBadge(env.status, env.online)),
-          el('td', { text: env.serverVersion || '—' }),
+          el('td', { class: 'mono', text: env.serverVersion || '—' }),
           el('td', {}, el('code', { text: env.primaryUrl })),
-          el('td', { text: formatDaysLeft(env.dpopWindowExpiresAt) }),
+          el('td', { class: 'mono', text: formatDaysLeft(env.dpopWindowExpiresAt) }),
           el('td', {}, el('div', { class: 'actions' }, [approveBtn, inspectBtn])),
         ]);
       }),
     );
+  }
+
+  async function loadEnvironments() {
+    const data = await api('/hub/api/v1/environments');
+    state.environments = data.environments || [];
+    renderEnvironmentsTable();
+    updateNavBadges();
   }
 
   function openEnvDrawer(env) {
@@ -761,11 +1503,11 @@
         el('span', { class: 'kv-key', text: 'Status' }),
         statusBadge(env.status, env.online),
         el('span', { class: 'kv-key', text: 'Version' }),
-        el('span', { text: `${env.serverVersion || '?'} (proto ${env.orchestrationProto ?? '?'})` }),
+        el('span', { class: 'mono', text: `${env.serverVersion || '?'} (proto ${env.orchestrationProto ?? '?'})` }),
         el('span', { class: 'kv-key', text: 'DPoP Session' }),
         el('code', { text: env.dpopSessionId || '—' }),
         el('span', { class: 'kv-key', text: 'DPoP Window' }),
-        el('span', { text: `${formatDaysLeft(env.dpopWindowExpiresAt)} (${env.dpopWindowExpiresAt})` }),
+        el('span', { class: 'mono', text: `${formatDaysLeft(env.dpopWindowExpiresAt)} (${env.dpopWindowExpiresAt})` }),
       ]),
     );
 
@@ -886,6 +1628,24 @@
       el('button', {
         type: 'button',
         class: 'btn btn-secondary',
+        text: 'Renew DPoP Token',
+        onclick: async () => {
+          try {
+            const res = await api(`/hub/api/v1/environments/${encodeURIComponent(env.id)}/renew`, {
+              method: 'POST',
+              body: {},
+            });
+            showToast(`Renewed DPoP token for ${env.label}.`);
+            await loadEnvironments();
+            if (res && res.environment) openEnvDrawer(res.environment);
+          } catch (err) {
+            showToast(`Token renewal failed: ${err.message}`, true);
+          }
+        },
+      }),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-secondary',
         text: 'Reconcile Host',
         onclick: async () => {
           try {
@@ -904,37 +1664,47 @@
         type: 'button',
         class: 'btn btn-danger',
         text: 'Lost Host (Quarantine + Revoke)',
-        onclick: async () => {
-          if (!confirm(`Execute Lost Host on "${env.label}"? This quarantines the host and revokes all its outbound peer links and human sessions.`)) {
-            return;
-          }
-          try {
-            const res = await api(`/hub/api/v1/environments/${encodeURIComponent(env.id)}/lost-host`, {
-              method: 'POST',
-              body: {},
-            });
-            showToast(`Lost Host complete: ${res.revokedPeerSessions.length} peer session(s) revoked.`);
-            closeDrawer();
-            await loadEnvironments();
-          } catch (err) {
-            showToast(err.message, true);
-          }
+        onclick: () => {
+          openConfirmModal({
+            title: `Execute Lost Host · ${env.label}`,
+            confirmLabel: 'Quarantine & Revoke Host',
+            confirmClass: 'btn btn-danger-solid',
+            bodyNode: el('div', {}, [
+              el('p', {
+                text: `This immediately quarantines "${env.label}" (${env.trustTier}), revokes all outbound peer sessions on fleet hosts, unlinks inbound peers, revokes bound agent tokens, and revokes human sessions.`,
+              }),
+            ]),
+            onConfirm: async () => {
+              const res = await api(`/hub/api/v1/environments/${encodeURIComponent(env.id)}/lost-host`, {
+                method: 'POST',
+                body: {},
+              });
+              showToast(`Lost Host complete: ${res.revokedPeerSessions.length} peer session(s) revoked.`);
+              closeDrawer();
+              await loadEnvironments();
+            },
+          });
         },
       }),
       el('button', {
         type: 'button',
         class: 'btn btn-ghost',
         text: 'Delete Host',
-        onclick: async () => {
-          if (!confirm(`Decommission and delete "${env.label}"?`)) return;
-          try {
-            await api(`/hub/api/v1/environments/${encodeURIComponent(env.id)}`, { method: 'DELETE' });
-            showToast(`Deleted ${env.label}`);
-            closeDrawer();
-            await loadEnvironments();
-          } catch (err) {
-            showToast(err.message, true);
-          }
+        onclick: () => {
+          openConfirmModal({
+            title: `Delete Environment · ${env.label}`,
+            confirmLabel: 'Decommission & Delete',
+            confirmClass: 'btn btn-danger-solid',
+            bodyNode: el('p', {
+              text: `Decommission "${env.label}" (${env.primaryUrl}), unlink all peers, and permanently delete it from t3-hub?`,
+            }),
+            onConfirm: async () => {
+              await api(`/hub/api/v1/environments/${encodeURIComponent(env.id)}`, { method: 'DELETE' });
+              showToast(`Deleted ${env.label}`);
+              closeDrawer();
+              await loadEnvironments();
+            },
+          });
         },
       }),
     ]);
@@ -1076,7 +1846,7 @@
               el('td', {}, el('code', { class: 'route-url-code', text: ep.url })),
               el('td', {}, transportBadge(ep.transportClass)),
               el('td', {}, el('div', { class: 'actions' }, purposeCellChildren)),
-              el('td', { text: String(ep.priority) }),
+              el('td', { class: 'mono', text: String(ep.priority) }),
               el('td', {}, probeStatusBadge(ep)),
               el('td', {}, routeActions),
             ]);
@@ -1153,66 +1923,231 @@
     openDrawer(`Environment · ${env.label}`, wrap);
   }
 
+  // ---- TAB 3: MESH ----
+  function renderTierMatrixTable(tierMatrix) {
+    const wrap = $('mesh-tier-matrix-wrap');
+    if (!wrap) return;
+    if (!tierMatrix) {
+      wrap.replaceChildren(el('p', { class: 'hint', text: 'No tier matrix loaded.' }));
+      return;
+    }
+
+    const headerCells = [
+      el('th', { text: 'Source \\ Target' }),
+      ...TRUST_TIERS.map((t) => el('th', { text: t })),
+    ];
+    const rows = TRUST_TIERS.map((src) =>
+      el('tr', {}, [
+        el('th', { text: src }),
+        ...TRUST_TIERS.map((dst) => {
+          const val = (tierMatrix[src] && tierMatrix[src][dst]) || 'none';
+          const cls =
+            val === 'full-access'
+              ? 'badge badge-danger'
+              : val === 'none'
+                ? 'badge badge-muted'
+                : 'badge badge-info';
+          return el('td', {}, el('span', { class: cls, text: val }));
+        }),
+      ]),
+    );
+
+    wrap.replaceChildren(
+      el('table', { class: 'data-table tier-matrix-table' }, [
+        el('thead', {}, el('tr', {}, headerCells)),
+        el('tbody', {}, rows),
+      ]),
+    );
+  }
+
+  function openTierMatrixEditorDrawer() {
+    const current = (state.mesh && state.mesh.tierMatrix) || {};
+    const selects = {};
+    const rows = TRUST_TIERS.map((src) => {
+      selects[src] = {};
+      return el('tr', {}, [
+        el('th', { text: src }),
+        ...TRUST_TIERS.map((dst) => {
+          const curVal = (current[src] && current[src][dst]) || 'none';
+          const sel = el(
+            'select',
+            { 'aria-label': `${src} to ${dst}` },
+            PEER_ACCESS_LEVELS.map((lvl) => {
+              const opt = el('option', { value: lvl, text: lvl });
+              if (lvl === curVal) opt.selected = true;
+              return opt;
+            }),
+          );
+          selects[src][dst] = sel;
+          return el('td', {}, sel);
+        }),
+      ]);
+    });
+
+    const form = el(
+      'form',
+      {
+        onsubmit: async (ev) => {
+          ev.preventDefault();
+          const tierMatrix = {};
+          for (const src of TRUST_TIERS) {
+            tierMatrix[src] = {};
+            for (const dst of TRUST_TIERS) {
+              tierMatrix[src][dst] = selects[src][dst].value;
+            }
+          }
+          try {
+            await api('/hub/api/v1/mesh/policy', {
+              method: 'POST',
+              body: { tierMatrix },
+            });
+            showToast('Updated trust-tier default matrix.');
+            closeDrawer();
+            await loadMesh();
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        },
+      },
+      [
+        el('p', {
+          class: 'hint',
+          text: 'Changes apply to all directed edges without an explicit per-edge override. Requires an unlocked owner passkey session.',
+        }),
+        el('div', { class: 'table-wrap' }, [
+          el('table', { class: 'data-table tier-matrix-table' }, [
+            el('thead', {}, el('tr', {}, [el('th', { text: 'Src \\ Dst' }), ...TRUST_TIERS.map((t) => el('th', { text: t }))])),
+            el('tbody', {}, rows),
+          ]),
+        ]),
+        el('div', { class: 'form-actions' }, [
+          el('button', { type: 'submit', class: 'btn btn-primary', text: 'Save Tier Matrix' }),
+          el('button', { type: 'button', class: 'btn btn-ghost', text: 'Cancel', onclick: closeDrawer }),
+        ]),
+      ],
+    );
+
+    openDrawer('Edit Trust-Tier Default Matrix', form);
+  }
+
   async function loadMesh() {
     const data = await api('/hub/api/v1/mesh');
     state.mesh = data;
     const envs = data.environments || [];
     const edgeByKey = new Map((data.edges || []).map((e) => [`${e.sourceEnvId}:${e.targetEnvId}`, e]));
 
-    const wrap = $('mesh-matrix-wrap');
-    if (envs.length === 0) {
-      wrap.replaceChildren(el('p', { class: 'hint', text: 'No environments enrolled yet.' }));
-      return;
+    const strip = $('mesh-telemetry-strip');
+    if (strip) {
+      const rec = data.reconcilerStatus || {};
+      const overridesCount = Array.isArray(data.overrides) ? data.overrides.length : 0;
+      const lastDur =
+        rec.lastResult && typeof rec.lastResult.durationMs === 'number'
+          ? `${rec.lastResult.durationMs}ms`
+          : '—';
+      const cycleCount = typeof rec.cycleCount === 'number' ? String(rec.cycleCount) : '0';
+      strip.replaceChildren(
+        el('div', { class: 'telemetry-item' }, [
+          el('span', { class: 'telemetry-key', text: 'Reconciler' }),
+          el('span', {
+            class: rec.running ? 'badge badge-ok' : 'badge badge-warn',
+            text: rec.running ? 'RUNNING' : 'IDLE',
+          }),
+        ]),
+        el('div', { class: 'telemetry-item' }, [
+          el('span', { class: 'telemetry-key', text: 'Cycles' }),
+          el('span', { class: 'telemetry-val', text: cycleCount }),
+        ]),
+        el('div', { class: 'telemetry-item' }, [
+          el('span', { class: 'telemetry-key', text: 'Last Duration' }),
+          el('span', { class: 'telemetry-val', text: lastDur }),
+        ]),
+        el('div', { class: 'telemetry-item' }, [
+          el('span', { class: 'telemetry-key', text: 'Drift' }),
+          el('span', {
+            class: rec.lastDriftStatus === 'ok' || !rec.lastDriftStatus ? 'badge badge-ok' : 'badge badge-danger',
+            text: String(rec.lastDriftStatus || 'ok').toUpperCase(),
+          }),
+        ]),
+        el('div', { class: 'telemetry-item' }, [
+          el('span', { class: 'telemetry-key', text: 'Overrides' }),
+          el('span', { class: 'telemetry-val', text: String(overridesCount) }),
+        ]),
+      );
     }
 
-    const headerCells = [
-      el('th', { text: 'Source \\ Target' }),
-      ...envs.map((t) => el('th', { text: `${t.label} (${t.trustTier})` })),
-    ];
-
-    const bodyRows = envs.map((src) => {
-      const cells = [el('th', { text: `${src.label} (${src.trustTier})` })];
-      for (const dst of envs) {
-        if (src.id === dst.id) {
-          cells.push(el('td', { class: 'mesh-self', text: '—' }));
-          continue;
-        }
-        const edge = edgeByKey.get(`${src.id}:${dst.id}`);
-        if (!edge) {
-          cells.push(el('td', { text: '—' }));
-          continue;
-        }
-        const expiryPillText =
-          edge.accessOverride && edge.overrideExpiresAt
-            ? formatOverrideExpiryPill(edge.overrideExpiresAt)
-            : '';
-        const btn = el(
-          'button',
-          {
+    const wrap = $('mesh-matrix-wrap');
+    if (envs.length === 0) {
+      wrap.replaceChildren(
+        el('div', { class: 'empty-state' }, [
+          el('div', { class: 'empty-state-title', text: 'No environments enrolled for mesh routing' }),
+          el('p', {
+            class: 'hint',
+            text: 'Enroll at least two environments to inspect and manage directed N × N mesh edges.',
+          }),
+          el('button', {
             type: 'button',
-            class: 'mesh-cell-btn',
-            onclick: () => openEdgeDrawer(edge),
-          },
-          [
-            el('strong', { text: edge.desiredAccess }),
-            edgeBadge(edge.state),
-            edge.accessOverride ? el('span', { class: 'badge badge-info', text: 'override' }) : null,
-            expiryPillText
-              ? el('span', { class: 'badge badge-warn override-expiry-pill', text: expiryPillText })
-              : null,
-          ],
-        );
-        cells.push(el('td', {}, btn));
-      }
-      return el('tr', {}, cells);
-    });
+            class: 'btn btn-primary btn-sm',
+            text: 'Enroll Host',
+            onclick: async () => {
+              await switchTab('environments');
+              $('form-enroll').classList.remove('hidden');
+            },
+          }),
+        ]),
+      );
+    } else {
+      const headerCells = [
+        el('th', { text: 'Source \\ Target' }),
+        ...envs.map((t) => el('th', { text: `${t.label} (${t.trustTier})` })),
+      ];
 
-    wrap.replaceChildren(
-      el('table', { class: 'data-table' }, [
-        el('thead', {}, el('tr', {}, headerCells)),
-        el('tbody', {}, bodyRows),
-      ]),
-    );
+      const bodyRows = envs.map((src) => {
+        const cells = [el('th', { text: `${src.label} (${src.trustTier})` })];
+        for (const dst of envs) {
+          if (src.id === dst.id) {
+            cells.push(el('td', { class: 'mesh-self', text: '—' }));
+            continue;
+          }
+          const edge = edgeByKey.get(`${src.id}:${dst.id}`);
+          if (!edge) {
+            cells.push(el('td', { text: '—' }));
+            continue;
+          }
+          const expiryPillText =
+            edge.accessOverride && edge.overrideExpiresAt
+              ? formatOverrideExpiryPill(edge.overrideExpiresAt)
+              : '';
+          const btn = el(
+            'button',
+            {
+              type: 'button',
+              class: 'mesh-cell-btn',
+              onclick: () => openEdgeDrawer(edge),
+            },
+            [
+              el('strong', { text: edge.desiredAccess }),
+              edgeBadge(edge.state),
+              edge.accessOverride ? el('span', { class: 'badge badge-info', text: 'override' }) : null,
+              expiryPillText
+                ? el('span', { class: 'badge badge-warn override-expiry-pill', text: expiryPillText })
+                : null,
+            ],
+          );
+          cells.push(el('td', {}, btn));
+        }
+        return el('tr', {}, cells);
+      });
+
+      wrap.replaceChildren(
+        el('table', { class: 'data-table' }, [
+          el('thead', {}, el('tr', {}, headerCells)),
+          el('tbody', {}, bodyRows),
+        ]),
+      );
+    }
+
+    renderTierMatrixTable(data.tierMatrix);
+    updateNavBadges();
   }
 
   function openEdgeDrawer(edge) {
@@ -1222,15 +2157,15 @@
         el('span', { class: 'kv-key', text: 'Direction' }),
         el('strong', { text: `${edge.sourceLabel} → ${edge.targetLabel}` }),
         el('span', { class: 'kv-key', text: 'Desired Access' }),
-        el('span', { text: edge.desiredAccess }),
+        el('span', { class: 'mono', text: edge.desiredAccess }),
         el('span', { class: 'kv-key', text: 'Observed Access' }),
-        el('span', { text: edge.observedAccess || 'none' }),
+        el('span', { class: 'mono', text: edge.observedAccess || 'none' }),
         el('span', { class: 'kv-key', text: 'State' }),
         edgeBadge(edge.state),
         el('span', { class: 'kv-key', text: 'Target Session' }),
         el('code', { text: edge.targetSessionId || '—' }),
         el('span', { class: 'kv-key', text: 'Link Expires At' }),
-        el('span', { text: edge.observedExpiresAt || '—' }),
+        el('span', { class: 'mono', text: edge.observedExpiresAt || '—' }),
         ...(edge.overrideExpiresAt
           ? [
               el('span', { class: 'kv-key', text: 'Override Expires' }),
@@ -1283,7 +2218,7 @@
       },
       [
         el('option', { value: '', text: '(Use Trust-Tier Default)' }),
-        ...['none', 'read-only', 'approval-required', 'auto-accept-edits', 'auto', 'full-access'].map((a) => {
+        ...PEER_ACCESS_LEVELS.map((a) => {
           const o = el('option', { value: a, text: a });
           if (edge.accessOverride === a) o.selected = true;
           return o;
@@ -1351,6 +2286,7 @@
     openDrawer(`Edge · ${edge.sourceLabel} → ${edge.targetLabel}`, wrap);
   }
 
+  // ---- TAB 4: DEVICES & DEVICE REMOVAL UX ----
   function blastTierBadgeClass(tier) {
     if (tier === 'core') return 'badge badge-danger';
     if (tier === 'workstation') return 'badge badge-warn';
@@ -1383,13 +2319,148 @@
     return el('div', { class: 'blast-badges' }, items);
   }
 
+  function isRegisteredDeviceId(deviceId) {
+    if (!deviceId || !state.devices || !Array.isArray(state.devices.devices)) return false;
+    return state.devices.devices.some((d) => d.id === deviceId);
+  }
+
+  function openRemoveDeviceModal(deviceMeta, blastEntry) {
+    const deviceId = deviceMeta.id || (blastEntry && blastEntry.deviceId);
+    const label = deviceMeta.label || (blastEntry && blastEntry.label) || deviceId;
+    if (!deviceId) return;
+
+    const envs = (blastEntry && Array.isArray(blastEntry.environments)) ? blastEntry.environments : [];
+    const activeSessions = (blastEntry && Array.isArray(blastEntry.sessionIds)) ? blastEntry.sessionIds : [];
+    const hasActiveSessions = activeSessions.length > 0;
+    const hasProtected = Boolean(blastEntry && blastEntry.protected);
+
+    const bodyNodes = [
+      el('div', {}, [
+        el('strong', { text: label }),
+        document.createTextNode(' '),
+        el('code', { text: deviceId }),
+      ]),
+    ];
+
+    if (hasActiveSessions) {
+      bodyNodes.push(
+        el('div', { class: 'blast-badges' }, [
+          el('span', {
+            class: blastTierBadgeClass(blastEntry.highestAccessTier),
+            text: `Highest tier: ${(blastEntry.highestAccessTier || 'none').toUpperCase()}`,
+          }),
+          el('span', {
+            class: 'badge badge-danger',
+            text: `${activeSessions.length} active ${activeSessions.length === 1 ? 'session' : 'sessions'}`,
+          }),
+        ]),
+      );
+      bodyNodes.push(
+        el('p', {
+          text: 'Removing this device will immediately revoke its active sessions on online hosts, queue offline revocations, revoke unredeemed pairing links, and delete the device record from hub inventory.',
+        }),
+      );
+      if (envs.length > 0) {
+        bodyNodes.push(
+          el(
+            'div',
+            { class: 'confirm-host-list' },
+            envs.map((e) =>
+              el('div', { class: 'confirm-host-item' }, [
+                el('span', {}, [
+                  el('strong', { text: e.envLabel }),
+                  document.createTextNode(` (${e.trustTier})`),
+                ]),
+                el('span', { class: 'blast-badges' }, [
+                  el('span', {
+                    class: e.online ? 'badge badge-ok' : 'badge badge-muted',
+                    text: e.online ? 'online' : 'offline',
+                  }),
+                  el('span', {
+                    class: 'badge badge-muted',
+                    text: `${(e.sessionIds || []).length} sess`,
+                  }),
+                ]),
+              ]),
+            ),
+          ),
+        );
+      }
+    } else {
+      bodyNodes.push(
+        el('div', {
+          class: 'info-banner',
+          text: '0 active sessions across 0 hosts — routine inventory cleanup. Any unredeemed pairing links will be revoked and this device record will be deleted from t3-hub.',
+        }),
+      );
+    }
+
+    if (hasProtected) {
+      bodyNodes.push(
+        el('div', {
+          class: 'warning-banner',
+          text: `Protected sessions block removal: this device holds ${(blastEntry.protectedSessionIds || []).length} protected session(s). Check the confirmation box below to unprotect and revoke them first.`,
+        }),
+      );
+    }
+
+    openConfirmModal({
+      title: hasActiveSessions ? `Revoke & Remove Device · ${label}` : `Remove Device · ${label}`,
+      bodyNode: el('div', {}, bodyNodes),
+      confirmLabel: hasActiveSessions ? 'Revoke Sessions & Remove' : 'Remove Device',
+      confirmClass: hasActiveSessions ? 'btn btn-danger-solid' : 'btn btn-danger',
+      busyLabel: 'Removing…',
+      requireCheckboxLabel: hasProtected ? 'Also unprotect and revoke protected sessions' : undefined,
+      onConfirm: async (unprotectConfirmed) => {
+        if (!state.auth.authenticated) {
+          throw new Error('Unlock with your WebAuthn passkey first.');
+        }
+        if (hasProtected && unprotectConfirmed) {
+          for (const envRow of envs) {
+            for (const sid of envRow.protectedSessionIds || []) {
+              await api(
+                `/hub/api/v1/protected-sessions/${encodeURIComponent(envRow.envId)}/${encodeURIComponent(sid)}`,
+                { method: 'DELETE' },
+              );
+            }
+          }
+        }
+        const res = await api(`/hub/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+          method: 'DELETE',
+          body: { revokeSessions: hasActiveSessions || hasProtected },
+        });
+        const revokedCount = Array.isArray(res.revokedOnline) ? res.revokedOnline.length : 0;
+        const queuedCount = Array.isArray(res.queuedOfflineHosts) ? res.queuedOfflineHosts.length : 0;
+        const summary =
+          revokedCount > 0 || queuedCount > 0
+            ? `Removed ${label} (${revokedCount} revoked online, ${queuedCount} offline queued).`
+            : `Removed ${label} from hub inventory.`;
+        showToast(summary);
+        closeDrawer();
+        await loadDevices();
+      },
+    });
+  }
+
   function openDeviceBlastRadiusDrawer(entry) {
     const wrap = el('div', {});
+    const isRegistered = isRegisteredDeviceId(entry.deviceId);
+    const registeredRec = isRegistered
+      ? state.devices.devices.find((d) => d.id === entry.deviceId)
+      : null;
 
     wrap.appendChild(
       el('div', { class: 'drawer-section' }, [
-        el('h4', { text: 'Blast Radius Summary' }),
-        renderBlastRadiusBadges(entry),
+        el('h4', { text: 'Device Identity & Blast Radius' }),
+        el('div', { class: 'blast-badges' }, [
+          el('span', {
+            class: isRegistered ? 'badge badge-ok' : 'badge badge-muted',
+            text: isRegistered ? 'registered' : 'observed',
+          }),
+          entry.surface ? el('span', { class: 'badge badge-info', text: entry.surface }) : null,
+          entry.defaultProfile ? el('span', { class: 'badge badge-muted', text: entry.defaultProfile }) : null,
+          renderBlastRadiusBadges(entry),
+        ]),
         el('p', {
           class: 'hint',
           text: `Key: ${entry.deviceId || entry.deviceKey} · Role: ${entry.role} · Sessions: ${(entry.sessionIds || []).length} · Last seen: ${entry.lastSeenAt || '—'}`,
@@ -1459,7 +2530,7 @@
                       ? el('code', { text: envRow.sessionIds.join(', ') })
                       : el('span', { class: 'hint', text: '—' }),
                   ),
-                  el('td', { text: String(envRow.pendingRevocationCount || 0) }),
+                  el('td', { class: 'mono', text: String(envRow.pendingRevocationCount || 0) }),
                 ]),
               ),
             ),
@@ -1469,86 +2540,103 @@
     }
     wrap.appendChild(envSection);
 
-    const revokeSection = el('div', { class: 'drawer-section' }, [
-      el('h4', { text: 'Incident Containment' }),
+    const lifecycleSection = el('div', { class: 'drawer-section' }, [
+      el('h4', { text: 'Containment & Lifecycle' }),
     ]);
 
-    let includeProtectedCheckbox = null;
-    if (entry.protected) {
-      revokeSection.appendChild(
-        el('div', {
-          class: 'warning-banner',
-          text: `This device holds ${(entry.protectedSessionIds || []).length} protected session(s). Protected sessions are skipped unless explicitly confirmed below.`,
+    const revokeBox = el('div', { class: 'device-lifecycle-box' }, [
+      el('div', {}, [
+        el('h5', { text: 'Security Containment' }),
+        el('p', {
+          text: 'Immediately kills active sessions across online hosts and queues offline revocations. Keeps the registered device record so you can re-pair later.',
         }),
-      );
-      includeProtectedCheckbox = el('input', { type: 'checkbox', id: 'blast-include-protected' });
-      revokeSection.appendChild(
-        el('label', { class: 'checkbox-item' }, [
-          includeProtectedCheckbox,
-          el('span', { text: 'Also unprotect and revoke protected sessions' }),
+      ]),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-danger',
+        text: 'Revoke This Device Everywhere',
+        onclick: () => {
+          if (!state.auth.authenticated) {
+            showToast('Unlock with passkey first.', true);
+            return;
+          }
+          openConfirmModal({
+            title: `Revoke Everywhere · ${entry.label}`,
+            confirmLabel: 'Revoke Sessions',
+            confirmClass: 'btn btn-danger-solid',
+            bodyNode: el('div', {}, [
+              el('p', {
+                text: `Revoke "${entry.label}" across all ${entry.hostCount} host(s)?${entry.protected ? ' Protected sessions will be skipped unless checked below.' : ''}`,
+              }),
+            ]),
+            requireCheckboxLabel: entry.protected
+              ? 'Also unprotect and revoke protected sessions'
+              : undefined,
+            onConfirm: async (includeProtected) => {
+              if (includeProtected) {
+                for (const envRow of envs) {
+                  for (const sid of envRow.protectedSessionIds || []) {
+                    await api(
+                      `/hub/api/v1/protected-sessions/${encodeURIComponent(envRow.envId)}/${encodeURIComponent(sid)}`,
+                      { method: 'DELETE' },
+                    );
+                  }
+                }
+              }
+              const targets = entry.deviceId
+                ? [entry.deviceId]
+                : entry.label
+                  ? [entry.label]
+                  : entry.sessionIds || [];
+
+              let totalRevoked = 0;
+              let totalQueued = 0;
+              for (const target of targets) {
+                const res = await api(`/hub/api/v1/devices/${encodeURIComponent(target)}/revoke`, {
+                  method: 'POST',
+                  body: {},
+                });
+                totalRevoked += (res.revokedOnline || []).length;
+                totalQueued += (res.queuedOfflineHosts || []).length;
+              }
+              showToast(
+                `Revoked ${totalRevoked} live session(s) for ${entry.label}; queued ${totalQueued} offline host(s).`,
+              );
+              closeDrawer();
+              await loadDevices();
+            },
+          });
+        },
+      }),
+    ]);
+
+    const lifecycleCards = [revokeBox];
+    if (isRegistered && registeredRec) {
+      lifecycleCards.push(
+        el('div', { class: 'device-lifecycle-box' }, [
+          el('div', {}, [
+            el('h5', { text: 'Remove from Hub Inventory' }),
+            el('p', {
+              text:
+                (entry.sessionIds || []).length > 0
+                  ? 'Revokes remaining sessions and permanently deletes this device record from t3-hub.'
+                  : '0 active sessions detected. Revokes any unredeemed pairing links and deletes this retired device record.',
+            }),
+          ]),
+          el('button', {
+            type: 'button',
+            class: (entry.sessionIds || []).length > 0 ? 'btn btn-danger-solid' : 'btn btn-secondary',
+            text: 'Remove Device from Hub',
+            onclick: () => openRemoveDeviceModal(registeredRec, entry),
+          }),
         ]),
       );
     }
 
-    const revokeBtn = el('button', {
-      type: 'button',
-      class: 'btn btn-danger',
-      text: 'Revoke This Device Everywhere',
-      onclick: async () => {
-        if (!state.auth.authenticated) {
-          showToast('Unlock with passkey first.', true);
-          return;
-        }
-        const includeProtected = Boolean(includeProtectedCheckbox && includeProtectedCheckbox.checked);
-        const promptMsg = includeProtected
-          ? `UNPROTECT and revoke "${entry.label}" everywhere, including protected sessions?`
-          : `Revoke "${entry.label}" across all ${entry.hostCount} host(s)?${entry.protected ? ' Protected sessions will be skipped.' : ''}`;
-        if (!window.confirm(promptMsg)) return;
+    lifecycleSection.appendChild(el('div', { class: 'device-lifecycle-grid' }, lifecycleCards));
+    wrap.appendChild(lifecycleSection);
 
-        try {
-          if (includeProtected) {
-            for (const envRow of envs) {
-              for (const sid of envRow.protectedSessionIds || []) {
-                await api(
-                  `/hub/api/v1/protected-sessions/${encodeURIComponent(envRow.envId)}/${encodeURIComponent(sid)}`,
-                  { method: 'DELETE' },
-                );
-              }
-            }
-          }
-
-          const targets = entry.deviceId
-            ? [entry.deviceId]
-            : entry.label
-              ? [entry.label]
-              : entry.sessionIds || [];
-
-          let totalRevoked = 0;
-          let totalQueued = 0;
-          for (const target of targets) {
-            const res = await api(`/hub/api/v1/devices/${encodeURIComponent(target)}/revoke`, {
-              method: 'POST',
-              body: {},
-            });
-            totalRevoked += (res.revokedOnline || []).length;
-            totalQueued += (res.queuedOfflineHosts || []).length;
-          }
-
-          showToast(
-            `Revoked ${totalRevoked} live session(s) for ${entry.label}; queued ${totalQueued} offline host(s).`,
-          );
-          closeDrawer();
-          await loadDevices();
-        } catch (err) {
-          showToast(`Revoke failed: ${err.message}`, true);
-        }
-      },
-    });
-
-    revokeSection.appendChild(el('div', { class: 'form-actions' }, [revokeBtn]));
-    wrap.appendChild(revokeSection);
-
-    openDrawer(`Blast Radius · ${entry.label}`, wrap);
+    openDrawer(`Device · ${entry.label}`, wrap);
   }
 
   async function loadDevices() {
@@ -1559,71 +2647,15 @@
     state.devices = data;
     state.blastRadius = blastData;
 
+    const registeredDevices = Array.isArray(data.devices) ? data.devices : [];
+    const registeredById = new Map(registeredDevices.map((d) => [d.id, d]));
+    const hostLabelById = new Map((data.hosts || []).map((h) => [h.id, h.label]));
+
     const blastDevices = Array.isArray(blastData && blastData.devices) ? blastData.devices : [];
     const blastByDeviceId = new Map();
     for (const b of blastDevices) {
       if (b.deviceId) blastByDeviceId.set(b.deviceId, b);
       blastByDeviceId.set(b.deviceKey, b);
-    }
-
-    const blastWrap = $('blast-radius-wrap');
-    if (blastWrap) {
-      if (blastDevices.length === 0) {
-        blastWrap.replaceChildren(
-          el('p', { class: 'hint', text: 'No devices or active fleet sessions observed yet.' }),
-        );
-      } else {
-        blastWrap.replaceChildren(
-          el('table', { class: 'data-table' }, [
-            el(
-              'thead',
-              {},
-              el('tr', {}, [
-                el('th', { text: 'Device' }),
-                el('th', { text: 'Blast Radius' }),
-                el('th', { text: 'Role' }),
-                el('th', { text: 'Sessions' }),
-                el('th', { text: 'Last Seen' }),
-                el('th', { text: 'Actions' }),
-              ]),
-            ),
-            el(
-              'tbody',
-              {},
-              blastDevices.map((entry) =>
-                el('tr', {}, [
-                  el('td', {}, [
-                    el('button', {
-                      type: 'button',
-                      class: 'blast-device-btn',
-                      text: entry.label,
-                      onclick: () => openDeviceBlastRadiusDrawer(entry),
-                    }),
-                    el('div', {
-                      class: 'hint',
-                      text: entry.deviceId || entry.deviceKey,
-                    }),
-                  ]),
-                  el('td', {}, renderBlastRadiusBadges(entry)),
-                  el('td', {}, el('code', { text: entry.role })),
-                  el('td', { text: String((entry.sessionIds || []).length) }),
-                  el('td', { text: entry.lastSeenAt || '—' }),
-                  el(
-                    'td',
-                    {},
-                    el('button', {
-                      type: 'button',
-                      class: 'btn btn-secondary btn-sm',
-                      text: 'Inspect',
-                      onclick: () => openDeviceBlastRadiusDrawer(entry),
-                    }),
-                  ),
-                ]),
-              ),
-            ),
-          ]),
-        );
-      }
     }
 
     // Populate scalable host picker for onboard form (preserving selection across filter/refresh)
@@ -1636,12 +2668,29 @@
       ...(data.hosts || []).map((h) => el('option', { value: h.id, text: h.label })),
     );
 
-    // Coverage matrix
+    // 1. Registered Devices & Host Coverage Matrix
     const covWrap = $('coverage-matrix-wrap');
     const hosts = data.hosts || [];
     const matrix = data.coverageMatrix || [];
     if (matrix.length === 0) {
-      covWrap.replaceChildren(el('p', { class: 'hint', text: 'No onboarded human devices yet.' }));
+      covWrap.replaceChildren(
+        el('div', { class: 'empty-state' }, [
+          el('div', { class: 'empty-state-title', text: 'No human devices registered yet' }),
+          el('p', {
+            class: 'hint',
+            text: 'Mint 2-minute auto-revoking pairing links to onboard your desktop, phone, or browser.',
+          }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            text: 'Pair New Device',
+            onclick: () => {
+              $('form-onboard').classList.remove('hidden');
+              renderOnboardHostPicker();
+            },
+          }),
+        ]),
+      );
     } else {
       const thead = el('thead', {}, [
         el('tr', {}, [
@@ -1657,6 +2706,13 @@
         {},
         matrix.map((row) => {
           const blastEntry = blastByDeviceId.get(row.deviceId) || null;
+          const regRec = registeredById.get(row.deviceId) || {
+            id: row.deviceId,
+            label: row.deviceLabel,
+            surface: row.surface,
+            default_profile: row.defaultProfile,
+          };
+          const hasSessions = Boolean(blastEntry && (blastEntry.sessionIds || []).length > 0);
           return el('tr', {}, [
             el('td', {}, [
               blastEntry
@@ -1667,7 +2723,10 @@
                     onclick: () => openDeviceBlastRadiusDrawer(blastEntry),
                   })
                 : el('strong', { text: row.deviceLabel }),
-              el('div', { class: 'hint', text: `${row.surface} · ${row.defaultProfile}` }),
+              el('div', { class: 'blast-badges' }, [
+                el('span', { class: 'badge badge-muted', text: row.surface }),
+                el('span', { class: 'badge badge-info', text: row.defaultProfile }),
+              ]),
             ]),
             el(
               'td',
@@ -1676,7 +2735,7 @@
                 ? renderBlastRadiusBadges(blastEntry)
                 : el('span', { class: 'badge badge-muted', text: '0 hosts' }),
             ),
-            el('td', { text: `${row.pairedCount} / ${row.totalEligibleHosts}` }),
+            el('td', { class: 'mono', text: `${row.pairedCount} / ${row.totalEligibleHosts}` }),
             ...hosts.map((h) => {
               const cell = row.cells[h.id] || { status: 'missing' };
               const cls =
@@ -1695,7 +2754,7 @@
                   ? el('button', {
                       type: 'button',
                       class: 'btn btn-secondary btn-sm',
-                      text: 'Blast Radius',
+                      text: 'Inspect',
                       onclick: () => openDeviceBlastRadiusDrawer(blastEntry),
                     })
                   : null,
@@ -1707,11 +2766,19 @@
                       onclick: () => pairMissingHosts(row),
                     })
                   : null,
+                hasSessions
+                  ? el('button', {
+                      type: 'button',
+                      class: 'btn btn-ghost btn-sm',
+                      text: 'Revoke',
+                      onclick: () => panicRevokeDevice(row.deviceId, row.deviceLabel),
+                    })
+                  : null,
                 el('button', {
                   type: 'button',
                   class: 'btn btn-danger btn-sm',
-                  text: 'Panic Revoke',
-                  onclick: () => panicRevokeDevice(row.deviceId, row.deviceLabel),
+                  text: 'Remove',
+                  onclick: () => openRemoveDeviceModal(regRec, blastEntry),
                 }),
               ]),
             ),
@@ -1721,7 +2788,97 @@
       covWrap.replaceChildren(el('table', { class: 'data-table' }, [thead, tbody]));
     }
 
-    // Protected sessions list
+    // 2. Per-Device Blast Radius
+    const blastWrap = $('blast-radius-wrap');
+    if (blastWrap) {
+      if (blastDevices.length === 0) {
+        blastWrap.replaceChildren(
+          el('p', { class: 'hint', text: 'No devices or active fleet sessions observed yet.' }),
+        );
+      } else {
+        blastWrap.replaceChildren(
+          el('table', { class: 'data-table' }, [
+            el(
+              'thead',
+              {},
+              el('tr', {}, [
+                el('th', { text: 'Device' }),
+                el('th', { text: 'Source' }),
+                el('th', { text: 'Blast Radius' }),
+                el('th', { text: 'Role' }),
+                el('th', { text: 'Sessions' }),
+                el('th', { text: 'Last Seen' }),
+                el('th', { text: 'Actions' }),
+              ]),
+            ),
+            el(
+              'tbody',
+              {},
+              blastDevices.map((entry) => {
+                const regRec = entry.deviceId ? registeredById.get(entry.deviceId) || null : null;
+                const hasSessions = (entry.sessionIds || []).length > 0;
+                return el('tr', {}, [
+                  el('td', {}, [
+                    el('button', {
+                      type: 'button',
+                      class: 'blast-device-btn',
+                      text: entry.label,
+                      onclick: () => openDeviceBlastRadiusDrawer(entry),
+                    }),
+                    el('div', {
+                      class: 'hint mono',
+                      text: entry.deviceId || entry.deviceKey,
+                    }),
+                  ]),
+                  el(
+                    'td',
+                    {},
+                    el('span', {
+                      class: regRec ? 'badge badge-ok' : 'badge badge-muted',
+                      text: regRec ? 'registered' : 'observed',
+                    }),
+                  ),
+                  el('td', {}, renderBlastRadiusBadges(entry)),
+                  el('td', {}, el('code', { text: entry.role })),
+                  el('td', { class: 'mono', text: String((entry.sessionIds || []).length) }),
+                  el('td', { class: 'mono', text: formatShortTime(entry.lastSeenAt) }),
+                  el(
+                    'td',
+                    {},
+                    el('div', { class: 'actions' }, [
+                      el('button', {
+                        type: 'button',
+                        class: 'btn btn-secondary btn-sm',
+                        text: 'Inspect',
+                        onclick: () => openDeviceBlastRadiusDrawer(entry),
+                      }),
+                      hasSessions
+                        ? el('button', {
+                            type: 'button',
+                            class: 'btn btn-ghost btn-sm',
+                            text: 'Revoke',
+                            onclick: () => panicRevokeDevice(entry.deviceId || entry.label, entry.label),
+                          })
+                        : null,
+                      regRec
+                        ? el('button', {
+                            type: 'button',
+                            class: 'btn btn-danger btn-sm',
+                            text: 'Remove',
+                            onclick: () => openRemoveDeviceModal(regRec, entry),
+                          })
+                        : null,
+                    ]),
+                  ),
+                ]);
+              }),
+            ),
+          ]),
+        );
+      }
+    }
+
+    // 3. Protected sessions list (with human-readable env label alongside env_id)
     const protWrap = $('protected-list');
     const protRows = data.protectedSessions || [];
     if (protRows.length === 0) {
@@ -1729,13 +2886,26 @@
     } else {
       protWrap.replaceChildren(
         el('table', { class: 'data-table' }, [
-          el('thead', {}, el('tr', {}, [el('th', { text: 'Env ID' }), el('th', { text: 'Session ID' }), el('th', { text: 'Reason' }), el('th', { text: '' })])),
+          el(
+            'thead',
+            {},
+            el('tr', {}, [
+              el('th', { text: 'Environment' }),
+              el('th', { text: 'Session ID' }),
+              el('th', { text: 'Reason' }),
+              el('th', { text: '' }),
+            ]),
+          ),
           el(
             'tbody',
             {},
-            protRows.map((p) =>
-              el('tr', {}, [
-                el('td', {}, el('code', { text: p.env_id })),
+            protRows.map((p) => {
+              const envLabel = hostLabelById.get(p.env_id);
+              return el('tr', {}, [
+                el('td', {}, [
+                  envLabel ? el('strong', { text: `${envLabel} ` }) : null,
+                  el('code', { text: p.env_id }),
+                ]),
                 el('td', {}, el('code', { text: p.session_id })),
                 el('td', { text: p.reason }),
                 el(
@@ -1759,14 +2929,14 @@
                     },
                   }),
                 ),
-              ]),
-            ),
+              ]);
+            }),
           ),
         ]),
       );
     }
 
-    // Live sessions table
+    // 4. Live sessions table (with 1-click Protect button on unprotected non-hub sessions)
     const sessWrap = $('sessions-table-wrap');
     const sessions = data.sessions || [];
     if (sessions.length === 0) {
@@ -1784,25 +2954,59 @@
               el('th', { text: 'Session ID' }),
               el('th', { text: 'Method' }),
               el('th', { text: 'Expires' }),
+              el('th', { text: 'Actions' }),
             ]),
           ),
           el(
             'tbody',
             {},
-            sessions.map((s) =>
-              el('tr', {}, [
+            sessions.map((s) => {
+              const canProtect = s.classification !== 'hub' && s.classification !== 'protected';
+              return el('tr', {}, [
                 el('td', { text: s.envLabel }),
                 el('td', {}, el('span', { class: 'badge badge-info', text: s.classification })),
                 el('td', { text: s.clientLabel || s.protectedReason || '—' }),
                 el('td', {}, el('code', { text: s.sessionId })),
                 el('td', { text: s.method || '—' }),
-                el('td', { text: formatDaysLeft(s.expiresAt) }),
-              ]),
-            ),
+                el('td', { class: 'mono', text: formatDaysLeft(s.expiresAt) }),
+                el(
+                  'td',
+                  {},
+                  canProtect
+                    ? el('button', {
+                        type: 'button',
+                        class: 'btn btn-secondary btn-sm',
+                        text: 'Protect',
+                        onclick: async () => {
+                          try {
+                            await api('/hub/api/v1/protected-sessions', {
+                              method: 'POST',
+                              body: {
+                                envId: s.envId,
+                                sessionId: s.sessionId,
+                                reason: s.clientLabel || `Protected ${s.classification} session`,
+                              },
+                            });
+                            showToast(`Protected session ${s.sessionId} on ${s.envLabel}.`);
+                            await loadDevices();
+                          } catch (err) {
+                            showToast(err.message, true);
+                          }
+                        },
+                      })
+                    : el('span', {
+                        class: 'badge badge-muted',
+                        text: s.classification === 'hub' ? 'hub' : 'protected',
+                      }),
+                ),
+              ]);
+            }),
           ),
         ]),
       );
     }
+
+    updateNavBadges();
   }
 
   function renderMintedLinks(res) {
@@ -1959,22 +3163,25 @@
     }
   }
 
-  async function panicRevokeDevice(deviceId, label) {
-    if (!confirm(`Panic Revoke "${label}" across ALL hosts (online immediately + offline queued)?`)) {
-      return;
-    }
-    try {
-      const res = await api(`/hub/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
-        method: 'POST',
-        body: {},
-      });
-      showToast(
-        `Panic Revoke complete: ${res.revokedOnline.length} revoked online, ${res.queuedOfflineHosts.length} offline queued.`,
-      );
-      await loadDevices();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+  function panicRevokeDevice(deviceId, label) {
+    openConfirmModal({
+      title: `Revoke Device · ${label}`,
+      confirmLabel: 'Revoke Everywhere',
+      confirmClass: 'btn btn-danger-solid',
+      bodyNode: el('p', {
+        text: `Panic Revoke "${label}" across all fleet hosts? Online sessions are killed immediately and offline hosts are queued. The device record remains registered for future re-pairing.`,
+      }),
+      onConfirm: async () => {
+        const res = await api(`/hub/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
+          method: 'POST',
+          body: {},
+        });
+        showToast(
+          `Panic Revoke complete: ${res.revokedOnline.length} revoked online, ${res.queuedOfflineHosts.length} offline queued.`,
+        );
+        await loadDevices();
+      },
+    });
   }
 
   async function openLockdownDrawer() {
@@ -2004,7 +3211,7 @@
         el('div', { class: 'form-actions' }, [
           el('button', {
             type: 'button',
-            class: 'btn btn-danger',
+            class: 'btn btn-danger-solid',
             text: 'Execute Safe Lockdown',
             onclick: async () => {
               try {
@@ -2089,7 +3296,6 @@
       return haystack.includes(query);
     });
 
-    // Sort eligible hosts first, then alphabetically by label
     visibleHosts.sort((a, b) => {
       const aElig = isOnboardHostEligible(a) ? 0 : 1;
       const bElig = isOnboardHostEligible(b) ? 0 : 1;
@@ -2199,6 +3405,7 @@
     renderOnboardHostPicker();
   }
 
+  // ---- TAB 5: WORKERS & POOLS ----
   function renderRecipeProviderCheckboxes() {
     const grid = $('recipe-providers-grid');
     if (!grid) return;
@@ -2237,76 +3444,95 @@
     });
   }
 
+  function openPoolScaleDrawer(pool) {
+    const minInput = el('input', {
+      type: 'number',
+      min: '0',
+      max: '64',
+      value: String(pool.minIdle ?? 0),
+      required: 'true',
+    });
+    const maxInput = el('input', {
+      type: 'number',
+      min: '0',
+      max: '64',
+      value: String(pool.maxTotal ?? 4),
+      required: 'true',
+    });
+    const enabledChk = el('input', { type: 'checkbox' });
+    enabledChk.checked = Boolean(pool.enabled);
+
+    const form = el(
+      'form',
+      {
+        onsubmit: async (ev) => {
+          ev.preventDefault();
+          const minIdle = Number.parseInt(minInput.value, 10);
+          const maxTotal = Number.parseInt(maxInput.value, 10);
+          if (!Number.isFinite(minIdle) || !Number.isFinite(maxTotal) || minIdle > maxTotal) {
+            showToast('minIdle must be <= maxTotal (0..64).', true);
+            return;
+          }
+          try {
+            await api(`/hub/api/v1/pools/${encodeURIComponent(pool.id)}`, {
+              method: 'PATCH',
+              body: {
+                minIdle,
+                maxTotal,
+                enabled: enabledChk.checked,
+              },
+            });
+            showToast(`Updated pool "${pool.name}".`);
+            closeDrawer();
+            await loadWorkers();
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        },
+      },
+      [
+        el('div', { class: 'kv-list' }, [
+          el('span', { class: 'kv-key', text: 'Pool ID' }),
+          el('code', { text: pool.id }),
+          el('span', { class: 'kv-key', text: 'Recipe' }),
+          el('span', { text: (pool.recipe && pool.recipe.name) || pool.recipeId }),
+          el('span', { class: 'kv-key', text: 'Observed' }),
+          el('span', { class: 'mono', text: `${pool.observedRunning} running · ${pool.observedIdle} idle` }),
+          el('span', { class: 'kv-key', text: 'Scale Intent' }),
+          renderScaleIntentBadge(pool.scaleIntent),
+        ]),
+        el('div', { class: 'form-grid' }, [
+          el('label', {}, [el('span', { text: 'Min Idle (0–64)' }), minInput]),
+          el('label', {}, [el('span', { text: 'Max Total (0–64)' }), maxInput]),
+        ]),
+        el('label', { class: 'checkbox-item' }, [enabledChk, el('span', { text: 'Pool enabled' })]),
+        el('div', { class: 'form-actions' }, [
+          el('button', { type: 'submit', class: 'btn btn-primary', text: 'Save Pool Bounds' }),
+          el('button', { type: 'button', class: 'btn btn-ghost', text: 'Cancel', onclick: closeDrawer }),
+        ]),
+      ],
+    );
+
+    openDrawer(`Scale Pool · ${pool.name}`, form);
+  }
+
   async function loadWorkers() {
-    const [data, recipesRes, poolsRes] = await Promise.all([
+    const [data, recipesRes, poolsRes, envsRes] = await Promise.all([
       api('/hub/api/v1/workers/tokens'),
       api('/hub/api/v1/recipes').catch(() => ({ recipes: [] })),
       api('/hub/api/v1/pools').catch(() => ({ pools: [] })),
+      api('/hub/api/v1/environments').catch(() => ({ environments: [] })),
     ]);
     state.workers = data;
     state.recipes = recipesRes.recipes || [];
     state.pools = poolsRes.pools || [];
-
-    const tokWrap = $('worker-tokens-wrap');
-    const tokens = data.tokens || [];
-    if (tokens.length === 0) {
-      tokWrap.replaceChildren(el('p', { class: 'hint', text: 'No worker join tokens minted yet.' }));
-    } else {
-      tokWrap.replaceChildren(
-        el('table', { class: 'data-table' }, [
-          el(
-            'thead',
-            {},
-            el('tr', {}, [
-              el('th', { text: 'ID' }),
-              el('th', { text: 'Tag / Tier' }),
-              el('th', { text: 'Lifecycle' }),
-              el('th', { text: 'Inbound / Outbound' }),
-              el('th', { text: 'Uses' }),
-              el('th', { text: 'Expires' }),
-              el('th', { text: '' }),
-            ]),
-          ),
-          el(
-            'tbody',
-            {},
-            tokens.map((t) =>
-              el('tr', {}, [
-                el('td', {}, el('code', { text: t.id.slice(0, 8) })),
-                el('td', { text: `${t.allowedTag} · ${t.trustTier}` }),
-                el('td', { text: `${t.lifecycle} (reap ${t.reapAfterMinutes}m)` }),
-                el('td', { text: `core:${t.inboundFromCore} ws:${t.inboundFromWs} out:${t.outboundAccess}` }),
-                el('td', { text: `${t.usesCount} / ${t.maxUses}` }),
-                el('td', { text: t.revokedAt ? 'revoked' : t.expiresAt }),
-                el(
-                  'td',
-                  {},
-                  t.active
-                    ? el('button', {
-                        type: 'button',
-                        class: 'btn btn-danger btn-sm',
-                        text: 'Revoke',
-                        onclick: async () => {
-                          try {
-                            await api(`/hub/api/v1/workers/tokens/${encodeURIComponent(t.id)}`, {
-                              method: 'DELETE',
-                            });
-                            showToast('Revoked worker join token.');
-                            await loadWorkers();
-                          } catch (err) {
-                            showToast(err.message, true);
-                          }
-                        },
-                      })
-                    : el('span', { class: 'badge badge-muted', text: 'inactive' }),
-                ),
-              ]),
-            ),
-          ),
-        ]),
-      );
+    if (Array.isArray(envsRes.environments) && envsRes.environments.length > 0) {
+      state.environments = envsRes.environments;
     }
 
+    const envById = new Map((state.environments || []).map((e) => [e.id, e]));
+
+    // 1. Joined Workers (clickable to open Env drawer!)
     const wrkWrap = $('workers-list-wrap');
     const workers = data.workers || [];
     if (workers.length === 0) {
@@ -2329,20 +3555,139 @@
             'tbody',
             {},
             workers.map((w) =>
-              el('tr', {}, [
-                el('td', { text: w.label }),
-                el('td', { text: `${w.lifecycle} (reap ${w.reapAfterMinutes ?? 15}m)` }),
-                el('td', {}, statusBadge(w.status, w.online)),
-                el('td', {}, el('code', { text: w.primaryUrl })),
-                el('td', {}, el('code', { text: w.tailscaleStableId || '—' })),
-              ]),
+              el(
+                'tr',
+                {
+                  class: 'row-clickable',
+                  onclick: async () => {
+                    const cached = envById.get(w.id);
+                    if (cached) {
+                      openEnvDrawer(cached);
+                      return;
+                    }
+                    try {
+                      const res = await api(`/hub/api/v1/environments/${encodeURIComponent(w.id)}`);
+                      if (res && res.environment) openEnvDrawer(res.environment);
+                    } catch (err) {
+                      showToast(err.message, true);
+                    }
+                  },
+                },
+                [
+                  el('td', {}, el('strong', { text: w.label })),
+                  el('td', { text: `${w.lifecycle} (reap ${w.reapAfterMinutes ?? 15}m)` }),
+                  el('td', {}, statusBadge(w.status, w.online)),
+                  el('td', {}, el('code', { text: w.primaryUrl })),
+                  el('td', {}, el('code', { text: w.tailscaleStableId || '—' })),
+                ],
+              ),
             ),
           ),
         ]),
       );
     }
 
-    // Workspace Recipes table & pool recipe selector
+    // 2. Declarative Worker Pools table (with Scale / Edit drawer)
+    const poolsWrap = $('pools-table-wrap');
+    if (poolsWrap) {
+      if (state.pools.length === 0) {
+        poolsWrap.replaceChildren(el('p', { class: 'hint', text: 'No worker pools configured yet.' }));
+      } else {
+        poolsWrap.replaceChildren(
+          el('table', { class: 'data-table' }, [
+            el(
+              'thead',
+              {},
+              el('tr', {}, [
+                el('th', { text: 'Pool' }),
+                el('th', { text: 'Recipe' }),
+                el('th', { text: 'Bounds' }),
+                el('th', { text: 'Observed' }),
+                el('th', { text: 'Scale Intent' }),
+                el('th', { text: 'Last Heartbeat' }),
+                el('th', { text: 'Actions' }),
+              ]),
+            ),
+            el(
+              'tbody',
+              {},
+              state.pools.map((p) =>
+                el('tr', {}, [
+                  el('td', {}, [
+                    el('strong', { text: p.name }),
+                    el('div', {}, [
+                      el('span', {
+                        class: p.enabled ? 'badge badge-ok' : 'badge badge-muted',
+                        text: p.enabled ? 'enabled' : 'disabled',
+                      }),
+                    ]),
+                  ]),
+                  el('td', { text: (p.recipe && p.recipe.name) || p.recipeId }),
+                  el('td', { class: 'mono', text: `minIdle ${p.minIdle} / max ${p.maxTotal}` }),
+                  el('td', { class: 'mono', text: `${p.observedRunning} running · ${p.observedIdle} idle` }),
+                  el('td', {}, renderScaleIntentBadge(p.scaleIntent)),
+                  el('td', {}, [
+                    el('code', { text: formatShortTime(p.lastAgentHeartbeatAt) || 'never' }),
+                    p.lastAgentNode ? el('div', { class: 'hint', text: p.lastAgentNode }) : null,
+                  ]),
+                  el(
+                    'td',
+                    {},
+                    el('div', { class: 'actions' }, [
+                      el('button', {
+                        type: 'button',
+                        class: 'btn btn-secondary btn-sm',
+                        text: 'Scale / Edit',
+                        onclick: () => openPoolScaleDrawer(p),
+                      }),
+                      el('button', {
+                        type: 'button',
+                        class: 'btn btn-ghost btn-sm',
+                        text: p.enabled ? 'Disable' : 'Enable',
+                        onclick: async () => {
+                          try {
+                            await api(`/hub/api/v1/pools/${encodeURIComponent(p.id)}`, {
+                              method: 'PATCH',
+                              body: { enabled: !p.enabled },
+                            });
+                            showToast(`${p.enabled ? 'Disabled' : 'Enabled'} pool "${p.name}".`);
+                            await loadWorkers();
+                          } catch (err) {
+                            showToast(err.message, true);
+                          }
+                        },
+                      }),
+                      el('button', {
+                        type: 'button',
+                        class: 'btn btn-danger btn-sm',
+                        text: 'Delete',
+                        onclick: () => {
+                          openConfirmModal({
+                            title: `Delete Pool · ${p.name}`,
+                            confirmLabel: 'Delete Pool',
+                            confirmClass: 'btn btn-danger-solid',
+                            bodyNode: el('p', { text: `Delete declarative worker pool "${p.name}"?` }),
+                            onConfirm: async () => {
+                              await api(`/hub/api/v1/pools/${encodeURIComponent(p.id)}`, {
+                                method: 'DELETE',
+                              });
+                              showToast(`Deleted pool "${p.name}".`);
+                              await loadWorkers();
+                            },
+                          });
+                        },
+                      }),
+                    ]),
+                  ),
+                ]),
+              ),
+            ),
+          ]),
+        );
+      }
+    }
+
+    // 3. Workspace Recipes table & pool recipe selector
     const recipeSelect = $('pool-recipe-id');
     if (recipeSelect) {
       const prevVal = recipeSelect.value;
@@ -2390,8 +3735,8 @@
                   ]),
                   el('td', { text: `${r.trustTier} · ${r.ephemeral ? 'ephemeral' : 'persistent'}` }),
                   el('td', {}, el('code', { text: (r.providers || []).join(', ') || '—' })),
-                  el('td', { text: String((r.repos || []).length) }),
-                  el('td', { text: `${r.ttlSeconds}s` }),
+                  el('td', { class: 'mono', text: String((r.repos || []).length) }),
+                  el('td', { class: 'mono', text: `${r.ttlSeconds}s` }),
                   el(
                     'td',
                     {},
@@ -2399,17 +3744,20 @@
                       type: 'button',
                       class: 'btn btn-danger btn-sm',
                       text: 'Delete',
-                      onclick: async () => {
-                        if (!confirm(`Delete workspace recipe "${r.name}"?`)) return;
-                        try {
-                          await api(`/hub/api/v1/recipes/${encodeURIComponent(r.id)}`, {
-                            method: 'DELETE',
-                          });
-                          showToast(`Deleted recipe "${r.name}".`);
-                          await loadWorkers();
-                        } catch (err) {
-                          showToast(err.message, true);
-                        }
+                      onclick: () => {
+                        openConfirmModal({
+                          title: `Delete Recipe · ${r.name}`,
+                          confirmLabel: 'Delete Recipe',
+                          confirmClass: 'btn btn-danger-solid',
+                          bodyNode: el('p', { text: `Delete workspace recipe "${r.name}"?` }),
+                          onConfirm: async () => {
+                            await api(`/hub/api/v1/recipes/${encodeURIComponent(r.id)}`, {
+                              method: 'DELETE',
+                            });
+                            showToast(`Deleted recipe "${r.name}".`);
+                            await loadWorkers();
+                          },
+                        });
                       },
                     }),
                   ),
@@ -2421,101 +3769,74 @@
       }
     }
 
-    // Declarative Worker Pools table
-    const poolsWrap = $('pools-table-wrap');
-    if (poolsWrap) {
-      if (state.pools.length === 0) {
-        poolsWrap.replaceChildren(el('p', { class: 'hint', text: 'No worker pools configured yet.' }));
-      } else {
-        poolsWrap.replaceChildren(
-          el('table', { class: 'data-table' }, [
-            el(
-              'thead',
-              {},
+    // 4. Active Worker Join Tokens
+    const tokWrap = $('worker-tokens-wrap');
+    const tokens = data.tokens || [];
+    if (tokens.length === 0) {
+      tokWrap.replaceChildren(el('p', { class: 'hint', text: 'No worker join tokens minted yet.' }));
+    } else {
+      tokWrap.replaceChildren(
+        el('table', { class: 'data-table' }, [
+          el(
+            'thead',
+            {},
+            el('tr', {}, [
+              el('th', { text: 'ID' }),
+              el('th', { text: 'Tag / Tier' }),
+              el('th', { text: 'Lifecycle' }),
+              el('th', { text: 'Inbound / Outbound' }),
+              el('th', { text: 'Uses' }),
+              el('th', { text: 'Expires' }),
+              el('th', { text: '' }),
+            ]),
+          ),
+          el(
+            'tbody',
+            {},
+            tokens.map((t) =>
               el('tr', {}, [
-                el('th', { text: 'Pool' }),
-                el('th', { text: 'Recipe' }),
-                el('th', { text: 'Bounds' }),
-                el('th', { text: 'Observed' }),
-                el('th', { text: 'Scale Intent' }),
-                el('th', { text: 'Last Heartbeat' }),
-                el('th', { text: 'Actions' }),
-              ]),
-            ),
-            el(
-              'tbody',
-              {},
-              state.pools.map((p) =>
-                el('tr', {}, [
-                  el('td', {}, [
-                    el('strong', { text: p.name }),
-                    el('div', {}, [
-                      el('span', {
-                        class: p.enabled ? 'badge badge-ok' : 'badge badge-muted',
-                        text: p.enabled ? 'enabled' : 'disabled',
-                      }),
-                    ]),
-                  ]),
-                  el('td', { text: (p.recipe && p.recipe.name) || p.recipeId }),
-                  el('td', { text: `minIdle ${p.minIdle} / max ${p.maxTotal}` }),
-                  el('td', { text: `${p.observedRunning} running · ${p.observedIdle} idle` }),
-                  el('td', {}, renderScaleIntentBadge(p.scaleIntent)),
-                  el('td', {}, [
-                    el('code', { text: p.lastAgentHeartbeatAt || 'never' }),
-                    p.lastAgentNode ? el('div', { class: 'hint', text: p.lastAgentNode }) : null,
-                  ]),
-                  el(
-                    'td',
-                    {},
-                    el('div', { class: 'actions' }, [
-                      el('button', {
-                        type: 'button',
-                        class: 'btn btn-secondary btn-sm',
-                        text: p.enabled ? 'Disable' : 'Enable',
-                        onclick: async () => {
-                          try {
-                            await api(`/hub/api/v1/pools/${encodeURIComponent(p.id)}`, {
-                              method: 'PATCH',
-                              body: { enabled: !p.enabled },
-                            });
-                            showToast(`${p.enabled ? 'Disabled' : 'Enabled'} pool "${p.name}".`);
-                            await loadWorkers();
-                          } catch (err) {
-                            showToast(err.message, true);
-                          }
-                        },
-                      }),
-                      el('button', {
+                el('td', {}, el('code', { text: t.id.slice(0, 8) })),
+                el('td', { text: `${t.allowedTag} · ${t.trustTier}` }),
+                el('td', { text: `${t.lifecycle} (reap ${t.reapAfterMinutes}m)` }),
+                el('td', { class: 'mono', text: `core:${t.inboundFromCore} ws:${t.inboundFromWs} out:${t.outboundAccess}` }),
+                el('td', { class: 'mono', text: `${t.usesCount} / ${t.maxUses}` }),
+                el('td', { class: 'mono', text: t.revokedAt ? 'revoked' : formatShortTime(t.expiresAt) }),
+                el(
+                  'td',
+                  {},
+                  t.active
+                    ? el('button', {
                         type: 'button',
                         class: 'btn btn-danger btn-sm',
-                        text: 'Delete',
+                        text: 'Revoke',
                         onclick: async () => {
-                          if (!confirm(`Delete worker pool "${p.name}"?`)) return;
                           try {
-                            await api(`/hub/api/v1/pools/${encodeURIComponent(p.id)}`, {
+                            await api(`/hub/api/v1/workers/tokens/${encodeURIComponent(t.id)}`, {
                               method: 'DELETE',
                             });
-                            showToast(`Deleted pool "${p.name}".`);
+                            showToast('Revoked worker join token.');
                             await loadWorkers();
                           } catch (err) {
                             showToast(err.message, true);
                           }
                         },
-                      }),
-                    ]),
-                  ),
-                ]),
-              ),
+                      })
+                    : el('span', { class: 'badge badge-muted', text: 'inactive' }),
+                ),
+              ]),
             ),
-          ]),
-        );
-      }
+          ),
+        ]),
+      );
     }
+
+    updateNavBadges();
   }
 
+  // ---- TAB 8: AUDIT LOG (Filter + Load Older + SSE) ----
   function buildAuditRow(row) {
     return el('tr', {}, [
-      el('td', { text: row.ts }),
+      el('td', { class: 'mono', text: formatShortTime(row.ts) }),
       el('td', { text: row.actor }),
       el('td', {}, el('code', { text: row.action })),
       el('td', {}, el('code', { text: row.target || '—' })),
@@ -2529,6 +3850,44 @@
       ),
       el('td', {}, el('code', { text: row.detail_json })),
     ]);
+  }
+
+  function renderAuditTable() {
+    const tbody = $('audit-tbody');
+    const countPill = $('audit-count-pill');
+    const loadOlderBtn = $('btn-audit-load-older');
+    if (!tbody) return;
+
+    const query = (state.auditFilter || '').trim().toLowerCase();
+    const outcomeFilter = state.auditOutcomeFilter || 'all';
+    const filtered = (state.audit || []).filter((row) => {
+      if (outcomeFilter !== 'all' && row.outcome !== outcomeFilter) return false;
+      if (!query) return true;
+      const hay = `${row.action || ''} ${row.actor || ''} ${row.target || ''} ${row.detail_json || ''}`.toLowerCase();
+      return hay.includes(query);
+    });
+
+    if (countPill) {
+      countPill.textContent =
+        filtered.length === state.audit.length
+          ? `${state.audit.length} entries`
+          : `${filtered.length} / ${state.audit.length} entries`;
+    }
+
+    if (loadOlderBtn) {
+      loadOlderBtn.classList.toggle('hidden', !state.auditHasMore || state.audit.length === 0);
+    }
+
+    if (filtered.length === 0) {
+      tbody.replaceChildren(
+        el('tr', {}, [
+          el('td', { colspan: '6', class: 'hint', text: 'No audit entries match the current filter.' }),
+        ]),
+      );
+      return;
+    }
+
+    tbody.replaceChildren(...filtered.map((row) => buildAuditRow(row)));
   }
 
   function updateAuditLiveButton() {
@@ -2574,14 +3933,8 @@
         if (!row || typeof row !== 'object') return;
         if (state.audit.some((existing) => existing.id === row.id)) return;
         state.audit.unshift(row);
-        if (state.audit.length > 200) state.audit.length = 200;
-        const tbody = $('audit-tbody');
-        if (tbody) {
-          tbody.prepend(buildAuditRow(row));
-          while (tbody.children.length > 200) {
-            tbody.removeChild(tbody.lastChild);
-          }
-        }
+        if (state.audit.length > 500) state.audit.length = 500;
+        renderAuditTable();
       } catch {
         // ignore malformed SSE event
       }
@@ -2597,12 +3950,51 @@
 
   async function loadAudit() {
     const data = await api('/hub/api/v1/audit?limit=100');
-    state.audit = data.entries || [];
-    const tbody = $('audit-tbody');
-    tbody.replaceChildren(...state.audit.map((row) => buildAuditRow(row)));
+    const entries = data.entries || [];
+    state.audit = entries;
+    state.auditHasMore = entries.length >= 100;
+    renderAuditTable();
   }
 
-  // ---- Agent Tokens Tab ----
+  async function loadOlderAudit() {
+    if (state.audit.length === 0) return;
+    const oldestId = state.audit.reduce(
+      (min, r) => Math.min(min, Number(r.id) || min),
+      Number(state.audit[state.audit.length - 1].id) || 0,
+    );
+    if (!oldestId || oldestId <= 1) {
+      state.auditHasMore = false;
+      renderAuditTable();
+      return;
+    }
+    const btn = $('btn-audit-load-older');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Loading…';
+    }
+    try {
+      const data = await api(`/hub/api/v1/audit?limit=100&beforeId=${encodeURIComponent(String(oldestId))}`);
+      const older = data.entries || [];
+      const seen = new Set(state.audit.map((r) => r.id));
+      for (const row of older) {
+        if (!seen.has(row.id)) {
+          state.audit.push(row);
+          seen.add(row.id);
+        }
+      }
+      state.auditHasMore = older.length >= 100;
+      renderAuditTable();
+    } catch (err) {
+      showToast(`Failed to load older audit events: ${err.message}`, true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Load Older';
+      }
+    }
+  }
+
+  // ---- TAB 6: AGENT TOKENS ----
   function clearTokenReveal() {
     const banner = $('token-reveal-banner');
     if (!banner) return;
@@ -2701,23 +4093,38 @@
 
   async function loadTokens() {
     const wrap = $('tokens-table-wrap');
+    const form = $('form-agent-token');
     try {
       const data = await api('/hub/api/v1/tokens');
       state.tokens = data.tokens || [];
+      state.tokensLoaded = true;
     } catch (err) {
       if (err.status === 401 || err.status === 403) {
+        state.tokensLoaded = false;
         wrap.replaceChildren(
-          el('p', {
-            class: 'hint',
-            text: 'Unlock with your WebAuthn passkey to view and manage scoped agent API tokens.',
-          }),
+          el('div', { class: 'empty-state' }, [
+            el('div', { class: 'empty-state-title', text: 'Owner passkey unlock required' }),
+            el('p', {
+              class: 'hint',
+              text: 'Unlock with your WebAuthn passkey to view, mint, and revoke scoped agent API tokens.',
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-primary btn-sm',
+              text: 'Unlock with Passkey',
+              onclick: () => void unlockWithPasskey(),
+            }),
+          ]),
         );
         return;
       }
       throw err;
     }
 
+    updateNavBadges();
+
     if (state.tokens.length === 0) {
+      if (form) form.classList.remove('hidden');
       wrap.replaceChildren(el('p', { class: 'hint', text: 'No agent API tokens minted yet.' }));
       return;
     }
@@ -2748,7 +4155,7 @@
                 ? el('span', { class: 'badge badge-ok', text: 'active' })
                 : el('span', { class: 'badge badge-warn', text: 'expired' });
             const lastUsedText = tok.lastUsedAt
-              ? `${tok.lastUsedAt}${tok.lastUsedIp ? ` (${tok.lastUsedIp})` : ''}`
+              ? `${formatShortTime(tok.lastUsedAt)}${tok.lastUsedIp ? ` (${tok.lastUsedIp})` : ''}`
               : 'never';
             const revokeBtn = tok.revokedAt
               ? el('span', { class: 'badge badge-muted', text: 'revoked' })
@@ -2756,22 +4163,30 @@
                   type: 'button',
                   class: 'btn btn-danger btn-sm',
                   text: 'Revoke',
-                  onclick: async () => {
-                    try {
-                      await api(`/hub/api/v1/tokens/${encodeURIComponent(tok.id)}`, {
-                        method: 'DELETE',
-                        body: {},
-                      });
-                      showToast(`Revoked agent token ${tok.label}.`);
-                      await loadTokens();
-                    } catch (err) {
-                      showToast(err.message, true);
-                    }
+                  onclick: () => {
+                    openConfirmModal({
+                      title: `Revoke Agent Token · ${tok.label}`,
+                      confirmLabel: 'Revoke Token',
+                      confirmClass: 'btn btn-danger-solid',
+                      bodyNode: el('div', {}, [
+                        el('p', {
+                          text: `Immediately revoke agent token "${tok.label}" bound to ${tok.bindingType}=${tok.bindingValue}? Any CLI or MCP client using this token will lose access immediately.`,
+                        }),
+                      ]),
+                      onConfirm: async () => {
+                        await api(`/hub/api/v1/tokens/${encodeURIComponent(tok.id)}`, {
+                          method: 'DELETE',
+                          body: {},
+                        });
+                        showToast(`Revoked agent token ${tok.label}.`);
+                        await loadTokens();
+                      },
+                    });
                   },
                 });
             return el('tr', {}, [
               el('td', {}, el('code', { text: `t3h_${tok.id}…` })),
-              el('td', { text: tok.label }),
+              el('td', {}, el('strong', { text: tok.label })),
               el('td', {}, el('code', { text: `${tok.bindingType}=${tok.bindingValue}` })),
               el(
                 'td',
@@ -2789,8 +4204,8 @@
                   ),
                 ),
               ),
-              el('td', { text: lastUsedText }),
-              el('td', { text: tok.expiresAt || 'never' }),
+              el('td', { class: 'mono', text: lastUsedText }),
+              el('td', { class: 'mono', text: tok.expiresAt ? formatShortTime(tok.expiresAt) : 'never' }),
               el('td', {}, statusNode),
               el('td', {}, revokeBtn),
             ]);
@@ -2800,7 +4215,7 @@
     );
   }
 
-  // ---- Doctor & Encrypted Backup Tab ----
+  // ---- TAB 7: DOCTOR & DR ----
   function doctorStatusBadge(status) {
     if (status === 'pass') return el('span', { class: 'badge badge-ok', text: 'PASS' });
     if (status === 'warn') return el('span', { class: 'badge badge-warn', text: 'WARN' });
@@ -2850,9 +4265,15 @@
         ]),
         el('div', { class: 'stat-card' }, [
           el('div', { class: 'stat-label', text: 'Generated (UTC)' }),
-          el('div', { class: 'stat-value doctor-ts', text: String(report.generatedAt || '—') }),
+          el('div', { class: 'stat-value doctor-ts', text: formatShortTime(report.generatedAt) }),
         ]),
       );
+    }
+
+    const passkeySummary = $('doctor-passkey-summary');
+    const passkeyCheck = (report.checks || []).find((c) => c.id === 'auth.passkeys');
+    if (passkeySummary && passkeyCheck) {
+      passkeySummary.textContent = `${passkeyCheck.summary} — ${passkeyCheck.detail}`;
     }
 
     const wrap = $('doctor-checks-wrap');
@@ -2996,6 +4417,7 @@
     state.doctor = report;
     renderDoctorReport(report);
     renderAllOnboardingWizards();
+    updateNavBadges();
   }
 
   function triggerJsonFileDownload(filename, jsonText) {
@@ -3020,10 +4442,18 @@
       stopAuditLive();
     }
     state.activeTab = tabName;
+
+    const meta = SECTION_META[tabName] || SECTION_META.overview;
+    const topTitle = $('topbar-section-title');
+    const topSub = $('topbar-section-subtitle');
+    if (topTitle) topTitle.textContent = meta.title;
+    if (topSub) topSub.textContent = meta.subtitle;
+
     for (const btn of document.querySelectorAll('.tab')) {
       const isMatch = btn.getAttribute('data-tab') === tabName;
       btn.classList.toggle('active', isMatch);
       btn.setAttribute('aria-selected', String(isMatch));
+      btn.setAttribute('tabindex', isMatch ? '0' : '-1');
     }
     for (const panel of document.querySelectorAll('.panel')) {
       panel.classList.toggle('active', panel.id === `panel-${tabName}`);
@@ -3058,10 +4488,62 @@
 
   // ---- Event Wiring ----
   function wireEvents() {
-    for (const btn of document.querySelectorAll('.tab')) {
+    const tabButtons = [...document.querySelectorAll('.tab')];
+    for (const btn of tabButtons) {
       btn.addEventListener('click', () => void switchTab(btn.getAttribute('data-tab')));
+      btn.addEventListener('keydown', (ev) => {
+        const idx = tabButtons.indexOf(btn);
+        if (idx < 0) return;
+        let nextIdx = -1;
+        if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') {
+          nextIdx = (idx + 1) % tabButtons.length;
+        } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') {
+          nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+        } else if (ev.key === 'Home') {
+          nextIdx = 0;
+        } else if (ev.key === 'End') {
+          nextIdx = tabButtons.length - 1;
+        }
+        if (nextIdx >= 0) {
+          ev.preventDefault();
+          const target = tabButtons[nextIdx];
+          target.focus();
+          void switchTab(target.getAttribute('data-tab'));
+        }
+      });
     }
 
+    for (const themeBtn of document.querySelectorAll('.theme-btn')) {
+      themeBtn.addEventListener('click', () => {
+        applyTheme(themeBtn.getAttribute('data-theme-choice'));
+      });
+    }
+
+    // Global Escape handler for modals and drawer
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Escape') return;
+      if (!$('confirm-modal').classList.contains('hidden')) {
+        closeConfirmModal();
+      } else if (!$('add-passkey-modal').classList.contains('hidden')) {
+        $('add-passkey-modal').classList.add('hidden');
+      } else if (!$('bootstrap-modal').classList.contains('hidden')) {
+        $('bootstrap-modal').classList.add('hidden');
+      } else if (!$('drawer').classList.contains('hidden')) {
+        closeDrawer();
+      }
+    });
+
+    // Confirmation modal buttons
+    $('btn-confirm-accept').addEventListener('click', () => {
+      if (typeof state.confirmHandler === 'function') void state.confirmHandler();
+    });
+    $('btn-confirm-cancel').addEventListener('click', closeConfirmModal);
+    $('btn-confirm-close').addEventListener('click', closeConfirmModal);
+    $('confirm-modal').addEventListener('click', (ev) => {
+      if (ev.target === $('confirm-modal')) closeConfirmModal();
+    });
+
+    // Auth controls
     $('btn-unlock').addEventListener('click', () => void unlockWithPasskey());
     $('btn-bootstrap-passkey').addEventListener('click', () => {
       $('bootstrap-modal').classList.remove('hidden');
@@ -3090,19 +4572,53 @@
       }
     });
 
+    // Backup passkey modal
+    const btnAddBackup = $('btn-add-backup-passkey');
+    if (btnAddBackup) {
+      btnAddBackup.addEventListener('click', () => {
+        if (!state.auth.authenticated) {
+          showToast('Unlock with your current passkey first to add a backup passkey.', true);
+          return;
+        }
+        $('add-passkey-label-input').value = '';
+        $('add-passkey-modal').classList.remove('hidden');
+        $('add-passkey-label-input').focus();
+      });
+    }
+    $('btn-add-passkey-cancel').addEventListener('click', () => {
+      $('add-passkey-modal').classList.add('hidden');
+    });
+    $('add-passkey-modal').addEventListener('click', (ev) => {
+      if (ev.target === $('add-passkey-modal')) $('add-passkey-modal').classList.add('hidden');
+    });
+    $('form-add-passkey').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const label = $('add-passkey-label-input').value.trim() || 'Backup Passkey';
+      try {
+        await registerBackupPasskey(label);
+      } catch (err) {
+        showToast(`Backup passkey registration failed: ${err.message}`, true);
+      }
+    });
+
+    // Drawer
     $('btn-drawer-close').addEventListener('click', closeDrawer);
     $('drawer-backdrop').addEventListener('click', closeDrawer);
 
-    // Quick Overview Actions
+    // Quick Overview Actions & Snapshot shortcuts
     $('btn-quick-onboard').addEventListener('click', async () => {
       await switchTab('devices');
       $('form-onboard').classList.remove('hidden');
+      renderOnboardHostPicker();
     });
     $('btn-quick-enroll').addEventListener('click', async () => {
       await switchTab('environments');
       $('form-enroll').classList.remove('hidden');
     });
-    $('btn-quick-worker').addEventListener('click', () => void switchTab('workers'));
+    $('btn-quick-worker').addEventListener('click', async () => {
+      await switchTab('workers');
+      $('form-worker-token').classList.remove('hidden');
+    });
     $('btn-quick-reconcile').addEventListener('click', async () => {
       try {
         const res = await api('/hub/api/v1/mesh/reconcile', { method: 'POST', body: {} });
@@ -3112,11 +4628,18 @@
         showToast(err.message, true);
       }
     });
+    $('btn-snap-envs').addEventListener('click', () => void switchTab('environments'));
+    $('btn-snap-devices').addEventListener('click', () => void switchTab('devices'));
+    $('btn-snap-audit').addEventListener('click', () => void switchTab('audit'));
 
     // Environments
     $('btn-toggle-enroll').addEventListener('click', () => $('form-enroll').classList.toggle('hidden'));
     $('btn-cancel-enroll').addEventListener('click', () => $('form-enroll').classList.add('hidden'));
     $('btn-refresh-envs').addEventListener('click', () => void loadEnvironments());
+    $('env-search-input').addEventListener('input', (ev) => {
+      state.envFilter = ev.target.value || '';
+      renderEnvironmentsTable();
+    });
     const transportSel = $('enroll-transport-profile');
     if (transportSel) {
       const profilePlaceholders = {
@@ -3161,6 +4684,7 @@
 
     // Mesh
     $('btn-refresh-mesh').addEventListener('click', () => void loadMesh());
+    $('btn-edit-tier-matrix').addEventListener('click', openTierMatrixEditorDrawer);
     $('btn-mesh-reconcile').addEventListener('click', async () => {
       try {
         const res = await api('/hub/api/v1/mesh/reconcile', { method: 'POST', body: {} });
@@ -3170,15 +4694,20 @@
         showToast(err.message, true);
       }
     });
-    $('btn-mesh-force-relink').addEventListener('click', async () => {
-      if (!confirm('Force re-link all active directed edges? Old sessions will be revoked automatically.')) return;
-      try {
-        const res = await api('/hub/api/v1/mesh/reconcile', { method: 'POST', body: { forceRelink: true } });
-        showToast(`Force re-linked ${res.result.relinkedEdges} edge(s), revoked ${res.result.revokedOrphans} orphan(s).`);
-        await loadMesh();
-      } catch (err) {
-        showToast(err.message, true);
-      }
+    $('btn-mesh-force-relink').addEventListener('click', () => {
+      openConfirmModal({
+        title: 'Force Re-link All Directed Edges',
+        confirmLabel: 'Force Re-link All',
+        confirmClass: 'btn btn-danger-solid',
+        bodyNode: el('p', {
+          text: 'Re-link all active directed mesh edges across the fleet? Old peer-link sessions will be revoked automatically after convergence.',
+        }),
+        onConfirm: async () => {
+          const res = await api('/hub/api/v1/mesh/reconcile', { method: 'POST', body: { forceRelink: true } });
+          showToast(`Force re-linked ${res.result.relinkedEdges} edge(s), revoked ${res.result.revokedOrphans} orphan(s).`);
+          await loadMesh();
+        },
+      });
     });
 
     // Devices
@@ -3248,7 +4777,14 @@
       }
     });
 
-    // Workers
+    // Workers & Pools collapsible form toggles
+    $('btn-toggle-worker-token').addEventListener('click', () => $('form-worker-token').classList.toggle('hidden'));
+    $('btn-cancel-worker-token').addEventListener('click', () => $('form-worker-token').classList.add('hidden'));
+    $('btn-toggle-pool-create').addEventListener('click', () => $('form-pool-create').classList.toggle('hidden'));
+    $('btn-cancel-pool-create').addEventListener('click', () => $('form-pool-create').classList.add('hidden'));
+    $('btn-toggle-recipe-create').addEventListener('click', () => $('form-recipe-create').classList.toggle('hidden'));
+    $('btn-cancel-recipe-create').addEventListener('click', () => $('form-recipe-create').classList.add('hidden'));
+
     $('btn-refresh-workers').addEventListener('click', () => void loadWorkers());
     $('form-worker-token').addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -3266,6 +4802,7 @@
             reapAfterMinutes: Number.parseInt($('worker-reap-min').value, 10) || 15,
           },
         });
+        $('form-worker-token').classList.add('hidden');
         const out = $('worker-token-output');
         out.classList.remove('hidden');
         out.replaceChildren(
@@ -3319,6 +4856,7 @@
           $('recipe-name').value = '';
           $('recipe-description').value = '';
           $('recipe-repos').value = '';
+          formRecipeCreate.classList.add('hidden');
           showToast('Created workspace recipe.');
           await loadWorkers();
         } catch (err) {
@@ -3348,6 +4886,7 @@
             },
           });
           $('pool-name').value = '';
+          formPoolCreate.classList.add('hidden');
           showToast('Created worker pool.');
           await loadWorkers();
         } catch (err) {
@@ -3358,6 +4897,8 @@
 
     // Agent Tokens
     renderTokenScopeCheckboxes(AGENT_SCOPE_PRESETS.orchestrator);
+    $('btn-toggle-agent-token').addEventListener('click', () => $('form-agent-token').classList.toggle('hidden'));
+    $('btn-cancel-agent-token').addEventListener('click', () => $('form-agent-token').classList.add('hidden'));
     const btnRefreshTokens = $('btn-refresh-tokens');
     if (btnRefreshTokens) {
       btnRefreshTokens.addEventListener('click', () => void loadTokens());
@@ -3414,6 +4955,7 @@
             },
           });
           $('token-label').value = '';
+          formAgentToken.classList.add('hidden');
           renderTokenReveal(res);
           showToast(`Minted agent token ${res.record.label}.`);
           await loadTokens();
@@ -3486,6 +5028,15 @@
 
     // Audit
     $('btn-refresh-audit').addEventListener('click', () => void loadAudit());
+    $('audit-search-input').addEventListener('input', (ev) => {
+      state.auditFilter = ev.target.value || '';
+      renderAuditTable();
+    });
+    $('audit-outcome-filter').addEventListener('change', (ev) => {
+      state.auditOutcomeFilter = ev.target.value || 'all';
+      renderAuditTable();
+    });
+    $('btn-audit-load-older').addEventListener('click', () => void loadOlderAudit());
     const btnAuditLive = $('btn-audit-live');
     if (btnAuditLive) {
       btnAuditLive.addEventListener('click', () => {
@@ -3497,6 +5048,7 @@
   }
 
   async function init() {
+    initTheme();
     wireEvents();
     try {
       await refreshAuthStatus();
