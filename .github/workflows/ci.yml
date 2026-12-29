@@ -136,7 +136,7 @@ jobs:
           dummy_dir="$(mktemp -d)"
           trap 'rm -rf "$dummy_dir"' EXIT
           printf '%s\n' \
-            'TS_AUTHKEY=tskey-auth-dummy-not-a-real-key' \
+            'TS_AUTHKEY=dummy-not-a-real-tailscale-key' \
             'T3_HUB_URL=https://t3-hub.example.ts.net' \
             "T3_HUB_JOIN_TOKEN_SECRET_FILE=$dummy_dir/t3_hub_join_token.secret" \
             > "$dummy_dir/worker.env"

@@ -22,7 +22,7 @@
     "start": "node src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
-    "test:unit": "node --test tests/crypto.test.ts tests/url-guard.test.ts tests/whois.test.ts tests/webauthn-auth.test.ts tests/db.test.ts tests/redact.test.ts tests/server-security.test.ts tests/mesh-policy.test.ts tests/reconciler-workers-ui.test.ts",
+    "test:unit": "node scripts/run-unit-tests.mjs",
     "test:integration": "node --test tests/scratch-t3.integration.test.ts tests/m2-e2e-3host.integration.test.ts tests/worker-entrypoint.integration.test.ts"
   },
   "dependencies": {

@@ -1,6 +1,6 @@
 [Unit]
 Description=t3-hub Control Plane for T3 Code Environments
-Documentation=https://github.com/your-org/t3-hub
+Documentation=https://github.com/red4711/t3-hub
 After=network-online.target tailscaled.service
 Wants=network-online.target tailscaled.service
 # H-42: Bound crash/migration restart loops cleanly

@@ -345,7 +345,14 @@ describe('stage19: v0.2 Day-2 Operability — hub.doctor + encrypted backup.crea
 
       // Owner sees human route
       assert.ok(byId.has(`route.${healthyA.rec.id}.${humanEp.id}`));
-      assert.equal(byId.get(`route.${healthyA.rec.id}.${staleAuthEp.id}`)?.status, 'warn');
+      const staleAuthCheck = byId.get(`route.${healthyA.rec.id}.${staleAuthEp.id}`);
+      assert.equal(staleAuthCheck?.status, 'warn');
+      assert.match(
+        staleAuthCheck?.remediation ?? '',
+        new RegExp(`t3-hub env route approve ${healthyA.rec.label} ${staleAuthEp.id}`),
+      );
+      assert.match(staleAuthCheck?.remediation ?? '', /t3-hub mesh reconcile/);
+      assert.doesNotMatch(staleAuthCheck?.remediation ?? '', /env route probe/);
       assert.equal(byId.get(`route.${healthyB.rec.id}.${failingEp.id}`)?.status, 'warn');
 
       const backoffCheck = byId.get(`mesh.edge.${healthyA.rec.id}.${observeOnly.rec.id}`);
