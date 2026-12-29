@@ -626,6 +626,19 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
       });
       assert.equal(mint2.status, 200);
       assert.equal(mint2.json?.['attempts'], 2);
+      const mint2Routes = mint2.json?.['routes'] as Array<Record<string, unknown>> | undefined;
+      assert.ok(Array.isArray(mint2Routes) && mint2Routes.length >= 1);
+      const mint2Primary = mint2Routes[0]!;
+      const mint2Code = String(mint2.json?.['pairingCode'] ?? '');
+      const expectedPairUrl = `${env2.primary_url}/pair#token=${encodeURIComponent(mint2Code)}`;
+      assert.equal(mint2Primary['pairUrl'], expectedPairUrl);
+      assert.equal(
+        mint2Primary['deepLink'],
+        `t3code://pair?pairingUrl=${encodeURIComponent(expectedPairUrl)}`,
+      );
+      const expectedMobileDeepLink = `t3code://connections/new?pairingUrl=${encodeURIComponent(expectedPairUrl)}&mode=direct`;
+      assert.equal(mint2Primary['mobileDeepLink'], expectedMobileDeepLink);
+      assert.equal(mint2Primary['mobileNitroDeepLink'], expectedMobileDeepLink);
       assert.ok(
         revokedTokens.some((r) => r.baseUrl === env2.primary_url),
         'Retry must revoke prior last_pairing_link_id before issuing fresh token',

@@ -5752,6 +5752,7 @@
                 pairingUrl: l.pairingUrl,
                 browserPairUrl: l.browserPairUrl,
                 desktopDeepLink: l.desktopDeepLink,
+                mobileDeepLink: l.mobileDeepLink || l.mobileNitroDeepLink,
                 mobileNitroDeepLink: l.mobileNitroDeepLink,
                 qrDataUrl: l.qrDataUrl,
               },
@@ -5772,8 +5773,23 @@
       });
       const mobileLink = el('a', {
         class: 'btn btn-secondary btn-sm',
-        href: activeRoute.mobileNitroDeepLink || l.mobileNitroDeepLink,
-        text: 'Mobile Nitro',
+        href:
+          activeRoute.mobileDeepLink ||
+          activeRoute.mobileNitroDeepLink ||
+          l.mobileDeepLink ||
+          l.mobileNitroDeepLink,
+        text: 'Open in Mobile',
+        onclick: async () => {
+          const urlToCopy = activeRoute.pairingUrl || l.pairingUrl;
+          if (urlToCopy && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            try {
+              await navigator.clipboard.writeText(urlToCopy);
+              showToast(`Copied pairing link for ${l.envLabel} — paste into Address if T3 opens blank.`);
+            } catch {
+              // ignore clipboard errors when launching deep link
+            }
+          }
+        },
       });
       const browserLink = el('a', {
         class: 'btn btn-secondary btn-sm',
@@ -5788,7 +5804,7 @@
         text: 'Copy URL',
         onclick: async () => {
           await navigator.clipboard.writeText(activeRoute.pairingUrl || l.pairingUrl);
-          showToast(`Copied pairing URL for ${l.envLabel}`);
+          showToast(`Copied pairing URL for ${l.envLabel} (paste into Address in T3 Mobile)`);
         },
       });
 
@@ -5808,7 +5824,13 @@
               qrImg.setAttribute('src', route.qrDataUrl || l.qrDataUrl);
               routeUrlCode.textContent = route.url || l.primaryUrl;
               desktopLink.setAttribute('href', route.desktopDeepLink || l.desktopDeepLink);
-              mobileLink.setAttribute('href', route.mobileNitroDeepLink || l.mobileNitroDeepLink);
+              mobileLink.setAttribute(
+                'href',
+                route.mobileDeepLink ||
+                  route.mobileNitroDeepLink ||
+                  l.mobileDeepLink ||
+                  l.mobileNitroDeepLink,
+              );
               browserLink.setAttribute('href', route.browserPairUrl || l.browserPairUrl);
               for (const b of pillButtons) {
                 b.classList.toggle('active', b === pill);
@@ -5825,6 +5847,10 @@
         routeSelectorNode,
         routeUrlCode,
         qrImg,
+        el('p', {
+          class: 'hint',
+          text: 'Scan inside T3 Mobile (Add environment), or copy the pairing URL and paste into Address.',
+        }),
         el('div', { class: 'actions' }, [desktopLink, mobileLink, browserLink, copyBtn]),
       ]);
     });

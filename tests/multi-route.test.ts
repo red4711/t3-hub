@@ -1296,6 +1296,7 @@ describe('Stage 15: First-Class Multi-Route Support (Layer 1 Core + Reconciler +
             priority: number;
             pairingUrl: string;
             desktopDeepLink: string;
+            mobileDeepLink: string;
             mobileNitroDeepLink: string;
             qrDataUrl: string;
           }>;
@@ -1321,10 +1322,9 @@ describe('Stage 15: First-Class Multi-Route Support (Layer 1 Core + Reconciler +
       for (const r of routes) {
         assert.ok(r.pairingUrl.startsWith(`${r.url}/pair#token=`));
         assert.equal(r.desktopDeepLink, `t3code://pair?pairingUrl=${encodeURIComponent(r.pairingUrl)}`);
-        assert.equal(
-          r.mobileNitroDeepLink,
-          `t3code://connections/new?pairingUrl=${encodeURIComponent(r.pairingUrl)}`,
-        );
+        const expectedMobileLink = `t3code://connections/new?pairingUrl=${encodeURIComponent(r.pairingUrl)}&mode=direct`;
+        assert.equal(r.mobileDeepLink, expectedMobileLink);
+        assert.equal(r.mobileNitroDeepLink, expectedMobileLink);
         assert.ok(r.qrDataUrl.startsWith('data:image/svg+xml;base64,'));
       }
       // Different routes MUST have distinct QR codes!
