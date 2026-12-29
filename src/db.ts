@@ -2687,6 +2687,35 @@ export class HubDatabase {
       );
   }
 
+  /**
+   * P1-5: Atomically inserts the first (bootstrap) WebAuthn credential ONLY if
+   * `count === 0` inside a single transaction, and purges all remaining pending
+   * unauthenticated bootstrap registration challenges so concurrent or multi-challenge
+   * bootstrap races cannot register a second passkey unauthenticated.
+   */
+  public insertBootstrapWebAuthnCredential(input: {
+    id: string;
+    ownerLogin: string;
+    label: string;
+    publicKeyCose: Uint8Array;
+    counter: number;
+    transports: string[];
+  }): boolean {
+    return this.transaction(() => {
+      const countRow = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM webauthn_credentials')
+        .get() as unknown as { cnt: number };
+      if (Number(countRow.cnt) > 0) {
+        return false;
+      }
+      this.insertWebAuthnCredential(input);
+      this.db
+        .prepare("DELETE FROM webauthn_challenges WHERE kind = 'register' AND session_id IS NULL")
+        .run();
+      return true;
+    });
+  }
+
   public updateWebAuthnCredentialCounter(id: string, counter: number): void {
     const now = new Date().toISOString();
     this.db
@@ -2920,22 +2949,35 @@ export class HubDatabase {
         .prepare('DELETE FROM webauthn_challenges WHERE expires_at <= ? OR consumed_at IS NOT NULL')
         .run(input.createdAt);
 
-      // Enforce hard cap by evicting oldest pending rows
-      const countRow = this.db
-        .prepare('SELECT COUNT(*) AS cnt FROM webauthn_challenges')
-        .get() as unknown as { cnt: number };
+      // P1-1: Partition eviction so unauthenticated login/bootstrap challenges (session_id IS NULL)
+      // can NEVER evict or starve authenticated step_up / backup-register challenges (session_id IS NOT NULL).
+      const isAuthenticatedChallenge = Boolean(input.sessionId);
+      const countSql = isAuthenticatedChallenge
+        ? 'SELECT COUNT(*) AS cnt FROM webauthn_challenges WHERE session_id IS NOT NULL'
+        : 'SELECT COUNT(*) AS cnt FROM webauthn_challenges WHERE session_id IS NULL';
+      const countRow = this.db.prepare(countSql).get() as unknown as { cnt: number };
       const overflow = Number(countRow.cnt) - input.maxPending + 1;
       if (overflow > 0) {
-        this.db
-          .prepare(`
+        const evictSql = isAuthenticatedChallenge
+          ? `
             DELETE FROM webauthn_challenges
             WHERE id IN (
               SELECT id FROM webauthn_challenges
+              WHERE session_id IS NOT NULL
               ORDER BY created_at ASC, rowid ASC
               LIMIT ?
             )
-          `)
-          .run(overflow);
+          `
+          : `
+            DELETE FROM webauthn_challenges
+            WHERE id IN (
+              SELECT id FROM webauthn_challenges
+              WHERE session_id IS NULL
+              ORDER BY created_at ASC, rowid ASC
+              LIMIT ?
+            )
+          `;
+        this.db.prepare(evictSql).run(overflow);
       }
 
       this.db
@@ -2995,6 +3037,10 @@ export class HubDatabase {
       }
       return { ok: true, record: row };
     });
+  }
+
+  public deleteWebAuthnChallengeById(id: string): void {
+    this.db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').run(id);
   }
 
   public countPendingWebAuthnChallenges(nowIso = new Date().toISOString()): number {

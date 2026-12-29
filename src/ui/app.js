@@ -1348,11 +1348,15 @@
   }
 
   async function performStepUpVerification() {
+    const wasAuditLive = state.auditLive;
     const verified = await runWebAuthnAssertion(
       '/hub/api/v1/auth/webauthn/step-up/options',
       '/hub/api/v1/auth/webauthn/step-up/verify',
     );
     await refreshAuthStatus();
+    if (verified && verified.verified && wasAuditLive) {
+      startAuditLive();
+    }
     return Boolean(verified && verified.verified);
   }
 
@@ -1475,6 +1479,7 @@
       },
     };
 
+    const wasAuditLive = state.auditLive;
     const verified = await api('/hub/api/v1/auth/webauthn/register/verify', {
       method: 'POST',
       body: { challengeId: start.challengeId, response, label },
@@ -1483,6 +1488,9 @@
       state.auth.csrfToken = verified.csrfToken;
     }
     await refreshAuthStatus();
+    if (verified && verified.verified && wasAuditLive) {
+      startAuditLive();
+    }
   }
 
   function openBootstrapModal() {

@@ -380,6 +380,7 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
     description:
       'Owner-only approval of a pending route: verifies authenticated DPoP identity on mesh/all routes (or approves human routes directly) and marks the route approved.',
     scope: 'env:write',
+    stepUpRequired: true,
     mutating: true,
     destructive: false,
     supportsDryRun: true,
@@ -415,6 +416,7 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
     description:
       'Probes target route to verify environmentId, then atomically swaps control role and updates primaryUrl and transportClass.',
     scope: 'env:write',
+    stepUpRequired: true,
     mutating: true,
     destructive: false,
     supportsDryRun: true,
@@ -603,6 +605,7 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
     description:
       'Sets an audited per-edge access override (permanent or time-boxed with expiresIn/expiresAt) or clears it back to trust-tier defaults.',
     scope: 'mesh:operate',
+    stepUpRequired: true,
     mutating: true,
     destructive: false,
     supportsDryRun: true,
@@ -819,6 +822,7 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
     summary: 'Mint human device pairing links',
     description: 'Mints 2-minute auto-revoking pairing links and QR codes across selected hosts.',
     scope: 'onboard:create',
+    stepUpRequired: true,
     mutating: true,
     destructive: false,
     supportsDryRun: true,
@@ -1120,6 +1124,7 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
     summary: 'Add protected session',
     description: 'Adds a session ID to the Safe Lockdown preservation allowlist.',
     scope: 'security:revoke',
+    stepUpRequired: true,
     mutating: true,
     destructive: false,
     supportsDryRun: true,
@@ -1279,6 +1284,7 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
     summary: 'Revoke worker join token',
     description: 'Revokes a Lane 2 worker join token so it can no longer enroll workers.',
     scope: 'worker:manage',
+    stepUpRequired: true,
     mutating: true,
     destructive: false,
     supportsDryRun: true,

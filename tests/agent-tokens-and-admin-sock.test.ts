@@ -183,13 +183,17 @@ describe('Stage 10B: Scoped Tailscale-WhoIs-Bound t3h_ Agent Tokens, admin.sock,
       assert.equal(redactedObj['agentToken'], '[REDACTED]');
       assert.equal(redactedObj['msg'], '[REDACTED_WORKER_TOKEN]');
 
-      // 7. Tagged node WITHOUT Bearer token still receives 403 tagged_node_forbidden
+      // 7. Tagged node WITHOUT Bearer token still receives uniform 403 (detailed reason audited only, P2-5)
       const ambientTagged = await unixRequest(hubSock, {
         path: '/hub/api/v1/overview',
         headers: { 'x-forwarded-for': agentIp },
       });
       assert.equal(ambientTagged.status, 403);
-      assert.equal(ambientTagged.json?.['reason'], 'tagged_node_forbidden');
+      assert.deepEqual(ambientTagged.json, { error: 'forbidden', message: 'Forbidden' });
+      const taggedDenyAudit = server.audit
+        .list({ limit: 10 })
+        .find((r) => r.action === 'http.get' && r.outcome === 'denied');
+      assert.ok(taggedDenyAudit && taggedDenyAudit.detail_json.includes('tagged_node_forbidden'));
 
       // 8. Valid Bearer token from bound stable_id succeeds AND bypasses browser CSRF headers
       const agentWhoami = await unixRequest(hubSock, {
