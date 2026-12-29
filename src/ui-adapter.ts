@@ -56,6 +56,10 @@ export class UiAdapter {
       return true;
     }
     if (pathname === '/hub/enroll' || pathname === '/hub/enroll/') {
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      );
       res.setHeader('Referrer-Policy', 'no-referrer');
       res.setHeader('Cache-Control', 'no-store');
       this.sendBuffer(res, 200, 'text/html; charset=utf-8', this.enrollHtml);

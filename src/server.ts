@@ -1231,6 +1231,22 @@ export class HubServer {
 
       if (isTicketEndpoint) {
         try {
+          if (countRawHeader(req, ONBOARD_SESSION_TICKET_HEADER) > 1) {
+            this.audit.record({
+              actor: ownerActor,
+              action: 'onboard.session.ticket_header_check',
+              target: pathname,
+              outcome: 'denied',
+              detail: { reason: 'duplicate_enroll_ticket_header', peerIp },
+            });
+            this.sendJson(res, 400, {
+              error: 'duplicate_enroll_ticket_header',
+              coreCode: 'VALIDATION',
+              message: 'Multiple X-T3-Hub-Enroll-Ticket headers are not allowed',
+            });
+            return;
+          }
+
           if (method === 'POST') {
             const originHeader = req.headers['origin'];
             if (originHeader !== undefined && originHeader !== this.config.origin) {
@@ -1242,6 +1258,25 @@ export class HubServer {
                 detail: { reason: 'invalid_origin', peerIp },
               });
               this.sendJson(res, 403, { error: 'csrf_check_failed', reason: 'invalid_origin' });
+              return;
+            }
+            const fetchSite = req.headers['sec-fetch-site'];
+            if (
+              fetchSite !== undefined &&
+              (typeof fetchSite !== 'string' ||
+                (fetchSite !== 'same-origin' && fetchSite !== 'none'))
+            ) {
+              this.audit.record({
+                actor: ownerActor,
+                action: 'onboard.session.origin_check',
+                target: pathname,
+                outcome: 'denied',
+                detail: { reason: 'invalid_sec_fetch_site', peerIp },
+              });
+              this.sendJson(res, 403, {
+                error: 'csrf_check_failed',
+                reason: 'invalid_sec_fetch_site',
+              });
               return;
             }
           }

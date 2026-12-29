@@ -1769,7 +1769,6 @@ export class MeshReconciler {
     }
 
     const filterEnvIds = opts.allEnvs ? null : opts.envIds;
-    const peerLinksFrozen = this.db.getReconcileFrozen().peerLinks;
     // R-3: Cache verified peer endpoints per target across all sources in this cycle
     const verifiedEndpointsByTarget = new Map<string, EnvironmentEndpointRecord[]>();
 
@@ -1786,6 +1785,9 @@ export class MeshReconciler {
           deadlineExceeded = true;
           break outerPairLoop;
         }
+
+        // Re-check peerLinks freeze before every pair so mid-cycle lockdown halts new links immediately
+        const peerLinksFrozen = this.db.getReconcileFrozen().peerLinks;
 
         const policyKey = `${source.id}:${target.id}`;
         const edgePolicy = expireIfDue(edgePolicies.get(policyKey) ?? null);
@@ -2562,6 +2564,11 @@ export class MeshReconciler {
     alternateUrls: string[] = [],
   ): Promise<{ targetSessionId: string | null; revokedOrphan: boolean; aborted?: boolean }> {
     return this.withTargetLock(target.id, async () => {
+      // P1-3: Re-check peerLinks freeze inside target mutex before minting or linking
+      if (this.db.getReconcileFrozen().peerLinks) {
+        return { targetSessionId: null, revokedOrphan: false, aborted: true };
+      }
+
       // P1-2: Re-read source & target inside lock to prevent racing Lost-Host / Quarantine / Delete!
       const freshSource = this.db.getEnvironmentById(source.id);
       const freshTarget = this.db.getEnvironmentById(target.id);
@@ -2659,6 +2666,35 @@ export class MeshReconciler {
         access: desired,
         label: `Link · ${freshSource.label}`,
       });
+
+      // P1-3: Post-mint freeze & target/source eligibility re-check before calling peerLinks.link!
+      // If lockdown froze peerLinks while createPairingToken was in flight, revoke the orphan link and abort.
+      const postFreeze = this.db.getReconcileFrozen().peerLinks;
+      const postSource = this.db.getEnvironmentById(freshSource.id);
+      const postTarget = this.db.getEnvironmentById(freshTarget.id);
+      if (
+        postFreeze ||
+        !postSource ||
+        !postTarget ||
+        postSource.status !== 'active' ||
+        postSource.mesh_enabled !== 1 ||
+        postTarget.status !== 'active' ||
+        postTarget.mesh_enabled !== 1
+      ) {
+        let revokedOrphan = false;
+        try {
+          const rev = await this.t3Client.revokePairingLink(targetControlUrl, authTarget, pairing.id);
+          revokedOrphan = Boolean(rev.revoked);
+        } catch {
+          this.db.enqueuePendingAction({
+            envId: freshTarget.id,
+            actionType: 'revoke_pairing_link',
+            payload: { pairingLinkId: pairing.id },
+            createdBy: `freeze-abort:${actor}`,
+          });
+        }
+        return { targetSessionId: null, revokedOrphan, aborted: true };
+      }
 
       const omitExpectedEnvId =
         this.config.allowLoopbackForTests && isLoopbackUrl(verifiedPrimaryUrl);

@@ -717,6 +717,7 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
         mode: { type: 'string', enum: ['jit', 'bundle'] },
         environmentIds: { type: 'array', items: { type: 'string' } },
         ttlSeconds: { type: 'integer', minimum: 60, maximum: 900 },
+        overrideDenied: { type: 'boolean' },
         dryRun: { type: 'boolean' },
       },
     },

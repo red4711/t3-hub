@@ -17,6 +17,7 @@ import {
 import { isEnvironmentVersionAllowed, isValidPeerAccessLevel } from '../mesh/policy.ts';
 import type { MeshReconciler } from '../mesh/reconciler.ts';
 import { RedactedError } from '../redact.ts';
+import { reconcileDeviceFanoutForEnv } from './onboard-scope.ts';
 import type { T3Client } from '../t3/client.ts';
 import { generateDpopKeyPair } from '../t3/dpop.ts';
 
@@ -619,6 +620,30 @@ export class WorkerRoutes {
         outboundAccess: tokenRow.outbound_access,
       },
     });
+
+    // P1-4: Trigger continuous device fan-out when a persistent worker finishes joining as active.
+    // Pass actor kind based on who minted the join token so agent-minted tokens gate behind PENDING_APPROVAL.
+    if (record.lifecycle === 'persistent' && record.status === 'active') {
+      const tokenActorKind = tokenRow.created_by.startsWith('token:') ? 'agent-token' : 'passkey';
+      const fanout = reconcileDeviceFanoutForEnv(this.db, record, tokenActorKind);
+      if (fanout.createdOrUpdated > 0) {
+        this.audit.record({
+          actor: `worker:${cleanNodeName}`,
+          action: 'device.fanout.reconciled',
+          target: record.id,
+          outcome: 'ok',
+          detail: {
+            envLabel: record.label,
+            activatedByActorKind: tokenActorKind,
+            trigger: 'worker_persistent_join',
+            createdOrUpdated: fanout.createdOrUpdated,
+            pendingSyncCount: fanout.pendingSyncCount,
+            pendingApprovalCount: fanout.pendingApprovalCount,
+            offlineWaitCount: fanout.offlineWaitCount,
+          },
+        });
+      }
+    }
 
     // P1-4: Fire convergence asynchronously and return 201 immediately so worker curl never times out!
     void this.reconciler

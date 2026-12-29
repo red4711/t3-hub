@@ -94,6 +94,10 @@ const MAX_ENROLL_SESSION_TTL_SECONDS = 900;
 const MAX_HOST_MINT_ATTEMPTS = 3;
 const ENROLL_TICKET_LOCKOUT_ATTEMPTS = 5;
 const ENROLL_TICKET_FAIL_RATE_LIMIT_PER_MIN = 20;
+const ENROLL_CLAIM_IP_RATE_LIMIT_PER_MIN = 20;
+const ENROLL_CLAIM_SESSION_RATE_LIMIT_PER_MIN = 10;
+const ENROLL_MINT_HOST_IP_RATE_LIMIT_PER_MIN = 30;
+const ENROLL_MINT_HOST_SESSION_RATE_LIMIT_PER_MIN = 20;
 const ENROLL_SESSION_POLL_CACHE_MS = 3_000;
 
 export interface OnboardRoutesDeps {
@@ -292,7 +296,6 @@ export class OnboardRoutes {
   private readonly nowFn: () => number;
   private readonly autoRevokeTimers = new Map<string, NodeJS.Timeout>();
   private readonly deviceLocks = new Map<string, Promise<void>>();
-  private readonly ticketFailWindows = new Map<string, number[]>();
   private readonly sessionPollCache = new Map<
     string,
     { fetchedAtMs: number; snapshots: Map<string, AuthAccessSnapshot> }
@@ -316,7 +319,21 @@ export class OnboardRoutes {
     }
     this.autoRevokeTimers.clear();
     this.sessionPollCache.clear();
-    this.ticketFailWindows.clear();
+  }
+
+  private isEnvStatusEligibleForDevicePair(env: EnvironmentRecord, surface: DeviceSurface): boolean {
+    if (
+      env.status === 'quarantined' ||
+      env.status === 'decommissioning' ||
+      env.status === 'needs_reauth'
+    ) {
+      return false;
+    }
+    if (env.status === 'observe_only') {
+      const policy = this.db.getOnboardDefaultPolicy();
+      return Boolean(policy.surfaces[surface]?.includeObserveOnly);
+    }
+    return true;
   }
 
   /**
@@ -354,6 +371,15 @@ export class OnboardRoutes {
     selectedEnvs: EnvironmentRecord[];
     autoRevokeMs: number;
   } {
+    if (this.db.getReconcileFrozen().deviceFanout) {
+      throw new CoreError(
+        'FORBIDDEN',
+        'device_fanout_frozen',
+        'Device onboarding is frozen by incident containment; unfreeze via mesh.unfreeze first',
+        403,
+      );
+    }
+
     const rawName = typeof body['deviceName'] === 'string' ? body['deviceName'].trim() : '';
     const existingDeviceId =
       typeof body['deviceId'] === 'string' ? body['deviceId'].trim().toLowerCase() : '';
@@ -483,6 +509,15 @@ export class OnboardRoutes {
     const { rawName, existingDevice, surface, scopeProfile, selectedEnvs, autoRevokeMs } = plan;
 
     const runMint = async () => {
+      if (this.db.getReconcileFrozen().deviceFanout) {
+        throw new CoreError(
+          'FORBIDDEN',
+          'device_fanout_frozen',
+          'Device onboarding is frozen by incident containment; unfreeze via mesh.unfreeze first',
+          403,
+        );
+      }
+
       let device: DeviceRecord;
       if (existingDevice) {
         const fresh = this.db.getDeviceById(existingDevice.id);
@@ -520,10 +555,36 @@ export class OnboardRoutes {
       const autoRevokeAt = new Date(this.nowFn() + autoRevokeMs).toISOString();
       const links: MintedHostPairingLink[] = [];
       const allMintedPairingLinkIds: string[] = [];
+      const mintedForRollback: Array<{ env: EnvironmentRecord; controlUrl: string; pairingLinkId: string }> = [];
       const skippedOffline: Array<{ envId: string; label: string; reason: string }> = [];
 
+      const revokeMintedOnRace = async (
+        items: Array<{ env: EnvironmentRecord; controlUrl: string; pairingLinkId: string }>,
+      ): Promise<void> => {
+        for (const item of items) {
+          this.cancelAutoRevoke(item.env.id, item.pairingLinkId);
+          try {
+            const { auth } = await this.reconciler.getValidAuthContext(item.env);
+            await this.t3Client.revokePairingLink(item.controlUrl, auth, item.pairingLinkId);
+            this.db.markMintedPairingLinkRevoked(item.env.id, item.pairingLinkId);
+            this.db.completePendingPairingLinkRevoke(item.env.id, item.pairingLinkId);
+          } catch {
+            this.db.enqueuePendingAction({
+              envId: item.env.id,
+              actionType: 'revoke_pairing_link',
+              payload: { pairingLinkId: item.pairingLinkId, deviceId: device.id },
+              createdBy: `race-abort:${actor}`,
+            });
+          }
+        }
+      };
+
       for (const env of selectedEnvs) {
-        if (env.status === 'quarantined' || env.status === 'decommissioning') {
+        if (
+          env.status === 'quarantined' ||
+          env.status === 'decommissioning' ||
+          env.status === 'needs_reauth'
+        ) {
           skippedOffline.push({ envId: env.id, label: env.label, reason: `status_${env.status}` });
           continue;
         }
@@ -533,6 +594,7 @@ export class OnboardRoutes {
         }
 
         try {
+          const controlUrl = this.reconciler.resolveControlUrl(env);
           const { auth } = await this.reconciler.getValidAuthContext(env);
 
           // H-04: Exclude unapproved/pending routes AND mint ONE DISTINCT pairing token per route
@@ -547,11 +609,73 @@ export class OnboardRoutes {
           }
 
           const routes: MintedHostPairingRoute[] = [];
+          const envMintedRollback: Array<{ env: EnvironmentRecord; controlUrl: string; pairingLinkId: string }> = [];
+          let envBecameIneligible: string | null = null;
+
           for (const ep of approvedEndpoints) {
-            const pt = await this.t3Client.createPairingToken(env.primary_url, auth, {
+            // Pre-mint re-check of device revocation, freeze state, and host eligibility
+            const preDevice = this.db.getDeviceById(device.id);
+            const preEnv = this.db.getEnvironmentById(env.id);
+            if (
+              !preDevice ||
+              preDevice.revoked_at !== null ||
+              this.db.getReconcileFrozen().deviceFanout
+            ) {
+              await revokeMintedOnRace([...mintedForRollback, ...envMintedRollback]);
+              throw new CoreError(
+                'CONFLICT',
+                'device_revoked_or_frozen',
+                'Device was revoked or device onboarding was frozen prior to minting',
+                409,
+              );
+            }
+            if (
+              !preEnv ||
+              preEnv.status === 'quarantined' ||
+              preEnv.status === 'decommissioning' ||
+              preEnv.status === 'needs_reauth' ||
+              preEnv.online !== 1
+            ) {
+              await revokeMintedOnRace(envMintedRollback);
+              envBecameIneligible = preEnv ? `status_${preEnv.status}` : 'env_not_found';
+              break;
+            }
+
+            const pt = await this.t3Client.createPairingToken(controlUrl, auth, {
               label: device.label,
               scopes,
             });
+
+            // Post-mint race check: if concurrent revocation/freeze/quarantine fired while
+            // createPairingToken was in flight, revoke newly minted links and fail closed (409)!
+            const postDevice = this.db.getDeviceById(device.id);
+            const postEnv = this.db.getEnvironmentById(env.id);
+            const postFrozen = this.db.getReconcileFrozen().deviceFanout;
+            const postEnvIneligible =
+              !postEnv ||
+              postEnv.status === 'quarantined' ||
+              postEnv.status === 'decommissioning' ||
+              postEnv.status === 'needs_reauth';
+
+            if (!postDevice || postDevice.revoked_at !== null || postFrozen || postEnvIneligible) {
+              const currentItem = { env, controlUrl, pairingLinkId: pt.id };
+              if (!postDevice || postDevice.revoked_at !== null || postFrozen) {
+                await revokeMintedOnRace([...mintedForRollback, ...envMintedRollback, currentItem]);
+              } else {
+                await revokeMintedOnRace([...envMintedRollback, currentItem]);
+              }
+              throw new CoreError(
+                'CONFLICT',
+                postEnvIneligible && postDevice && postDevice.revoked_at === null && !postFrozen
+                  ? 'env_not_eligible'
+                  : 'device_revoked_or_frozen',
+                postEnvIneligible && postDevice && postDevice.revoked_at === null && !postFrozen
+                  ? `Environment "${env.label}" became ineligible while minting pairing token`
+                  : 'Device was revoked or device onboarding was frozen while minting pairing token',
+                409,
+              );
+            }
+
             this.db.recordMintedPairingLink({
               envId: env.id,
               pairingLinkId: pt.id,
@@ -570,6 +694,7 @@ export class OnboardRoutes {
             });
             this.scheduleAutoRevoke(env.id, pt.id, autoRevokeMs, actor, pendingAction.id);
             allMintedPairingLinkIds.push(pt.id);
+            envMintedRollback.push({ env, controlUrl, pairingLinkId: pt.id });
 
             const epPairingUrl = `${ep.url}/pair#token=${encodeURIComponent(pt.credential)}`;
             const epDesktopDeepLink = `t3code://pair?pairingUrl=${encodeURIComponent(epPairingUrl)}`;
@@ -603,6 +728,17 @@ export class OnboardRoutes {
             });
           }
 
+          if (envBecameIneligible || routes.length === 0) {
+            skippedOffline.push({
+              envId: env.id,
+              label: env.label,
+              reason: envBecameIneligible ?? 'no_approved_routes',
+            });
+            continue;
+          }
+
+          mintedForRollback.push(...envMintedRollback);
+
           // Default top-level link fields to the control route (never a lower-priority injected route!)
           const primaryRoute = routes.find((r) => r.purpose === 'control') ?? routes[0]!;
 
@@ -624,6 +760,12 @@ export class OnboardRoutes {
             autoRevokeAt,
           });
         } catch (err) {
+          if (
+            err instanceof CoreError &&
+            (err.code === 'device_revoked_or_frozen' || err.code === 'env_not_eligible')
+          ) {
+            throw err;
+          }
           skippedOffline.push({
             envId: env.id,
             label: env.label,
@@ -742,7 +884,11 @@ export class OnboardRoutes {
 
       try {
         const { auth } = await this.reconciler.getValidAuthContext(env);
-        const res = await this.t3Client.revokePairingLink(env.primary_url, auth, pairingLinkId);
+        const res = await this.t3Client.revokePairingLink(
+          this.reconciler.resolveControlUrl(env),
+          auth,
+          pairingLinkId,
+        );
         if (res.revoked) {
           this.db.markMintedPairingLinkRevoked(envId, pairingLinkId);
           this.db.completePendingPairingLinkRevoke(envId, pairingLinkId);
@@ -892,10 +1038,33 @@ export class OnboardRoutes {
     }
 
     const eligibleHosts = envs.filter((e) => e.status !== 'decommissioning');
+    const allDeviceEnvLinks = this.db.listDeviceEnvLinks();
+    const linkByDeviceEnv = new Map<string, DeviceEnvLinkRecord>(
+      allDeviceEnvLinks.map((l) => [`${l.device_id}:${l.env_id}`, l]),
+    );
     const coverageMatrix = devices.map((device) => {
       const cells: Record<string, { status: 'paired' | 'missing' | 'offline'; sessionIds: string[] }> = {};
       const missingEnvIds: string[] = [];
       let pairedCount = 0;
+
+      // Respect device policy_preset (for non-manual presets) and exclude PENDING_APPROVAL/DENIED/REVOKED links
+      const policyTargetIds =
+        device.revoked_at !== null
+          ? new Set<string>()
+          : device.policy_preset === 'manual'
+            ? new Set(
+                eligibleHosts
+                  .filter((e) => this.isEnvStatusEligibleForDevicePair(e, device.surface))
+                  .map((e) => e.id),
+              )
+            : new Set(
+                resolveDeviceFanoutTargets(this.db, {
+                  device,
+                  envs: eligibleHosts,
+                })
+                  .filter((d) => d.desiredProfile !== 'none')
+                  .map((d) => d.envId),
+              );
 
       for (const env of eligibleHosts) {
         const liveIds = livePairedByDeviceAndEnv.get(`${device.id}:${env.id}`) ?? [];
@@ -909,7 +1078,18 @@ export class OnboardRoutes {
           cells[env.id] = { status: 'offline', sessionIds: trackedOffline };
         } else {
           cells[env.id] = { status: 'missing', sessionIds: [] };
-          missingEnvIds.push(env.id);
+          const existingLink = linkByDeviceEnv.get(`${device.id}:${env.id}`);
+          const blockedByLinkState =
+            existingLink !== undefined &&
+            (existingLink.state === 'PENDING_APPROVAL' ||
+              existingLink.state === 'DENIED' ||
+              existingLink.state === 'REVOKED' ||
+              existingLink.state === 'REMOVED' ||
+              existingLink.approval_status === 'pending' ||
+              existingLink.approval_status === 'denied');
+          if (!blockedByLinkState && policyTargetIds.has(env.id)) {
+            missingEnvIds.push(env.id);
+          }
         }
       }
 
@@ -946,7 +1126,7 @@ export class OnboardRoutes {
       sessions,
       protectedSessions: protectedList,
       pendingRevocations: this.db.listPendingActions(true),
-      deviceEnvLinks: this.db.listDeviceEnvLinks(),
+      deviceEnvLinks: allDeviceEnvLinks,
       reconcileFrozen: this.db.getReconcileFrozen(),
       onboardDefaultPolicy: this.db.getOnboardDefaultPolicy(),
     };
@@ -956,38 +1136,80 @@ export class OnboardRoutes {
 
   private checkTicketFailRateLimit(peerKey: string): void {
     const canonicalKey = canonicalizePeerIp(peerKey) ?? peerKey.trim().toLowerCase();
-    const nowMs = this.nowFn();
-    const cutoff = nowMs - 60_000;
-    const existing = this.ticketFailWindows.get(canonicalKey);
-    if (!existing || existing.length === 0) return;
-    const recent = existing.filter((ts) => ts > cutoff);
-    if (recent.length === 0) {
-      this.ticketFailWindows.delete(canonicalKey);
-      return;
-    }
-    this.ticketFailWindows.set(canonicalKey, recent);
-    if (recent.length >= ENROLL_TICKET_FAIL_RATE_LIMIT_PER_MIN) {
-      const oldest = recent[0]!;
-      const retryAfter = Math.max(1, Math.ceil((oldest + 60_000 - nowMs) / 1000));
+    const bucketKey = `enroll_ticket:fail:ip:${canonicalKey}`;
+    const res = this.db.checkAuthRateLimit(
+      bucketKey,
+      this.nowFn(),
+      60_000,
+      ENROLL_TICKET_FAIL_RATE_LIMIT_PER_MIN,
+    );
+    if (res.limited) {
       throw new CoreError(
         'UPSTREAM_ERROR',
         'rate_limit_exceeded',
         'Too many failed enrollment ticket attempts; retry later',
         429,
         undefined,
-        retryAfter,
+        res.retryAfterSeconds,
       );
     }
   }
 
   private recordTicketFailure(peerKey: string): void {
     const canonicalKey = canonicalizePeerIp(peerKey) ?? peerKey.trim().toLowerCase();
+    const bucketKey = `enroll_ticket:fail:ip:${canonicalKey}`;
+    this.db.recordAuthRateLimitHit(bucketKey, this.nowFn(), 60_000);
+  }
+
+  private consumeEnrollActionRateLimit(
+    action: 'claim' | 'mint_host',
+    sessionId: string,
+    peerKey: string,
+  ): void {
+    const canonicalKey = canonicalizePeerIp(peerKey) ?? peerKey.trim().toLowerCase();
     const nowMs = this.nowFn();
-    const cutoff = nowMs - 60_000;
-    const existing = this.ticketFailWindows.get(canonicalKey) ?? [];
-    const recent = existing.filter((ts) => ts > cutoff);
-    recent.push(nowMs);
-    this.ticketFailWindows.set(canonicalKey, recent);
+    const ipLimit =
+      action === 'claim'
+        ? ENROLL_CLAIM_IP_RATE_LIMIT_PER_MIN
+        : ENROLL_MINT_HOST_IP_RATE_LIMIT_PER_MIN;
+    const sessionLimit =
+      action === 'claim'
+        ? ENROLL_CLAIM_SESSION_RATE_LIMIT_PER_MIN
+        : ENROLL_MINT_HOST_SESSION_RATE_LIMIT_PER_MIN;
+
+    const ipRes = this.db.consumeAuthRateLimit(
+      `enroll_${action}:ip:${canonicalKey}`,
+      nowMs,
+      60_000,
+      ipLimit,
+    );
+    if (!ipRes.allowed) {
+      throw new CoreError(
+        'UPSTREAM_ERROR',
+        'rate_limit_exceeded',
+        `Too many enrollment ${action} requests from this peer; retry later`,
+        429,
+        undefined,
+        ipRes.retryAfterSeconds,
+      );
+    }
+
+    const sessRes = this.db.consumeAuthRateLimit(
+      `enroll_${action}:session:${sessionId}`,
+      nowMs,
+      60_000,
+      sessionLimit,
+    );
+    if (!sessRes.allowed) {
+      throw new CoreError(
+        'UPSTREAM_ERROR',
+        'rate_limit_exceeded',
+        `Too many enrollment ${action} requests for this session; retry later`,
+        429,
+        undefined,
+        sessRes.retryAfterSeconds,
+      );
+    }
   }
 
   private verifyOnboardSessionTicket(params: {
@@ -1426,11 +1648,33 @@ export class OnboardRoutes {
           created_at: new Date(this.nowFn()).toISOString(),
         };
 
-    const decisions = resolveDeviceFanoutTargets(this.db, {
+    const overrideDenied = body['overrideDenied'] === true;
+    const rawDecisions = resolveDeviceFanoutTargets(this.db, {
       device: virtualDevice,
       explicitEnvIds,
       scopeProfileOverride: scopeProfile,
       envs: allEnvs,
+    });
+    const decisions = rawDecisions.map((d) => {
+      if (d.desiredProfile === 'none' || !existingDevice) return d;
+      const existingLink = this.db.getDeviceEnvLink(existingDevice.id, d.envId);
+      if (existingLink?.state === 'DENIED' && !overrideDenied) {
+        return {
+          ...d,
+          desiredProfile: 'none' as const,
+          requiresApproval: false,
+          skippedReason: 'link_denied',
+          explain: 'Device link is DENIED; pass overrideDenied: true to override',
+        };
+      }
+      if (existingLink?.state === 'PENDING_APPROVAL') {
+        return {
+          ...d,
+          requiresApproval: true,
+          explain: `${d.explain}; existing link remains PENDING_APPROVAL`,
+        };
+      }
+      return d;
     });
     const blastRadiusSummary = buildBlastRadiusDisclosure(
       decisions,
@@ -1439,6 +1683,15 @@ export class OnboardRoutes {
       fanoutMode,
       policyPreset,
     );
+
+    if (blastRadiusSummary.matchedHostCount === 0) {
+      throw new CoreError(
+        'VALIDATION',
+        'no_target_environments',
+        'No eligible target environments matched for this enrollment session',
+        400,
+      );
+    }
 
     return {
       existingDevice,
@@ -1450,6 +1703,7 @@ export class OnboardRoutes {
       mode,
       ttlSeconds,
       explicitEnvIds,
+      overrideDenied,
       allEnvs,
       decisions,
       blastRadiusSummary,
@@ -1467,6 +1721,7 @@ export class OnboardRoutes {
       fanoutMode,
       mode,
       ttlSeconds,
+      overrideDenied,
       allEnvs,
       decisions,
       blastRadiusSummary,
@@ -1524,6 +1779,7 @@ export class OnboardRoutes {
 
       const envById = new Map(allEnvs.map((e) => [e.id, e]));
       const matchedEnvIds: string[] = [];
+      const overriddenDeniedTargets: Array<{ envId: string; envLabel: string }> = [];
 
       const session = this.db.transaction(() => {
         const created = this.db.insertOnboardSession({
@@ -1542,10 +1798,36 @@ export class OnboardRoutes {
           if (d.desiredProfile === 'none') continue;
           const env = envById.get(d.envId);
           if (!env) continue;
-          matchedEnvIds.push(env.id);
 
           const existingLink = this.db.getDeviceEnvLink(device.id, env.id);
-          if (!existingLink || existingLink.state !== 'LINKED') {
+          if (existingLink?.state === 'DENIED') {
+            if (!overrideDenied) {
+              continue;
+            }
+            overriddenDeniedTargets.push({ envId: env.id, envLabel: env.label });
+          }
+
+          matchedEnvIds.push(env.id);
+
+          if (existingLink?.state === 'PENDING_APPROVAL') {
+            // Preserve PENDING_APPROVAL — never silently auto-approve via session creation!
+            this.db.upsertDeviceEnvLink({
+              deviceId: device.id,
+              envId: env.id,
+              desiredProfile: d.desiredProfile,
+              state: 'PENDING_APPROVAL',
+              approvalStatus: 'pending',
+              approvedBy: null,
+              matchedRuleJson:
+                existingLink.matched_rule_json ??
+                JSON.stringify({
+                  preset: policyPreset,
+                  fanoutMode,
+                  explain: d.explain,
+                }),
+              updatedAt: createdAt,
+            });
+          } else if (!existingLink || existingLink.state !== 'LINKED') {
             const nextState: DeviceEnvLinkState = d.requiresApproval
               ? 'PENDING_APPROVAL'
               : env.online === 1
@@ -1569,8 +1851,31 @@ export class OnboardRoutes {
           this.db.insertOnboardSessionHost(sessionId, env.id);
         }
 
+        if (matchedEnvIds.length === 0) {
+          throw new CoreError(
+            'VALIDATION',
+            'no_target_environments',
+            'No eligible target environments matched for this enrollment session',
+            400,
+          );
+        }
+
         return created;
       });
+
+      for (const overridden of overriddenDeniedTargets) {
+        this.audit.record({
+          actor: actor.id,
+          action: 'device.link.denied_override',
+          target: `${device.id}:${overridden.envId}`,
+          outcome: 'ok',
+          detail: {
+            sessionId,
+            deviceLabel: device.label,
+            envLabel: overridden.envLabel,
+          },
+        });
+      }
 
       const baseUrl = this.config.origin.replace(/\/+$/, '');
       const enrollUrl = `${baseUrl}/hub/enroll?s=${encodeURIComponent(sessionId)}#t=${encodeURIComponent(rawTicket)}`;
@@ -1753,9 +2058,10 @@ export class OnboardRoutes {
       }
     }
 
-    // Pre-mint revocation & freeze re-check immediately before calling createPairingToken
+    // Pre-mint revocation, freeze & env eligibility re-check immediately before calling createPairingToken
     const preSession = this.db.getOnboardSessionById(session.id);
     const preDevice = this.db.getDeviceById(device.id);
+    const preEnv = this.db.getEnvironmentById(env.id);
     if (
       !preSession ||
       preSession.revoked_at !== null ||
@@ -1771,6 +2077,14 @@ export class OnboardRoutes {
         409,
       );
     }
+    if (!preEnv || !this.isEnvStatusEligibleForDevicePair(preEnv, preSession.surface)) {
+      throw new CoreError(
+        'CONFLICT',
+        'env_not_eligible',
+        `Environment "${env.label}" (status: ${preEnv?.status ?? 'missing'}) is not eligible for pairing`,
+        409,
+      );
+    }
 
     const scopes = [...SCOPE_PROFILES[session.scope_profile]];
     const pt = await this.t3Client.createPairingToken(controlUrl, auth, {
@@ -1778,18 +2092,21 @@ export class OnboardRoutes {
       scopes,
     });
 
-    // Post-mint race check: if concurrent revocation/freeze fired while createPairingToken was in flight,
+    // Post-mint race check: if concurrent revocation/freeze/quarantine fired while createPairingToken was in flight,
     // immediately revoke the newly minted pairing link best-effort and fail closed with 409!
     const postSession = this.db.getOnboardSessionById(session.id);
     const postDevice = this.db.getDeviceById(device.id);
-    if (
+    const postEnv = this.db.getEnvironmentById(env.id);
+    const postRevokedOrFrozen =
       !postSession ||
       postSession.revoked_at !== null ||
       Date.parse(postSession.expires_at) <= this.nowFn() ||
       !postDevice ||
       postDevice.revoked_at !== null ||
-      this.db.getReconcileFrozen().deviceFanout
-    ) {
+      this.db.getReconcileFrozen().deviceFanout;
+    const postEnvIneligible =
+      !postEnv || !this.isEnvStatusEligibleForDevicePair(postEnv, session.surface);
+    if (postRevokedOrFrozen || postEnvIneligible) {
       try {
         await this.t3Client.revokePairingLink(controlUrl, auth, pt.id);
       } catch {
@@ -1799,6 +2116,14 @@ export class OnboardRoutes {
           payload: { pairingLinkId: pt.id, deviceId: device.id },
           createdBy: `race-abort:${actorId}`,
         });
+      }
+      if (!postRevokedOrFrozen && postEnvIneligible) {
+        throw new CoreError(
+          'CONFLICT',
+          'env_not_eligible',
+          `Environment "${env.label}" became ineligible while minting pairing token`,
+          409,
+        );
       }
       throw new CoreError(
         'CONFLICT',
@@ -1877,6 +2202,7 @@ export class OnboardRoutes {
       callerStableId: ctx.callerStableId,
       action: 'onboard.session.claim',
     });
+    this.consumeEnrollActionRateLimit('claim', session.id, ctx.peerKey);
 
     return this.withDeviceLock(device.id, async () => {
       const freshSession = this.db.getOnboardSessionById(session.id);
@@ -1901,7 +2227,7 @@ export class OnboardRoutes {
       const sessionEnvs = hostRows
         .map((r) => this.db.getEnvironmentById(r.env_id))
         .filter((e): e is EnvironmentRecord => e !== null);
-      const snapshots = await this.getSessionPollSnapshots(freshSession.id, sessionEnvs, true);
+      const snapshots = await this.getSessionPollSnapshots(freshSession.id, sessionEnvs, false);
       this.syncSessionHostLiveStates(freshSession, freshDevice, sessionEnvs, snapshots);
 
       const minted: Array<{
@@ -1941,7 +2267,7 @@ export class OnboardRoutes {
           failed.push({ envId: env.id, label: env.label, reason: `link_${link.state.toLowerCase()}` });
           continue;
         }
-        if (env.status === 'quarantined' || env.status === 'decommissioning') {
+        if (!this.isEnvStatusEligibleForDevicePair(env, freshSession.surface)) {
           failed.push({ envId: env.id, label: env.label, reason: `status_${env.status}` });
           continue;
         }
@@ -1974,7 +2300,9 @@ export class OnboardRoutes {
         }
       }
 
-      this.sessionPollCache.delete(freshSession.id);
+      if (minted.length > 0) {
+        this.sessionPollCache.delete(freshSession.id);
+      }
 
       this.audit.record({
         actor: actorId,
@@ -2023,6 +2351,7 @@ export class OnboardRoutes {
       callerStableId: ctx.callerStableId,
       action: 'onboard.session.mint_host',
     });
+    this.consumeEnrollActionRateLimit('mint_host', session.id, ctx.peerKey);
 
     return this.withDeviceLock(device.id, async () => {
       const freshSession = this.db.getOnboardSessionById(session.id);
@@ -2055,6 +2384,14 @@ export class OnboardRoutes {
       const env = this.db.getEnvironmentById(cleanEnvId);
       if (!env) {
         throw new CoreError('NOT_FOUND', 'env_not_found', 'Environment not found', 404);
+      }
+      if (!this.isEnvStatusEligibleForDevicePair(env, freshSession.surface)) {
+        throw new CoreError(
+          'CONFLICT',
+          'env_not_eligible',
+          `Environment "${env.label}" (status: ${env.status}) is not eligible for pairing`,
+          409,
+        );
       }
 
       // Check live snapshot for this single host to avoid re-minting an already-paired host
@@ -2249,9 +2586,24 @@ export class OnboardRoutes {
     return { device, links };
   }
 
-  public handleApproveDeviceLink(actor: Actor, rawDeviceId: string, envId: string) {
+  public planApproveDeviceLink(
+    actor: Actor,
+    rawDeviceId: string,
+    envId: string,
+  ): { device: DeviceRecord; env: EnvironmentRecord; existing: DeviceEnvLinkRecord } {
     this.assertOwnerOnlyActor(actor, 'device.link.approve');
+    if (this.db.getReconcileFrozen().deviceFanout) {
+      throw new CoreError(
+        'FORBIDDEN',
+        'device_fanout_frozen',
+        'Device fan-out is frozen by incident containment; unfreeze via mesh.unfreeze first',
+        403,
+      );
+    }
     const clean = rawDeviceId.trim();
+    if (!clean) {
+      throw new CoreError('VALIDATION', 'invalid_device_id', 'device id is required', 400);
+    }
     const device = this.db.getDeviceById(clean.toLowerCase()) ?? this.db.getDeviceByLabel(clean);
     if (!device) {
       throw new CoreError('NOT_FOUND', 'device_not_found', `Device "${rawDeviceId}" not found`, 404);
@@ -2259,9 +2611,25 @@ export class OnboardRoutes {
     if (device.revoked_at !== null) {
       throw new CoreError('CONFLICT', 'device_revoked', 'Cannot approve link for revoked device', 409);
     }
-    const env = this.db.getEnvironmentById(envId) ?? this.db.getEnvironmentByLabel(envId);
+    const cleanEnv = envId.trim();
+    if (!cleanEnv) {
+      throw new CoreError('VALIDATION', 'invalid_payload', 'envId is required', 400);
+    }
+    const env = this.db.getEnvironmentById(cleanEnv) ?? this.db.getEnvironmentByLabel(cleanEnv);
     if (!env) {
       throw new CoreError('NOT_FOUND', 'env_not_found', `Environment "${envId}" not found`, 404);
+    }
+    if (
+      env.status === 'quarantined' ||
+      env.status === 'decommissioning' ||
+      env.status === 'needs_reauth'
+    ) {
+      throw new CoreError(
+        'CONFLICT',
+        'env_not_eligible',
+        `Environment "${env.label}" (status: ${env.status}) is not eligible for device link approval`,
+        409,
+      );
     }
     const existing = this.db.getDeviceEnvLink(device.id, env.id);
     if (!existing) {
@@ -2272,37 +2640,63 @@ export class OnboardRoutes {
         404,
       );
     }
-    const nowIso = new Date(this.nowFn()).toISOString();
-    const nextState: DeviceEnvLinkState =
-      existing.state === 'LINKED' ? 'LINKED' : env.online === 1 ? 'PENDING_SYNC' : 'OFFLINE_WAIT';
-    const updated = this.db.upsertDeviceEnvLink({
-      deviceId: device.id,
-      envId: env.id,
-      desiredProfile:
-        existing.desired_profile === 'none' ? device.default_profile : existing.desired_profile,
-      state: nextState,
-      approvalStatus: 'approved',
-      approvedBy: actor.id,
-      updatedAt: nowIso,
-    });
-    this.audit.record({
-      actor: actor.id,
-      action: 'device.link.approve',
-      target: `${device.id}:${env.id}`,
-      outcome: 'ok',
-      detail: { state: updated.state, desiredProfile: updated.desired_profile },
-    });
-    return { link: updated };
+    if (existing.state !== 'PENDING_APPROVAL') {
+      throw new CoreError(
+        'CONFLICT',
+        'invalid_link_state',
+        `Cannot approve link in state "${existing.state}"; link must be in PENDING_APPROVAL`,
+        409,
+      );
+    }
+    return { device, env, existing };
   }
 
-  public handleDenyDeviceLink(actor: Actor, rawDeviceId: string, envId: string) {
+  public async handleApproveDeviceLink(actor: Actor, rawDeviceId: string, envId: string) {
+    const initial = this.planApproveDeviceLink(actor, rawDeviceId, envId);
+    return this.withDeviceLock(initial.device.id, async () => {
+      const { device, env, existing } = this.planApproveDeviceLink(actor, initial.device.id, initial.env.id);
+      const nowIso = new Date(this.nowFn()).toISOString();
+      const nextState: DeviceEnvLinkState = env.online === 1 ? 'PENDING_SYNC' : 'OFFLINE_WAIT';
+      const updated = this.db.upsertDeviceEnvLink({
+        deviceId: device.id,
+        envId: env.id,
+        desiredProfile:
+          existing.desired_profile === 'none' ? device.default_profile : existing.desired_profile,
+        state: nextState,
+        approvalStatus: 'approved',
+        approvedBy: actor.id,
+        updatedAt: nowIso,
+      });
+      this.audit.record({
+        actor: actor.id,
+        action: 'device.link.approve',
+        target: `${device.id}:${env.id}`,
+        outcome: 'ok',
+        detail: { state: updated.state, desiredProfile: updated.desired_profile },
+      });
+      return { link: updated };
+    });
+  }
+
+  public planDenyDeviceLink(
+    actor: Actor,
+    rawDeviceId: string,
+    envId: string,
+  ): { device: DeviceRecord; env: EnvironmentRecord; existing: DeviceEnvLinkRecord } {
     this.assertOwnerOnlyActor(actor, 'device.link.deny');
     const clean = rawDeviceId.trim();
+    if (!clean) {
+      throw new CoreError('VALIDATION', 'invalid_device_id', 'device id is required', 400);
+    }
     const device = this.db.getDeviceById(clean.toLowerCase()) ?? this.db.getDeviceByLabel(clean);
     if (!device) {
       throw new CoreError('NOT_FOUND', 'device_not_found', `Device "${rawDeviceId}" not found`, 404);
     }
-    const env = this.db.getEnvironmentById(envId) ?? this.db.getEnvironmentByLabel(envId);
+    const cleanEnv = envId.trim();
+    if (!cleanEnv) {
+      throw new CoreError('VALIDATION', 'invalid_payload', 'envId is required', 400);
+    }
+    const env = this.db.getEnvironmentById(cleanEnv) ?? this.db.getEnvironmentByLabel(cleanEnv);
     if (!env) {
       throw new CoreError('NOT_FOUND', 'env_not_found', `Environment "${envId}" not found`, 404);
     }
@@ -2315,24 +2709,40 @@ export class OnboardRoutes {
         404,
       );
     }
-    const nowIso = new Date(this.nowFn()).toISOString();
-    const updated = this.db.upsertDeviceEnvLink({
-      deviceId: device.id,
-      envId: env.id,
-      desiredProfile: 'none',
-      state: 'DENIED',
-      approvalStatus: 'denied',
-      approvedBy: actor.id,
-      updatedAt: nowIso,
+    if (existing.state !== 'PENDING_APPROVAL') {
+      throw new CoreError(
+        'CONFLICT',
+        'invalid_link_state',
+        `Cannot deny link in state "${existing.state}"; link must be in PENDING_APPROVAL`,
+        409,
+      );
+    }
+    return { device, env, existing };
+  }
+
+  public async handleDenyDeviceLink(actor: Actor, rawDeviceId: string, envId: string) {
+    const initial = this.planDenyDeviceLink(actor, rawDeviceId, envId);
+    return this.withDeviceLock(initial.device.id, async () => {
+      const { device, env } = this.planDenyDeviceLink(actor, initial.device.id, initial.env.id);
+      const nowIso = new Date(this.nowFn()).toISOString();
+      const updated = this.db.upsertDeviceEnvLink({
+        deviceId: device.id,
+        envId: env.id,
+        desiredProfile: 'none',
+        state: 'DENIED',
+        approvalStatus: 'denied',
+        approvedBy: actor.id,
+        updatedAt: nowIso,
+      });
+      this.audit.record({
+        actor: actor.id,
+        action: 'device.link.deny',
+        target: `${device.id}:${env.id}`,
+        outcome: 'ok',
+        detail: { state: updated.state },
+      });
+      return { link: updated };
     });
-    this.audit.record({
-      actor: actor.id,
-      action: 'device.link.deny',
-      target: `${device.id}:${env.id}`,
-      outcome: 'ok',
-      detail: { state: updated.state },
-    });
-    return { link: updated };
   }
 
   public handleUnfreezeMesh(actor: Actor, body: Record<string, unknown> = {}) {
@@ -2682,8 +3092,36 @@ export class OnboardRoutes {
     this.db.revokeOpenOnboardSessionsForDevice(device.id, nowIso);
 
     return this.withDeviceLock(device.id, async () => {
-      if (blastEntry?.protected && plan.unprotectProtectedSessions && plan.revokeSessions) {
-        for (const envRow of blastEntry.environments) {
+      // P2-3: Re-verify active sessions / protected state inside the device mutex to close
+      // any race window where a pairing completed between the outer plan and acquiring the lock.
+      const lockedPlan = await this.planDeleteDevice(device.id, opts);
+      if (lockedPlan.blockedReason === 'device_has_protected_sessions') {
+        throw new CoreError(
+          'CONFLICT',
+          'device_has_protected_sessions',
+          'Device holds protected session(s); unprotect them before removing this device',
+          409,
+        );
+      }
+      if (lockedPlan.blockedReason === 'device_host_unreachable') {
+        throw new CoreError(
+          'CONFLICT',
+          'device_host_unreachable',
+          'Cannot verify 0 active sessions while online host(s) are unreachable; retry when reachable or pass revokeSessions: true',
+          409,
+        );
+      }
+      if (lockedPlan.blockedReason === 'device_has_active_sessions') {
+        throw new CoreError(
+          'CONFLICT',
+          'device_has_active_sessions',
+          'Device still has active session(s) on fleet hosts; pass revokeSessions: true to revoke sessions and remove, or run device.panic_revoke first',
+          409,
+        );
+      }
+      const lockedBlastEntry = lockedPlan.blastEntry ?? blastEntry;
+      if (lockedBlastEntry?.protected && lockedPlan.unprotectProtectedSessions && lockedPlan.revokeSessions) {
+        for (const envRow of lockedBlastEntry.environments) {
           for (const sid of envRow.protectedSessionIds) {
             this.handleRemoveProtectedSession(actor, envRow.envId, sid);
           }
@@ -3119,12 +3557,77 @@ export class OnboardRoutes {
       throw new RedactedError('env_not_found', 'Environment not found', 404);
     }
 
-    // Step 1: Quarantine lost host immediately with sticky 'lost_host' quarantine_reason (P1-1)
-    this.db.updateEnvironmentPolicy(lostEnv.id, {
-      status: 'quarantined',
-      meshEnabled: false,
-      quarantineReason: 'lost_host',
+    // Step 1: Quarantine lost host immediately with sticky 'lost_host' quarantine_reason (P1-1),
+    // revoke all device_env_links targeting lostEnv, and purge onboard_session_hosts rows (P0-2).
+    const lostNowIso = new Date(this.nowFn()).toISOString();
+    const affectedSessionHostRows = this.db.listOnboardSessionHostsByEnv(lostEnv.id);
+    this.db.transaction(() => {
+      this.db.updateEnvironmentPolicy(lostEnv.id, {
+        status: 'quarantined',
+        meshEnabled: false,
+        quarantineReason: 'lost_host',
+      });
+      this.db.markDeviceEnvLinksRevokedForEnv(lostEnv.id, lostNowIso);
+      this.db.deleteOnboardSessionHostsForEnv(lostEnv.id);
     });
+    for (const hr of affectedSessionHostRows) {
+      this.sessionPollCache.delete(hr.session_id);
+    }
+
+    // Best-effort revoke any unredeemed pairing links recorded in onboard_session_hosts for lostEnv
+    const lostControlUrl = this.reconciler.resolveControlUrl(lostEnv);
+    const lostSessionPairingLinkIds = new Set<string>();
+    for (const hr of affectedSessionHostRows) {
+      if (hr.last_pairing_link_id) {
+        lostSessionPairingLinkIds.add(hr.last_pairing_link_id);
+      }
+    }
+    let lostEnvQueuedPairingRevokes = 0;
+    if (lostSessionPairingLinkIds.size > 0) {
+      if (lostEnv.online === 1) {
+        try {
+          const { auth } = await this.reconciler.getValidAuthContext(lostEnv);
+          for (const plId of lostSessionPairingLinkIds) {
+            this.cancelAutoRevoke(lostEnv.id, plId);
+            try {
+              await this.t3Client.revokePairingLink(lostControlUrl, auth, plId);
+              this.db.markMintedPairingLinkRevoked(lostEnv.id, plId);
+              this.db.completePendingPairingLinkRevoke(lostEnv.id, plId);
+            } catch {
+              this.db.enqueuePendingAction({
+                envId: lostEnv.id,
+                actionType: 'revoke_pairing_link',
+                payload: { pairingLinkId: plId },
+                createdBy: `lost-host:${actor}`,
+              });
+              lostEnvQueuedPairingRevokes += 1;
+            }
+          }
+        } catch {
+          for (const plId of lostSessionPairingLinkIds) {
+            this.cancelAutoRevoke(lostEnv.id, plId);
+            this.db.enqueuePendingAction({
+              envId: lostEnv.id,
+              actionType: 'revoke_pairing_link',
+              payload: { pairingLinkId: plId },
+              createdBy: `lost-host:${actor}`,
+            });
+            lostEnvQueuedPairingRevokes += 1;
+          }
+        }
+      } else {
+        for (const plId of lostSessionPairingLinkIds) {
+          this.cancelAutoRevoke(lostEnv.id, plId);
+          this.db.enqueuePendingAction({
+            envId: lostEnv.id,
+            actionType: 'revoke_pairing_link',
+            payload: { pairingLinkId: plId },
+            createdBy: `lost-host:${actor}`,
+          });
+          lostEnvQueuedPairingRevokes += 1;
+        }
+      }
+    }
 
     // Step 1b (P1-1): Revoke any active agent_tokens bound to lostEnv's tailscale_stable_id
     // OR whose last_used_ip matches lostEnv's resolved tailnet IP (with cascade revocation!)
@@ -3176,7 +3679,7 @@ export class OnboardRoutes {
     const revokedPeerSessions: Array<{ peerEnvId: string; sessionId: string }> = [];
     const unlinkedPeers: string[] = [];
     const revokedHumanSessions: Array<{ envId: string; sessionId: string }> = [];
-    let queuedPendingActions = 0;
+    let queuedPendingActions = lostEnvQueuedPairingRevokes;
 
     const otherEnvs = this.db.listEnvironments().filter((e) => e.id !== lostEnv.id);
 
