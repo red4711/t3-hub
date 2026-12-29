@@ -131,7 +131,14 @@ async function registerOwnerPasskey(
   });
   assert.equal(regVerify.status, 200);
   const cookie = extractCookiePair(regVerify.headers['set-cookie']);
-  return { cookie, headers: { ...csrfHeaders, cookie } };
+  return {
+    cookie,
+    headers: {
+      ...csrfHeaders,
+      'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+      cookie,
+    },
+  };
 }
 
 async function sendMcpRpc(
@@ -194,11 +201,12 @@ describe('Stage 22: Scalable Onboard Host Picker UI + v0.3 Worker Pools & Recipe
         online: false,
       });
 
+      const { cookie } = await registerOwnerPasskey(sock, config, ownerIp);
       const [htmlRes, jsRes, cssRes, devicesRes] = await Promise.all([
         unixRequest(sock, { path: '/hub', headers: { 'x-forwarded-for': ownerIp } }),
         unixRequest(sock, { path: '/hub/assets/app.js', headers: { 'x-forwarded-for': ownerIp } }),
         unixRequest(sock, { path: '/hub/assets/app.css', headers: { 'x-forwarded-for': ownerIp } }),
-        unixRequest(sock, { path: '/hub/api/v1/devices', headers: { 'x-forwarded-for': ownerIp } }),
+        unixRequest(sock, { path: '/hub/api/v1/devices', headers: { 'x-forwarded-for': ownerIp, cookie } }),
       ]);
 
       assert.equal(htmlRes.status, 200);
@@ -389,9 +397,9 @@ describe('Stage 22: Scalable Onboard Host Picker UI + v0.3 Worker Pools & Recipe
       const adminSock = await server.listenAdminUnix(config.adminSocketPath);
       assert.ok(adminSock, 'Expected admin socket to listen');
 
-      // Verify schema version bumped to 20
-      assert.equal(CURRENT_SCHEMA_VERSION, 20);
-      assert.equal(server.db.getSchemaVersion(), 20);
+      // Verify schema version >= 20 and matches CURRENT_SCHEMA_VERSION
+      assert.ok(CURRENT_SCHEMA_VERSION >= 20);
+      assert.equal(server.db.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
 
       const { headers: ownerHeaders } = await registerOwnerPasskey(sock, config, ownerIp);
 

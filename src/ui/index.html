@@ -9,7 +9,61 @@
 <body>
   <a href="#main-content" class="skip-link">Skip to main content</a>
 
-  <div class="app-shell">
+  <!-- PASSKEY LOGIN GATE (HARD DOOR: SHOWN UNTIL AUTHENTICATED) -->
+  <section id="login-gate" class="login-gate" aria-label="Control plane sign in">
+    <div class="login-card">
+      <div class="login-header">
+        <div class="login-brand">
+          <svg class="brand-mark" viewBox="0 0 28 28" width="32" height="32" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="25" height="25" rx="6" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.25"/>
+            <line x1="14" y1="8" x2="8.5" y2="19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            <line x1="14" y1="8" x2="19.5" y2="19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            <line x1="8.5" y1="19" x2="19.5" y2="19" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.4" stroke-linecap="round"/>
+            <circle cx="14" cy="8" r="2.8" fill="currentColor"/>
+            <circle cx="8.5" cy="19" r="2.3" fill="currentColor" fill-opacity="0.72"/>
+            <circle cx="19.5" cy="19" r="2.3" fill="currentColor" fill-opacity="0.72"/>
+          </svg>
+          <div>
+            <div class="brand-name">t3-hub</div>
+            <div class="brand-sub">Fleet Control Plane</div>
+          </div>
+        </div>
+        <span id="login-gate-badge" class="badge badge-warn">Passkey Required</span>
+      </div>
+
+      <h1 id="login-gate-title" class="login-title">Sign in with your passkey</h1>
+      <p id="login-gate-subtitle" class="login-subtitle">Authenticate with your hardware passkey to unlock fleet telemetry, mesh controls, and diagnostics.</p>
+
+      <div id="login-gate-notice" class="info-banner hidden" role="status" aria-live="polite"></div>
+
+      <div class="login-actions">
+        <button type="button" id="btn-gate-signin" class="btn btn-primary login-cta">Sign in with Passkey</button>
+        <button type="button" id="btn-gate-bootstrap" class="btn btn-primary login-cta hidden">Register First Passkey</button>
+      </div>
+
+      <div class="login-posture">
+        <div class="login-posture-row">
+          <span class="login-posture-dot" aria-hidden="true"></span>
+          <span>Tailscale WhoIs verified · Hardware WebAuthn UV required</span>
+        </div>
+        <div class="login-posture-row">
+          <span class="login-posture-dot" aria-hidden="true"></span>
+          <span>Zero pre-auth API data exposed · Revocable server-side sessions</span>
+        </div>
+      </div>
+
+      <div class="login-footer">
+        <div class="theme-switcher" role="group" aria-label="Color theme">
+          <button type="button" class="theme-btn active" data-theme-choice="auto" aria-pressed="true">Auto</button>
+          <button type="button" class="theme-btn" data-theme-choice="dark" aria-pressed="false">Dark</button>
+          <button type="button" class="theme-btn" data-theme-choice="light" aria-pressed="false">Light</button>
+        </div>
+        <span id="login-gate-owner" class="login-owner-hint"></span>
+      </div>
+    </div>
+  </section>
+
+  <div id="app-shell" class="app-shell hidden">
     <!-- PERSISTENT LEFT SIDEBAR RAIL -->
     <aside class="sidebar" aria-label="Control plane navigation">
       <div class="sidebar-brand">
@@ -145,9 +199,10 @@
         <div class="auth-bar" id="auth-bar">
           <span id="owner-label" class="owner-label">Checking identity…</span>
           <span id="auth-pill" class="badge badge-warn">Locked</span>
-          <button type="button" id="btn-unlock" class="btn btn-primary btn-sm">Unlock Passkey</button>
+          <button type="button" id="btn-step-up" class="btn btn-secondary btn-sm hidden">Verify Passkey</button>
+          <button type="button" id="btn-unlock" class="btn btn-primary btn-sm">Sign in with Passkey</button>
           <button type="button" id="btn-bootstrap-passkey" class="btn btn-secondary btn-sm hidden">Register First Passkey</button>
-          <button type="button" id="btn-logout" class="btn btn-ghost btn-sm hidden">Lock</button>
+          <button type="button" id="btn-logout" class="btn btn-ghost btn-sm hidden">Sign Out</button>
         </div>
       </header>
 
@@ -758,9 +813,39 @@
             <div class="card-header-row">
               <div>
                 <h3>Passkey &amp; Auth Hygiene</h3>
-                <p id="doctor-passkey-summary" class="hint">Register a backup hardware passkey (YubiKey / secondary device) while unlocked so a single lost authenticator never locks you out of the control plane.</p>
+                <p id="doctor-passkey-summary" class="hint">Register a backup hardware passkey (YubiKey / secondary device) while signed in so a single lost authenticator never locks you out of the control plane.</p>
               </div>
               <button type="button" id="btn-add-backup-passkey" class="btn btn-secondary">Add Backup Passkey</button>
+            </div>
+            <div id="doctor-passkey-list" class="passkey-list"></div>
+          </div>
+
+          <div class="card" id="doctor-sessions-card">
+            <div class="card-header-row">
+              <div>
+                <h3>Active Sessions</h3>
+                <p class="hint">All active browser and CLI passkey sessions for this owner account. Revoking a session immediately invalidates its cookie or CLI token server-side.</p>
+              </div>
+              <div class="actions">
+                <button type="button" id="btn-refresh-sessions" class="btn btn-ghost btn-sm">Refresh</button>
+                <button type="button" id="btn-revoke-other-sessions" class="btn btn-danger btn-sm">Revoke Other Sessions</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Type</th>
+                    <th>Device / Node</th>
+                    <th>Passkey</th>
+                    <th>Last Active</th>
+                    <th>Idle / Absolute Expiry</th>
+                    <th>Step-Up</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="sessions-tbody"></tbody>
+              </table>
             </div>
           </div>
 
@@ -885,6 +970,35 @@
           <button type="button" id="btn-add-passkey-cancel" class="btn btn-ghost">Cancel</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- STEP-UP RE-AUTH MODAL -->
+  <div id="step-up-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="step-up-title">
+    <div class="modal-card">
+      <h3 id="step-up-title">Passkey Verification Required</h3>
+      <p id="step-up-reason" class="hint">This sensitive operation requires a fresh hardware passkey verification.</p>
+      <div class="form-actions">
+        <button type="button" id="btn-step-up-verify" class="btn btn-primary">Verify with Passkey</button>
+        <button type="button" id="btn-step-up-cancel" class="btn btn-ghost">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CLI LOGIN APPROVAL MODAL -->
+  <div id="cli-login-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cli-login-title">
+    <div class="modal-card">
+      <h3 id="cli-login-title">Authorize CLI Login</h3>
+      <p class="hint">Confirm the code below matches your terminal before approving a scoped passkey CLI session.</p>
+      <div class="cli-code-box">
+        <span class="cli-code-label">Confirmation Code</span>
+        <code id="cli-login-code" class="cli-code-value">—</code>
+      </div>
+      <div id="cli-login-meta" class="kv-list"></div>
+      <div class="form-actions">
+        <button type="button" id="btn-cli-approve" class="btn btn-primary">Approve CLI Login</button>
+        <button type="button" id="btn-cli-deny" class="btn btn-danger">Deny</button>
+      </div>
     </div>
   </div>
 

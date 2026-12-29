@@ -43,7 +43,21 @@
   const state = {
     activeTab: 'overview',
     theme: 'auto',
-    auth: { authenticated: false, ownerLogin: '', hasPasskeys: false, sessionExpiresAt: null },
+    auth: {
+      authenticated: false,
+      ownerLogin: '',
+      hasPasskeys: false,
+      bootstrapRequired: false,
+      sessionId: null,
+      sessionExpiresAt: null,
+      sessionAbsoluteExpiresAt: null,
+      elevatedUntil: null,
+      isElevated: false,
+      stepUpTtlSeconds: 600,
+      csrfToken: null,
+    },
+    sessions: [],
+    passkeys: [],
     overview: null,
     environments: [],
     envFilter: '',
@@ -78,10 +92,15 @@
     canaryResultsByEnv: {},
     confirmHandler: null,
     confirmBusy: false,
+    pendingStepUpResolve: null,
+    pendingCliLoginId: null,
+    pendingCliLoginInfo: null,
     lastFocusedBeforeModal: null,
     lastFocusedBeforeDrawer: null,
     lastFocusedBeforeBootstrapModal: null,
     lastFocusedBeforeAddPasskeyModal: null,
+    lastFocusedBeforeStepUpModal: null,
+    lastFocusedBeforeCliModal: null,
   };
 
   const AGENT_SCOPES = [
@@ -832,7 +851,7 @@
     const method = (opts.method || 'GET').toUpperCase();
     const headers = { Accept: 'application/json' };
     if (method !== 'GET' && method !== 'HEAD') {
-      headers['X-T3-Hub-CSRF'] = '1';
+      headers['X-T3-Hub-CSRF'] = (state.auth && state.auth.csrfToken) || '1';
       if (opts.body !== undefined) {
         headers['Content-Type'] = 'application/json';
       }
@@ -851,10 +870,31 @@
       json = null;
     }
     if (!res.ok) {
+      const errCode = json && json.error;
+      if (
+        res.status === 403 &&
+        errCode === 'step_up_required' &&
+        !opts._retriedAfterStepUp &&
+        !opts.skipStepUpPrompt
+      ) {
+        const elevated = await promptStepUpVerification(
+          (json && json.message) || 'This sensitive operation requires fresh passkey verification.',
+        );
+        if (elevated) {
+          return api(path, { ...opts, _retriedAfterStepUp: true });
+        }
+      }
+      if (
+        res.status === 401 &&
+        !path.startsWith('/hub/api/v1/auth/status') &&
+        !path.startsWith('/hub/api/v1/auth/webauthn/')
+      ) {
+        enterLockedGate('Your session expired or was revoked. Sign in with your passkey to continue.');
+      }
       const msg = (json && (json.message || json.error)) || `HTTP ${res.status}`;
       const err = new Error(msg);
       err.status = res.status;
-      err.code = json && json.error;
+      err.code = errCode;
       throw err;
     }
     return json;
@@ -1064,86 +1104,335 @@
     else if (closeBtn) closeBtn.focus();
   }
 
-  // ---- WebAuthn Passkey Bootstrap, Backup Registration & Unlock ----
+  // ---- Hard Door Gate, Passkey Login, Step-Up & Active Sessions ----
+  function formatRelativeRemaining(isoStr) {
+    if (!isoStr) return '';
+    const diffMs = Date.parse(isoStr) - Date.now();
+    if (!Number.isFinite(diffMs) || diffMs <= 0) return 'expired';
+    const totalMins = Math.ceil(diffMs / 60000);
+    if (totalMins < 60) return `${totalMins}m`;
+    const hours = Math.floor(totalMins / 60);
+    if (hours < 48) return `${hours}h`;
+    const days = Math.floor(hours / 24);
+    return `${days}d`;
+  }
+
+  function clearSensitiveState() {
+    if (typeof stopAuditLive === 'function') stopAuditLive();
+    state.overview = null;
+    state.environments = [];
+    state.mesh = null;
+    state.devices = null;
+    state.blastRadius = null;
+    state.workers = null;
+    state.recipes = [];
+    state.pools = [];
+    state.tokens = [];
+    state.tokensLoaded = false;
+    state.doctor = null;
+    state.audit = [];
+    state.auditHasMore = false;
+    state.sessions = [];
+    state.passkeys = [];
+    state.lastMintedLinks = [];
+    if (typeof clearTokenReveal === 'function') clearTokenReveal();
+  }
+
+  function setLoginGateNotice(msg, isError = false) {
+    const notice = $('login-gate-notice');
+    if (!notice) return;
+    if (!msg) {
+      notice.classList.add('hidden');
+      notice.textContent = '';
+      notice.className = 'info-banner hidden';
+      return;
+    }
+    notice.textContent = msg;
+    notice.className = isError ? 'info-banner banner-danger' : 'info-banner';
+  }
+
+  function updateLoginGateUi() {
+    const badge = $('login-gate-badge');
+    const title = $('login-gate-title');
+    const subtitle = $('login-gate-subtitle');
+    const btnSignIn = $('btn-gate-signin');
+    const btnBootstrap = $('btn-gate-bootstrap');
+    const ownerHint = $('login-gate-owner');
+    const hasPasskeys = state.auth && state.auth.hasPasskeys;
+
+    if (ownerHint) {
+      ownerHint.textContent = (state.auth && state.auth.ownerLogin) || '';
+    }
+    if (!hasPasskeys) {
+      if (badge) {
+        badge.textContent = 'First-Run Setup';
+        badge.className = 'badge badge-warn';
+      }
+      if (title) title.textContent = 'Register your first passkey';
+      if (subtitle) {
+        subtitle.textContent =
+          'No passkeys are registered yet. Use the one-time host bootstrap token to register your hardware passkey and open the hub.';
+      }
+      if (btnSignIn) btnSignIn.classList.add('hidden');
+      if (btnBootstrap) btnBootstrap.classList.remove('hidden');
+    } else {
+      if (badge) {
+        badge.textContent = 'Passkey Required';
+        badge.className = 'badge badge-warn';
+      }
+      if (title) title.textContent = 'Sign in with your passkey';
+      if (subtitle) {
+        subtitle.textContent = state.pendingCliLoginId
+          ? 'Sign in with your hardware passkey to review and approve the pending CLI login request.'
+          : 'Authenticate with your hardware passkey to unlock fleet telemetry, mesh controls, and diagnostics.';
+      }
+      if (btnSignIn) btnSignIn.classList.remove('hidden');
+      if (btnBootstrap) btnBootstrap.classList.add('hidden');
+    }
+  }
+
+  function enterLockedGate(noticeMsg = '', isError = false) {
+    clearSensitiveState();
+    state.auth = {
+      ...state.auth,
+      authenticated: false,
+      sessionId: null,
+      sessionExpiresAt: null,
+      sessionAbsoluteExpiresAt: null,
+      elevatedUntil: null,
+      isElevated: false,
+      csrfToken: null,
+    };
+    const drawer = $('drawer');
+    if (drawer && !drawer.classList.contains('hidden')) closeDrawer();
+    const confirmModal = $('confirm-modal');
+    if (confirmModal && !confirmModal.classList.contains('hidden')) closeConfirmModal();
+    const addModal = $('add-passkey-modal');
+    if (addModal && !addModal.classList.contains('hidden')) closeAddPasskeyModal();
+    closeStepUpModal(false);
+    closeCliLoginModal();
+
+    const shell = $('app-shell');
+    const gate = $('login-gate');
+    if (shell) shell.classList.add('hidden');
+    if (gate) gate.classList.remove('hidden');
+    updateLoginGateUi();
+    setLoginGateNotice(noticeMsg, isError);
+  }
+
+  async function enterAuthenticatedShell() {
+    const shell = $('app-shell');
+    const gate = $('login-gate');
+    if (gate) gate.classList.add('hidden');
+    if (shell) shell.classList.remove('hidden');
+    setLoginGateNotice('');
+    await loadOverview();
+    applyHashEnrollPrefill();
+    if (state.pendingCliLoginId) {
+      await openCliLoginApproval(state.pendingCliLoginId);
+    }
+  }
+
   async function refreshAuthStatus() {
     const data = await api('/hub/api/v1/auth/status');
-    state.auth = data;
+    state.auth = {
+      ...state.auth,
+      ...data,
+    };
     $('owner-label').textContent = data.ownerLogin || 'Owner';
     const pill = $('auth-pill');
+    const btnStepUp = $('btn-step-up');
     const btnUnlock = $('btn-unlock');
     const btnBootstrap = $('btn-bootstrap-passkey');
     const btnLogout = $('btn-logout');
     const railHint = $('rail-auth-hint');
 
     if (data.authenticated) {
-      const minsLeft = data.sessionExpiresAt
-        ? Math.max(0, Math.ceil((Date.parse(data.sessionExpiresAt) - Date.now()) / 60000))
-        : 0;
-      pill.textContent = `Unlocked · ${minsLeft}m`;
-      pill.className = 'badge badge-ok';
+      const idleLeft = formatRelativeRemaining(data.sessionExpiresAt);
+      const absLeft = formatRelativeRemaining(data.sessionAbsoluteExpiresAt);
+      if (data.isElevated && data.elevatedUntil) {
+        const elevLeft = formatRelativeRemaining(data.elevatedUntil);
+        pill.textContent = `Elevated · ${elevLeft}`;
+        pill.className = 'badge badge-ok';
+        pill.title = `Passkey step-up active (${elevLeft}). Session idle: ${idleLeft}, absolute: ${absLeft}.`;
+        if (btnStepUp) btnStepUp.classList.add('hidden');
+        if (railHint) railHint.textContent = `Elevated · idle ${idleLeft}`;
+      } else {
+        pill.textContent = `Signed in · ${idleLeft}`;
+        pill.className = 'badge badge-ok';
+        pill.title = `Session idle expires in ${idleLeft} (max lifetime ${absLeft}). Sensitive actions require passkey step-up.`;
+        if (btnStepUp) btnStepUp.classList.remove('hidden');
+        if (railHint) railHint.textContent = `Signed in · idle ${idleLeft}`;
+      }
       btnUnlock.classList.add('hidden');
       btnBootstrap.classList.add('hidden');
       btnLogout.classList.remove('hidden');
-      if (railHint) railHint.textContent = 'Write session unlocked';
     } else if (!data.hasPasskeys) {
       pill.textContent = 'Bootstrap Required';
       pill.className = 'badge badge-warn';
+      if (btnStepUp) btnStepUp.classList.add('hidden');
       btnUnlock.classList.add('hidden');
       btnBootstrap.classList.remove('hidden');
       btnLogout.classList.add('hidden');
       if (railHint) railHint.textContent = 'Bootstrap required';
     } else {
-      pill.textContent = 'Locked (Read-Only)';
+      pill.textContent = 'Locked';
       pill.className = 'badge badge-warn';
+      if (btnStepUp) btnStepUp.classList.add('hidden');
       btnUnlock.classList.remove('hidden');
       btnBootstrap.classList.add('hidden');
       btnLogout.classList.add('hidden');
-      if (railHint) railHint.textContent = 'Read-only mode';
+      if (railHint) railHint.textContent = 'Sign in required';
     }
+    updateLoginGateUi();
+  }
+
+  async function runWebAuthnAssertion(startPath, verifyPath) {
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      throw new Error('WebAuthn is not supported in this browser.');
+    }
+    const start = await api(startPath, { method: 'POST', body: {}, skipStepUpPrompt: true });
+    const pubKey = {
+      ...start.options,
+      challenge: b64urlToBuf(start.options.challenge),
+      allowCredentials: (start.options.allowCredentials || []).map((c) => ({
+        ...c,
+        id: b64urlToBuf(c.id),
+      })),
+    };
+    const assertion = await navigator.credentials.get({ publicKey: pubKey });
+    if (!assertion) throw new Error('Passkey prompt dismissed');
+
+    const response = {
+      id: assertion.id,
+      rawId: bufToB64url(assertion.rawId),
+      type: assertion.type,
+      clientExtensionResults: assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {},
+      response: {
+        clientDataJSON: bufToB64url(assertion.response.clientDataJSON),
+        authenticatorData: bufToB64url(assertion.response.authenticatorData),
+        signature: bufToB64url(assertion.response.signature),
+        userHandle: assertion.response.userHandle ? bufToB64url(assertion.response.userHandle) : undefined,
+      },
+    };
+
+    const verified = await api(verifyPath, {
+      method: 'POST',
+      body: { challengeId: start.challengeId, response },
+      skipStepUpPrompt: true,
+    });
+    if (verified && verified.csrfToken) {
+      state.auth.csrfToken = verified.csrfToken;
+    }
+    return verified;
   }
 
   async function unlockWithPasskey() {
-    if (!window.PublicKeyCredential || !navigator.credentials) {
-      showToast('WebAuthn is not supported in this browser.', true);
-      return false;
-    }
     try {
-      const start = await api('/hub/api/v1/auth/webauthn/login/options', { method: 'POST', body: {} });
-      const pubKey = {
-        ...start.options,
-        challenge: b64urlToBuf(start.options.challenge),
-        allowCredentials: (start.options.allowCredentials || []).map((c) => ({
-          ...c,
-          id: b64urlToBuf(c.id),
-        })),
-      };
-      const assertion = await navigator.credentials.get({ publicKey: pubKey });
-      if (!assertion) throw new Error('Passkey prompt dismissed');
-
-      const response = {
-        id: assertion.id,
-        rawId: bufToB64url(assertion.rawId),
-        type: assertion.type,
-        clientExtensionResults: assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {},
-        response: {
-          clientDataJSON: bufToB64url(assertion.response.clientDataJSON),
-          authenticatorData: bufToB64url(assertion.response.authenticatorData),
-          signature: bufToB64url(assertion.response.signature),
-          userHandle: assertion.response.userHandle ? bufToB64url(assertion.response.userHandle) : undefined,
-        },
-      };
-
-      await api('/hub/api/v1/auth/webauthn/login/verify', {
-        method: 'POST',
-        body: { challengeId: start.challengeId, response },
-      });
+      await runWebAuthnAssertion(
+        '/hub/api/v1/auth/webauthn/login/options',
+        '/hub/api/v1/auth/webauthn/login/verify',
+      );
       await refreshAuthStatus();
-      showToast('Passkey verified. Session unlocked for 10 minutes.');
-      if (state.activeTab === 'tokens') await loadTokens();
+      await enterAuthenticatedShell();
+      showToast('Signed in with passkey.');
       return true;
     } catch (err) {
-      showToast(`Passkey unlock failed: ${err.message}`, true);
+      setLoginGateNotice(`Passkey sign-in failed: ${err.message}`, true);
+      showToast(`Passkey sign-in failed: ${err.message}`, true);
       return false;
+    }
+  }
+
+  async function performStepUpVerification() {
+    const verified = await runWebAuthnAssertion(
+      '/hub/api/v1/auth/webauthn/step-up/options',
+      '/hub/api/v1/auth/webauthn/step-up/verify',
+    );
+    await refreshAuthStatus();
+    return Boolean(verified && verified.verified);
+  }
+
+  function closeStepUpModal(result = false) {
+    const modal = $('step-up-modal');
+    if (modal) modal.classList.add('hidden');
+    const resolver = state.pendingStepUpResolve;
+    state.pendingStepUpResolve = null;
+    const prev = state.lastFocusedBeforeStepUpModal;
+    state.lastFocusedBeforeStepUpModal = null;
+    restoreFocusSafely(prev);
+    if (typeof resolver === 'function') resolver(Boolean(result));
+  }
+
+  function promptStepUpVerification(reasonText) {
+    return new Promise((resolve) => {
+      const modal = $('step-up-modal');
+      if (!modal) {
+        resolve(false);
+        return;
+      }
+      if (typeof state.pendingStepUpResolve === 'function') {
+        state.pendingStepUpResolve(false);
+      }
+      state.pendingStepUpResolve = resolve;
+      state.lastFocusedBeforeStepUpModal = document.activeElement;
+      const reasonEl = $('step-up-reason');
+      if (reasonEl) {
+        reasonEl.textContent =
+          reasonText || 'This sensitive operation requires a fresh hardware passkey verification.';
+      }
+      modal.classList.remove('hidden');
+      const verifyBtn = $('btn-step-up-verify');
+      if (verifyBtn) verifyBtn.focus();
+    });
+  }
+
+  function closeCliLoginModal() {
+    const modal = $('cli-login-modal');
+    if (modal) modal.classList.add('hidden');
+    state.pendingCliLoginInfo = null;
+    const prev = state.lastFocusedBeforeCliModal;
+    state.lastFocusedBeforeCliModal = null;
+    restoreFocusSafely(prev);
+  }
+
+  async function openCliLoginApproval(requestId) {
+    try {
+      const info = await api(`/hub/api/v1/auth/cli/pending/${encodeURIComponent(requestId)}`);
+      state.pendingCliLoginId = null;
+      if (window.location.hash.includes('cli-login=')) {
+        history.replaceState(null, '', window.location.pathname);
+      }
+      if (info.status !== 'pending') {
+        showToast(`CLI login request is already ${info.status}.`, info.status !== 'approved');
+        return;
+      }
+      state.pendingCliLoginInfo = info;
+      state.lastFocusedBeforeCliModal = document.activeElement;
+      const codeEl = $('cli-login-code');
+      if (codeEl) codeEl.textContent = info.userCode || '—';
+      const metaEl = $('cli-login-meta');
+      if (metaEl) {
+        metaEl.replaceChildren(
+          el('span', { class: 'kv-key', text: 'Tailscale Node' }),
+          el('span', { text: info.requesterNodeName || '—' }),
+          el('span', { class: 'kv-key', text: 'Client Host' }),
+          el('span', { text: info.clientLabel || '—' }),
+          el('span', { class: 'kv-key', text: 'Peer IP' }),
+          el('span', { text: info.requesterIp || '—' }),
+          el('span', { class: 'kv-key', text: 'Expires' }),
+          el('span', { text: info.expiresAt ? new Date(info.expiresAt).toLocaleString() : '—' }),
+        );
+      }
+      const modal = $('cli-login-modal');
+      if (modal) {
+        modal.classList.remove('hidden');
+        const approveBtn = $('btn-cli-approve');
+        if (approveBtn) approveBtn.focus();
+      }
+    } catch (err) {
+      state.pendingCliLoginId = null;
+      showToast(`Unable to load CLI login request: ${err.message}`, true);
     }
   }
 
@@ -1183,10 +1472,13 @@
       },
     };
 
-    await api('/hub/api/v1/auth/webauthn/register/verify', {
+    const verified = await api('/hub/api/v1/auth/webauthn/register/verify', {
       method: 'POST',
       body: { challengeId: start.challengeId, response, label },
     });
+    if (verified && verified.csrfToken) {
+      state.auth.csrfToken = verified.csrfToken;
+    }
     await refreshAuthStatus();
   }
 
@@ -1232,7 +1524,8 @@
   async function registerBootstrapPasskey(bootstrapToken, label) {
     await registerPasskeyCeremony({ bootstrapToken, label }, label);
     closeBootstrapModal();
-    showToast('Passkey registered and session unlocked.');
+    await enterAuthenticatedShell();
+    showToast('Passkey registered and signed in.');
   }
 
   async function registerBackupPasskey(label) {
@@ -1240,6 +1533,132 @@
     closeAddPasskeyModal();
     showToast(`Backup passkey "${label}" registered.`);
     if (state.activeTab === 'doctor') await loadDoctor();
+  }
+
+  function renderPasskeysList() {
+    const wrap = $('doctor-passkey-list');
+    const summary = $('doctor-passkey-summary');
+    if (!wrap) return;
+    const list = state.passkeys || [];
+    if (summary) {
+      if (list.length === 1) {
+        summary.textContent =
+          'Warning: Only 1 passkey is registered. Add a backup hardware passkey (YubiKey / secondary device) to prevent control-plane lockout.';
+      } else if (list.length > 1) {
+        summary.textContent = `${list.length} hardware passkeys registered for owner authentication and step-up verification.`;
+      }
+    }
+    if (list.length === 0) {
+      wrap.replaceChildren();
+      return;
+    }
+    wrap.replaceChildren(
+      ...list.map((pk) =>
+        el('div', { class: 'passkey-row' }, [
+          el('div', {}, [
+            el('strong', { text: pk.label || 'Owner Passkey' }),
+            el('div', {
+              class: 'passkey-row-meta',
+              text: `Registered ${new Date(pk.createdAt).toLocaleDateString()}${pk.lastUsedAt ? ` · Last used ${new Date(pk.lastUsedAt).toLocaleString()}` : ''}`,
+            }),
+          ]),
+          el('span', { class: 'badge badge-ok', text: 'UV Passkey' }),
+        ]),
+      ),
+    );
+  }
+
+  function renderActiveSessionsTable() {
+    const tbody = $('sessions-tbody');
+    if (!tbody) return;
+    const list = state.sessions || [];
+    if (list.length === 0) {
+      tbody.replaceChildren(
+        el('tr', {}, [
+          el('td', { colspan: '7', class: 'empty-cell', text: 'No active sessions found.' }),
+        ]),
+      );
+      return;
+    }
+    tbody.replaceChildren(
+      ...list.map((s) => {
+        const kindLabel = s.sessionKind === 'cli' ? 'CLI' : 'Browser';
+        const kindClass = s.sessionKind === 'cli' ? 'badge badge-info' : 'badge badge-ok';
+        const deviceDesc = [s.nodeName || s.lastIp || '—', s.userAgent ? s.userAgent.slice(0, 48) : '']
+          .filter(Boolean)
+          .join(' · ');
+        const idleLeft = formatRelativeRemaining(s.idleExpiresAt);
+        const absLeft = formatRelativeRemaining(s.absoluteExpiresAt);
+        const elevText = s.isElevated
+          ? `Elevated (${formatRelativeRemaining(s.elevatedUntil)})`
+          : 'Standard';
+
+        const revokeBtn = el('button', {
+          type: 'button',
+          class: s.isCurrent ? 'btn btn-ghost btn-sm' : 'btn btn-danger btn-sm',
+          text: s.isCurrent ? 'Sign Out' : 'Revoke',
+          onClick: () => {
+            openConfirmModal({
+              title: s.isCurrent ? 'Sign Out Current Session?' : 'Revoke Active Session?',
+              confirmLabel: s.isCurrent ? 'Sign Out' : 'Revoke Session',
+              danger: true,
+              bodyNodes: [
+                el('p', {
+                  text: s.isCurrent
+                    ? 'Revoking your current session will sign you out immediately and return to the passkey login gate.'
+                    : `Immediately revoke this ${kindLabel} session on ${s.nodeName || s.lastIp || 'unknown node'}?`,
+                }),
+              ],
+              onConfirm: async () => {
+                await api(`/hub/api/v1/auth/sessions/${encodeURIComponent(s.id)}`, {
+                  method: 'DELETE',
+                  body: {},
+                });
+                if (s.isCurrent) {
+                  enterLockedGate('Session revoked. Sign in with your passkey to continue.');
+                  return;
+                }
+                showToast('Session revoked.');
+                await loadSessionsAndPasskeys();
+              },
+            });
+          },
+        });
+
+        return el('tr', {}, [
+          el('td', {}, [
+            el('span', { class: kindClass, text: kindLabel }),
+            s.isCurrent ? el('span', { class: 'badge badge-warn', text: ' Current' }) : null,
+          ]),
+          el('td', { text: deviceDesc }),
+          el('td', { text: s.credentialLabel || 'Passkey' }),
+          el('td', { text: s.lastSeenAt ? new Date(s.lastSeenAt).toLocaleString() : '—' }),
+          el('td', { text: `Idle ${idleLeft} / Max ${absLeft}` }),
+          el('td', {}, [
+            el('span', {
+              class: s.isElevated ? 'badge badge-ok' : 'badge badge-muted',
+              text: elevText,
+            }),
+          ]),
+          el('td', {}, [revokeBtn]),
+        ]);
+      }),
+    );
+  }
+
+  async function loadSessionsAndPasskeys() {
+    try {
+      const [sessRes, pkRes] = await Promise.all([
+        api('/hub/api/v1/auth/sessions'),
+        api('/hub/api/v1/auth/passkeys'),
+      ]);
+      state.sessions = (sessRes && sessRes.sessions) || [];
+      state.passkeys = (pkRes && pkRes.passkeys) || [];
+      renderPasskeysList();
+      renderActiveSessionsTable();
+    } catch {
+      // ignore if locked out mid-load
+    }
   }
 
   // ---- Slide-Over Detail Drawer ----
@@ -6238,6 +6657,7 @@
     state.doctor = report;
     renderDoctorReport(report);
     renderAllOnboardingWizards();
+    await loadSessionsAndPasskeys();
     updateNavBadges();
   }
 
@@ -6319,6 +6739,8 @@
     attachDialogFocusTrap($('drawer'));
     attachDialogFocusTrap($('bootstrap-modal'));
     attachDialogFocusTrap($('add-passkey-modal'));
+    attachDialogFocusTrap($('step-up-modal'));
+    attachDialogFocusTrap($('cli-login-modal'));
     window.addEventListener('resize', syncNavAriaOrientation);
 
     const tabButtons = [...document.querySelectorAll('.tab')];
@@ -6357,6 +6779,10 @@
       if (ev.key !== 'Escape') return;
       if (!$('confirm-modal').classList.contains('hidden')) {
         closeConfirmModal();
+      } else if ($('step-up-modal') && !$('step-up-modal').classList.contains('hidden')) {
+        closeStepUpModal(false);
+      } else if ($('cli-login-modal') && !$('cli-login-modal').classList.contains('hidden')) {
+        closeCliLoginModal();
       } else if (!$('add-passkey-modal').classList.contains('hidden')) {
         closeAddPasskeyModal();
       } else if (!$('bootstrap-modal').classList.contains('hidden')) {
@@ -6376,7 +6802,104 @@
       if (ev.target === $('confirm-modal')) closeConfirmModal();
     });
 
-    // Auth controls
+    // Auth controls & Login Gate
+    const btnGateSignin = $('btn-gate-signin');
+    if (btnGateSignin) btnGateSignin.addEventListener('click', () => void unlockWithPasskey());
+    const btnGateBootstrap = $('btn-gate-bootstrap');
+    if (btnGateBootstrap) btnGateBootstrap.addEventListener('click', openBootstrapModal);
+    const btnStepUp = $('btn-step-up');
+    if (btnStepUp) {
+      btnStepUp.addEventListener('click', async () => {
+        try {
+          const ok = await performStepUpVerification();
+          if (ok) showToast('Passkey step-up verified.');
+        } catch (err) {
+          showToast(`Step-up failed: ${err.message}`, true);
+        }
+      });
+    }
+    const btnStepUpVerify = $('btn-step-up-verify');
+    if (btnStepUpVerify) {
+      btnStepUpVerify.addEventListener('click', async () => {
+        try {
+          const ok = await performStepUpVerification();
+          closeStepUpModal(ok);
+          if (ok) showToast('Passkey verified.');
+        } catch (err) {
+          showToast(`Step-up verification failed: ${err.message}`, true);
+        }
+      });
+    }
+    const btnStepUpCancel = $('btn-step-up-cancel');
+    if (btnStepUpCancel) btnStepUpCancel.addEventListener('click', () => closeStepUpModal(false));
+    const stepUpModal = $('step-up-modal');
+    if (stepUpModal) {
+      stepUpModal.addEventListener('click', (ev) => {
+        if (ev.target === stepUpModal) closeStepUpModal(false);
+      });
+    }
+    const btnCliApprove = $('btn-cli-approve');
+    if (btnCliApprove) {
+      btnCliApprove.addEventListener('click', async () => {
+        const info = state.pendingCliLoginInfo;
+        if (!info) return;
+        try {
+          await api('/hub/api/v1/auth/cli/approve', {
+            method: 'POST',
+            body: { requestId: info.requestId, userCode: info.userCode },
+          });
+          closeCliLoginModal();
+          showToast(`CLI login approved for ${info.requesterNodeName}.`);
+          if (state.activeTab === 'doctor') await loadSessionsAndPasskeys();
+        } catch (err) {
+          showToast(`CLI login approval failed: ${err.message}`, true);
+        }
+      });
+    }
+    const btnCliDeny = $('btn-cli-deny');
+    if (btnCliDeny) {
+      btnCliDeny.addEventListener('click', async () => {
+        const info = state.pendingCliLoginInfo;
+        if (!info) return;
+        try {
+          await api('/hub/api/v1/auth/cli/deny', {
+            method: 'POST',
+            body: { requestId: info.requestId },
+          });
+          closeCliLoginModal();
+          showToast('CLI login request denied.');
+        } catch (err) {
+          showToast(`CLI login deny failed: ${err.message}`, true);
+        }
+      });
+    }
+    const btnRefreshSessions = $('btn-refresh-sessions');
+    if (btnRefreshSessions) {
+      btnRefreshSessions.addEventListener('click', () => void loadSessionsAndPasskeys());
+    }
+    const btnRevokeOthers = $('btn-revoke-other-sessions');
+    if (btnRevokeOthers) {
+      btnRevokeOthers.addEventListener('click', () => {
+        openConfirmModal({
+          title: 'Revoke All Other Active Sessions?',
+          confirmLabel: 'Revoke Other Sessions',
+          danger: true,
+          bodyNodes: [
+            el('p', {
+              text: 'Every other browser and CLI session for this owner account will be revoked immediately server-side. Your current browser session will remain active.',
+            }),
+          ],
+          onConfirm: async () => {
+            const res = await api('/hub/api/v1/auth/sessions/revoke-others', {
+              method: 'POST',
+              body: {},
+            });
+            showToast(`Revoked ${res.revokedCount ?? 0} other session(s).`);
+            await loadSessionsAndPasskeys();
+          },
+        });
+      });
+    }
     $('btn-unlock').addEventListener('click', () => void unlockWithPasskey());
     $('btn-bootstrap-passkey').addEventListener('click', openBootstrapModal);
     $('btn-bootstrap-cancel').addEventListener('click', closeBootstrapModal);
@@ -6396,12 +6919,13 @@
     });
     $('btn-logout').addEventListener('click', async () => {
       try {
-        await api('/hub/api/v1/auth/logout', { method: 'POST', body: {} });
-        await refreshAuthStatus();
-        showToast('Session locked.');
-      } catch (err) {
-        showToast(err.message, true);
+        await api('/hub/api/v1/auth/logout', { method: 'POST', body: {}, skipStepUpPrompt: true });
+      } catch {
+        // Always lock client UI even if session was already expired
       }
+      enterLockedGate('You have signed out. Your session has been revoked.');
+      await refreshAuthStatus().catch(() => {});
+      showToast('Signed out.');
     });
 
     // Backup passkey modal
@@ -6906,17 +7430,34 @@
     window.addEventListener('beforeunload', () => stopAuditLive());
   }
 
+  function captureCliLoginHash() {
+    if (!window.location.hash || window.location.hash.length < 2) return;
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    const reqId = params.get('cli-login');
+    if (reqId && reqId.trim()) {
+      state.pendingCliLoginId = reqId.trim();
+    }
+  }
+
   async function init() {
     initTheme();
     initMeshView();
     syncNavAriaOrientation();
+    captureCliLoginHash();
     wireEvents();
     try {
       await refreshAuthStatus();
-      await loadOverview();
-      applyHashEnrollPrefill();
+      if (state.auth && state.auth.authenticated) {
+        await enterAuthenticatedShell();
+      } else {
+        enterLockedGate(
+          state.pendingCliLoginId
+            ? 'Sign in with your passkey to approve the pending CLI login.'
+            : '',
+        );
+      }
     } catch (err) {
-      showToast(`Startup error: ${err.message}`, true);
+      enterLockedGate(`Unable to verify session: ${err.message}`, true);
     }
   }
 

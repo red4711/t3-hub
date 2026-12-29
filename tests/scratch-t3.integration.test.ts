@@ -222,7 +222,11 @@ describe('integration: real scratch t3 v0.1.15 Lane 1 enroll, approve, DPoP rene
       });
       assert.equal(regVerify.status, 200);
       const cookie = extractCookiePair(regVerify.headers['set-cookie']);
-      const authedHeaders = { ...csrfHeaders, cookie };
+      const authedHeaders = {
+        ...csrfHeaders,
+        'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+        cookie,
+      };
 
       // 2. Mint 1-time pairing code via scratch t3 CLI
       const cli = await runScratchT3Cli(

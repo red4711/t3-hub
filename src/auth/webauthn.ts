@@ -13,15 +13,33 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
-import type { HubConfig } from '../config.ts';
+import {
+  DEFAULT_CLI_LOGIN_TTL_SECONDS,
+  DEFAULT_SESSION_ABSOLUTE_TTL_SECONDS,
+  DEFAULT_SESSION_IDLE_TTL_SECONDS,
+  DEFAULT_STEP_UP_TTL_SECONDS,
+  MAX_SESSION_ABSOLUTE_TTL_SECONDS,
+  type HubConfig,
+} from '../config.ts';
 import { randomTokenBase64Url, sha256Hex, timingSafeEqualStrings } from '../crypto.ts';
-import type { HubDatabase, WebAuthnSessionRecord } from '../db.ts';
+import type {
+  HubDatabase,
+  SessionKind,
+  WebAuthnCredentialRecord,
+  WebAuthnSessionRecord,
+} from '../db.ts';
 import { RedactedError } from '../redact.ts';
 
 export const SESSION_COOKIE_NAME = '__Host-t3hub_session';
+export const CLI_SESSION_TOKEN_PREFIX = 't3s_';
 export const CSRF_HEADER_NAME = 'x-t3-hub-csrf';
+export const CLI_CEREMONY_HEADER_NAME = 'x-t3-hub-cli';
 const CHALLENGE_TTL_MS = 2 * 60 * 1000;
-export const MAX_PENDING_CHALLENGES = 100; // H-28: Cap in-memory WebAuthn challenge map
+export const MAX_PENDING_CHALLENGES = 100; // H-28: Cap pending WebAuthn challenges
+
+const CSRF_HKDF_SALT = Buffer.from('t3-hub:hkdf-sha256:session-csrf:v1', 'utf8');
+const CSRF_HKDF_INFO = Buffer.from('t3-hub:v1:session:csrf-hmac', 'utf8');
+const CLI_USER_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 export const STRICT_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'Content-Security-Policy':
@@ -32,18 +50,55 @@ export const STRICT_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'Cache-Control': 'no-store',
 };
 
-interface PendingChallenge {
-  id: string;
-  challenge: string;
-  ownerLogin: string;
-  kind: 'register' | 'login';
-  label?: string;
-  expiresAtMs: number;
-}
-
 export interface CsrfCheckResult {
   ok: boolean;
   reason?: string;
+}
+
+export interface SessionValidationResult {
+  session: WebAuthnSessionRecord | null;
+  reason?:
+    | 'missing'
+    | 'invalid_format'
+    | 'not_found'
+    | 'revoked'
+    | 'owner_mismatch'
+    | 'kind_mismatch'
+    | 'node_binding_mismatch'
+    | 'idle_expired'
+    | 'absolute_expired';
+}
+
+export interface SanitizedSessionDto {
+  id: string;
+  sessionKind: SessionKind;
+  credentialId: string;
+  credentialLabel: string | null;
+  nodeName: string | null;
+  lastIp: string | null;
+  userAgent: string | null;
+  createdAt: string;
+  lastSeenAt: string;
+  idleExpiresAt: string;
+  absoluteExpiresAt: string;
+  elevatedUntil: string | null;
+  isElevated: boolean;
+  isCurrent: boolean;
+}
+
+export interface SanitizedPasskeyDto {
+  id: string;
+  label: string;
+  transports: string[];
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface SessionContextMeta {
+  nodeStableId?: string | null;
+  nodeName?: string | null;
+  userAgent?: string | null;
+  peerIp?: string | null;
 }
 
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -59,14 +114,34 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return out;
 }
 
+export function hasDuplicateSessionCookie(cookieHeader: string | string[] | undefined): boolean {
+  if (!cookieHeader) return false;
+  const combined = Array.isArray(cookieHeader) ? cookieHeader.join('; ') : cookieHeader;
+  let count = 0;
+  for (const part of combined.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    if (part.slice(0, eqIdx).trim() === SESSION_COOKIE_NAME) {
+      count += 1;
+      if (count > 1) return true;
+    }
+  }
+  return false;
+}
+
+export function sanitizeUserAgent(raw: string | string[] | undefined): string | null {
+  const combined = Array.isArray(raw) ? raw[0] : raw;
+  if (!combined) return null;
+  const cleaned = combined.replace(/[\r\n\t]+/g, ' ').replace(/[^\x20-\x7e]/g, '').trim();
+  return cleaned ? cleaned.slice(0, 160) : null;
+}
+
 /**
  * Formats Set-Cookie for __Host-t3hub_session.
- * Note: RFC 6265bis strictly requires Path=/ (along with Secure and no Domain) for __Host- cookies;
- * browsers silently reject __Host- cookies with a non-root Path. Because t3-hub serves no non-hub
- * content at / (P0-2 cut same-origin apps/web), Path=/ is both RFC-compliant and scoped solely to t3-hub.
+ * RFC 6265bis strictly requires Path=/, Secure, and no Domain for __Host- cookies.
  */
 export function buildSessionSetCookie(rawToken: string, maxAgeSeconds: number): string {
-  const ttl = Math.max(0, Math.min(Math.floor(maxAgeSeconds), 600));
+  const ttl = Math.max(0, Math.min(Math.floor(maxAgeSeconds), MAX_SESSION_ABSOLUTE_TTL_SECONDS));
   return `${SESSION_COOKIE_NAME}=${rawToken}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${ttl}`;
 }
 
@@ -74,9 +149,16 @@ export function buildClearSessionCookie(): string {
   return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`;
 }
 
+/**
+ * Verifies Fetch Metadata (`Origin` + `Sec-Fetch-Site`) and CSRF header.
+ * - When `expectedCsrfToken` is provided (authenticated cookie session), `X-T3-Hub-CSRF` MUST
+ *   match the per-session cryptographic CSRF token via timing-safe comparison.
+ * - When `expectedCsrfToken` is omitted (pre-login WebAuthn ceremonies), `X-T3-Hub-CSRF` MUST be `"1"`.
+ */
 export function verifyCsrfAndOrigin(
   req: Pick<IncomingMessage, 'headers'>,
   expectedOrigin: string,
+  expectedCsrfToken?: string | null,
 ): CsrfCheckResult {
   const originHeader = req.headers['origin'];
   if (typeof originHeader !== 'string' || originHeader !== expectedOrigin) {
@@ -89,7 +171,18 @@ export function verifyCsrfAndOrigin(
   }
 
   const csrfHeader = req.headers[CSRF_HEADER_NAME];
-  if (typeof csrfHeader !== 'string' || csrfHeader !== '1') {
+  if (typeof csrfHeader !== 'string' || csrfHeader.length === 0) {
+    return { ok: false, reason: 'missing_csrf_header' };
+  }
+
+  if (expectedCsrfToken) {
+    if (!timingSafeEqualStrings(csrfHeader, expectedCsrfToken)) {
+      return { ok: false, reason: 'invalid_csrf_token' };
+    }
+    return { ok: true };
+  }
+
+  if (csrfHeader !== '1') {
     return { ok: false, reason: 'missing_csrf_header' };
   }
 
@@ -99,29 +192,84 @@ export function verifyCsrfAndOrigin(
 export interface WebAuthnSessionResult {
   session: WebAuthnSessionRecord;
   rawToken: string;
+  csrfToken: string;
   setCookie: string;
+  rotatedPreviousSession: boolean;
 }
+
+export type WebAuthnServiceConfig = Pick<
+  HubConfig,
+  | 'rpId'
+  | 'origin'
+  | 'ownerLogin'
+  | 'bootstrapToken'
+  | 'sessionTtlSeconds'
+> &
+  Partial<
+    Pick<
+      HubConfig,
+      | 'masterKey'
+      | 'sessionAbsoluteTtlSeconds'
+      | 'sessionIdleTtlSeconds'
+      | 'stepUpTtlSeconds'
+      | 'sessionBindNode'
+      | 'authRateLimitPerMin'
+      | 'authFailLimitPerMin'
+      | 'cliLoginTtlSeconds'
+    >
+  >;
 
 export class WebAuthnService {
   private readonly db: HubDatabase;
-  private readonly config: Pick<
-    HubConfig,
-    'rpId' | 'origin' | 'ownerLogin' | 'bootstrapToken' | 'sessionTtlSeconds'
-  >;
-  private readonly challenges = new Map<string, PendingChallenge>();
+  private readonly config: WebAuthnServiceConfig;
+  private readonly csrfKey: Buffer;
   private readonly nowFn: () => number;
+
+  public readonly absoluteTtlSeconds: number;
+  public readonly idleTtlSeconds: number;
+  public readonly stepUpTtlSeconds: number;
+  public readonly sessionBindNode: boolean;
+  public readonly authRateLimitPerMin: number;
+  public readonly authFailLimitPerMin: number;
+  public readonly cliLoginTtlSeconds: number;
 
   constructor(
     db: HubDatabase,
-    config: Pick<
-      HubConfig,
-      'rpId' | 'origin' | 'ownerLogin' | 'bootstrapToken' | 'sessionTtlSeconds'
-    >,
+    config: WebAuthnServiceConfig,
     nowFn: () => number = () => Date.now(),
   ) {
     this.db = db;
     this.config = config;
     this.nowFn = nowFn;
+
+    const absRaw =
+      config.sessionAbsoluteTtlSeconds ??
+      config.sessionTtlSeconds ??
+      DEFAULT_SESSION_ABSOLUTE_TTL_SECONDS;
+    this.absoluteTtlSeconds = Math.max(30, Math.min(Math.floor(absRaw), MAX_SESSION_ABSOLUTE_TTL_SECONDS));
+
+    const idleRaw = config.sessionIdleTtlSeconds ?? DEFAULT_SESSION_IDLE_TTL_SECONDS;
+    this.idleTtlSeconds = Math.max(30, Math.min(Math.floor(idleRaw), this.absoluteTtlSeconds));
+
+    const stepUpRaw = config.stepUpTtlSeconds ?? DEFAULT_STEP_UP_TTL_SECONDS;
+    this.stepUpTtlSeconds = Math.max(30, Math.min(Math.floor(stepUpRaw), this.absoluteTtlSeconds));
+
+    this.sessionBindNode = config.sessionBindNode !== false;
+    this.authRateLimitPerMin = config.authRateLimitPerMin ?? 20;
+    this.authFailLimitPerMin = config.authFailLimitPerMin ?? 10;
+    this.cliLoginTtlSeconds = config.cliLoginTtlSeconds ?? DEFAULT_CLI_LOGIN_TTL_SECONDS;
+
+    const ikm =
+      config.masterKey && config.masterKey.length === 32
+        ? config.masterKey
+        : crypto.createHash('sha256').update(`${config.rpId}:${config.origin}`, 'utf8').digest();
+    this.csrfKey = Buffer.from(
+      crypto.hkdfSync('sha256', ikm, CSRF_HKDF_SALT, CSRF_HKDF_INFO, 32),
+    );
+  }
+
+  public close(): void {
+    this.csrfKey.fill(0);
   }
 
   public hasRegisteredPasskeys(): boolean {
@@ -129,7 +277,7 @@ export class WebAuthnService {
   }
 
   public getPendingChallengeCount(): number {
-    return this.challenges.size;
+    return this.db.countPendingWebAuthnChallenges(new Date(this.nowFn()).toISOString());
   }
 
   public validateBootstrapToken(candidate: string | undefined): boolean {
@@ -137,43 +285,301 @@ export class WebAuthnService {
     return timingSafeEqualStrings(candidate, this.config.bootstrapToken);
   }
 
-  public validateSessionFromRequest(
-    req: Pick<IncomingMessage, 'headers'>,
-    ownerLogin: string,
-  ): WebAuthnSessionRecord | null {
+  /**
+   * Derives a per-session cryptographic CSRF token via HKDF-HMAC without persisting raw
+   * CSRF tokens in SQLite. Rotates automatically whenever session ID or token hash rotates.
+   */
+  public computeSessionCsrfToken(session: Pick<WebAuthnSessionRecord, 'id' | 'token_hash'>): string {
+    return crypto
+      .createHmac('sha256', this.csrfKey)
+      .update(`${session.id}:${session.token_hash}`, 'utf8')
+      .digest('base64url');
+  }
+
+  public isSessionElevated(session: WebAuthnSessionRecord | null): boolean {
+    if (!session || !session.elevated_until) return false;
+    const elevatedMs = Date.parse(session.elevated_until);
+    return !Number.isNaN(elevatedMs) && elevatedMs > this.nowFn();
+  }
+
+  /**
+   * Dual-bucket DB-backed rate limiter (per-peerIp + global ceiling).
+   * The global bucket ensures an attacker rotating spoofed X-Forwarded-For IPs
+   * under accidental public exposure cannot bypass brute-force rate limiting.
+   */
+  public consumeRateLimit(
+    bucket: string,
+    peerIp: string,
+    limitPerMin = this.authRateLimitPerMin,
+  ): { allowed: boolean; retryAfterSeconds: number; scope?: 'ip' | 'global' } {
+    const nowMs = this.nowFn();
+    const globalLimit = Math.max(limitPerMin * 3, limitPerMin + 10);
+    const globalRes = this.db.consumeAuthRateLimit(
+      `auth:${bucket}:global`,
+      nowMs,
+      60_000,
+      globalLimit,
+    );
+    if (!globalRes.allowed) {
+      return {
+        allowed: false,
+        retryAfterSeconds: globalRes.retryAfterSeconds,
+        scope: 'global',
+      };
+    }
+    const ipRes = this.db.consumeAuthRateLimit(
+      `auth:${bucket}:ip:${peerIp}`,
+      nowMs,
+      60_000,
+      limitPerMin,
+    );
+    if (!ipRes.allowed) {
+      return {
+        allowed: false,
+        retryAfterSeconds: ipRes.retryAfterSeconds,
+        scope: 'ip',
+      };
+    }
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  public isAuthFailureRateLimited(peerIp: string): { limited: boolean; retryAfterSeconds: number } {
+    const nowMs = this.nowFn();
+    const globalLimit = Math.max(this.authFailLimitPerMin * 3, this.authFailLimitPerMin + 10);
+    const globalCheck = this.db.checkAuthRateLimit('auth:fail:global', nowMs, 60_000, globalLimit);
+    if (globalCheck.limited) return globalCheck;
+    return this.db.checkAuthRateLimit(
+      `auth:fail:ip:${peerIp}`,
+      nowMs,
+      60_000,
+      this.authFailLimitPerMin,
+    );
+  }
+
+  public recordAuthFailure(peerIp: string): void {
+    const nowMs = this.nowFn();
+    this.db.recordAuthRateLimitHit(`auth:fail:ip:${peerIp}`, nowMs, 60_000);
+    this.db.recordAuthRateLimitHit('auth:fail:global', nowMs, 60_000);
+  }
+
+  public extractRawSessionCookie(req: Pick<IncomingMessage, 'headers'>): string | null {
     const cookies = parseCookies(req.headers['cookie']);
     const rawToken = cookies[SESSION_COOKIE_NAME];
     if (!rawToken || rawToken.length < 16) return null;
-    return this.validateSessionToken(rawToken, ownerLogin);
+    return rawToken;
+  }
+
+  public validateSessionFromRequestDetailed(
+    req: Pick<IncomingMessage, 'headers'>,
+    ownerLogin: string,
+    context: { nodeStableId?: string | null; peerIp?: string | null } = {},
+  ): SessionValidationResult {
+    const rawToken = this.extractRawSessionCookie(req);
+    if (!rawToken) return { session: null, reason: 'missing' };
+    return this.validateSessionTokenDetailed(rawToken, ownerLogin, {
+      expectedKind: 'browser',
+      nodeStableId: context.nodeStableId,
+      peerIp: context.peerIp,
+    });
+  }
+
+  public validateSessionFromRequest(
+    req: Pick<IncomingMessage, 'headers'>,
+    ownerLogin: string,
+    context: { nodeStableId?: string | null; peerIp?: string | null } = {},
+  ): WebAuthnSessionRecord | null {
+    return this.validateSessionFromRequestDetailed(req, ownerLogin, context).session;
+  }
+
+  public validateCliSessionTokenDetailed(
+    rawBearerToken: string,
+    ownerLogin: string,
+    context: { nodeStableId?: string | null; peerIp?: string | null } = {},
+  ): SessionValidationResult {
+    const trimmed = rawBearerToken.trim();
+    if (!trimmed.startsWith(CLI_SESSION_TOKEN_PREFIX)) {
+      return { session: null, reason: 'invalid_format' };
+    }
+    const rawSecret = trimmed.slice(CLI_SESSION_TOKEN_PREFIX.length);
+    if (rawSecret.length < 32) {
+      return { session: null, reason: 'invalid_format' };
+    }
+    return this.validateSessionTokenDetailed(trimmed, ownerLogin, {
+      expectedKind: 'cli',
+      nodeStableId: context.nodeStableId,
+      peerIp: context.peerIp,
+    });
+  }
+
+  public validateSessionTokenDetailed(
+    rawToken: string,
+    ownerLogin: string,
+    opts: {
+      expectedKind?: SessionKind;
+      nodeStableId?: string | null;
+      peerIp?: string | null;
+    } = {},
+  ): SessionValidationResult {
+    const tokenHash = sha256Hex(rawToken);
+    const nowMs = this.nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const session = this.db.getWebAuthnSessionByHash(tokenHash);
+    if (!session) return { session: null, reason: 'not_found' };
+    if (session.revoked_at !== null) return { session: null, reason: 'revoked' };
+
+    if (session.owner_login.toLowerCase() !== ownerLogin.toLowerCase()) {
+      return { session: null, reason: 'owner_mismatch' };
+    }
+
+    const expectedKind = opts.expectedKind ?? 'browser';
+    const actualKind = (session.session_kind || 'browser') as SessionKind;
+    if (actualKind !== expectedKind) {
+      return { session: null, reason: 'kind_mismatch' };
+    }
+
+    // Tailscale WhoIs node binding defense-in-depth (stolen cookie/token useless on another node)
+    if (this.sessionBindNode && session.bound_node_stable_id) {
+      if (!opts.nodeStableId || opts.nodeStableId !== session.bound_node_stable_id) {
+        return { session: null, reason: 'node_binding_mismatch' };
+      }
+    }
+
+    // Enforce immutable absolute ceiling: created_at + absoluteTtlSeconds and stored absolute_expires_at
+    const storedAbsMs = Date.parse(session.absolute_expires_at || session.expires_at);
+    const policyAbsMs = Date.parse(session.created_at) + this.absoluteTtlSeconds * 1000;
+    const effectiveAbsMs = Number.isNaN(storedAbsMs)
+      ? policyAbsMs
+      : Math.min(storedAbsMs, policyAbsMs);
+
+    if (nowMs >= effectiveAbsMs) {
+      this.db.revokeWebAuthnSession(tokenHash, 'absolute_expired', nowIso);
+      return { session: null, reason: 'absolute_expired' };
+    }
+
+    // Enforce sliding idle deadline
+    const idleDeadlineMs = Date.parse(session.expires_at);
+    if (Number.isNaN(idleDeadlineMs) || nowMs >= idleDeadlineMs) {
+      this.db.revokeWebAuthnSession(tokenHash, 'idle_expired', nowIso);
+      return { session: null, reason: 'idle_expired' };
+    }
+
+    // Slide idle window forward (never exceeding effective absolute ceiling)
+    const nextIdleMs = Math.min(nowMs + this.idleTtlSeconds * 1000, effectiveAbsMs);
+    const nextIdleIso = new Date(nextIdleMs).toISOString();
+    this.db.touchWebAuthnSession(
+      session.id,
+      nowIso,
+      nextIdleIso,
+      opts.peerIp ?? session.last_ip ?? null,
+    );
+
+    return {
+      session: {
+        ...session,
+        last_seen_at: nowIso,
+        expires_at: nextIdleIso,
+        absolute_expires_at: new Date(effectiveAbsMs).toISOString(),
+        last_ip: opts.peerIp ?? session.last_ip ?? null,
+      },
+    };
   }
 
   public validateSessionToken(
     rawToken: string,
     ownerLogin: string,
+    context: { nodeStableId?: string | null; peerIp?: string | null } = {},
   ): WebAuthnSessionRecord | null {
-    const tokenHash = sha256Hex(rawToken);
-    const nowMs = this.nowFn();
-    const nowIso = new Date(nowMs).toISOString();
-    const session = this.db.getActiveWebAuthnSessionByHash(tokenHash, nowIso);
-    if (!session) return null;
-    if (session.owner_login.toLowerCase() !== ownerLogin.toLowerCase()) return null;
-
-    // Enforce hard TTL ceiling (never exceeds created_at + sessionTtlSeconds)
-    const hardDeadlineMs = Date.parse(session.created_at) + this.config.sessionTtlSeconds * 1000;
-    if (nowMs >= hardDeadlineMs) {
-      this.db.revokeWebAuthnSession(tokenHash);
-      return null;
-    }
-
-    this.db.touchWebAuthnSession(session.id, nowIso);
-    return session;
+    return this.validateSessionTokenDetailed(rawToken, ownerLogin, {
+      expectedKind: 'browser',
+      nodeStableId: context.nodeStableId,
+      peerIp: context.peerIp,
+    }).session;
   }
 
-  public revokeSessionFromRequest(req: Pick<IncomingMessage, 'headers'>): boolean {
-    const cookies = parseCookies(req.headers['cookie']);
-    const rawToken = cookies[SESSION_COOKIE_NAME];
-    if (!rawToken) return false;
-    return this.db.revokeWebAuthnSession(sha256Hex(rawToken));
+  public revokeSessionFromRequest(
+    req: Pick<IncomingMessage, 'headers'>,
+    reason = 'logout',
+  ): { revoked: boolean; sessionId: string | null } {
+    const rawToken = this.extractRawSessionCookie(req);
+    if (!rawToken) return { revoked: false, sessionId: null };
+    return this.revokeSessionByRawToken(rawToken, reason);
+  }
+
+  public revokeSessionByRawToken(
+    rawToken: string,
+    reason = 'logout',
+  ): { revoked: boolean; sessionId: string | null } {
+    const tokenHash = sha256Hex(rawToken);
+    const existing = this.db.getWebAuthnSessionByHash(tokenHash);
+    const revoked = this.db.revokeWebAuthnSession(
+      tokenHash,
+      reason,
+      new Date(this.nowFn()).toISOString(),
+    );
+    return { revoked, sessionId: existing?.id ?? null };
+  }
+
+  public listActiveSessions(
+    ownerLogin: string,
+    currentSessionId?: string | null,
+  ): SanitizedSessionDto[] {
+    const nowMs = this.nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const creds = this.db.listWebAuthnCredentials(ownerLogin);
+    const labelByCred = new Map<string, string>(creds.map((c) => [c.id, c.label]));
+    const rows = this.db.listActiveWebAuthnSessions(ownerLogin, nowIso);
+    return rows.map((row) => ({
+      id: row.id,
+      sessionKind: (row.session_kind || 'browser') as SessionKind,
+      credentialId: row.credential_id,
+      credentialLabel: labelByCred.get(row.credential_id) ?? null,
+      nodeName: row.bound_node_name ?? null,
+      lastIp: row.last_ip ?? null,
+      userAgent: row.user_agent ?? null,
+      createdAt: row.created_at,
+      lastSeenAt: row.last_seen_at,
+      idleExpiresAt: row.expires_at,
+      absoluteExpiresAt: row.absolute_expires_at || row.expires_at,
+      elevatedUntil: row.elevated_until ?? null,
+      isElevated: this.isSessionElevated(row),
+      isCurrent: Boolean(currentSessionId && row.id === currentSessionId),
+    }));
+  }
+
+  public listPasskeys(ownerLogin: string): SanitizedPasskeyDto[] {
+    return this.db.listWebAuthnCredentials(ownerLogin).map((c: WebAuthnCredentialRecord) => ({
+      id: c.id,
+      label: c.label,
+      transports: safeParseTransports(c.transports_json),
+      createdAt: c.created_at,
+      lastUsedAt: c.last_used_at,
+    }));
+  }
+
+  public revokeSessionById(
+    sessionId: string,
+    ownerLogin: string,
+    reason = 'user_revoked',
+  ): boolean {
+    return this.db.revokeWebAuthnSessionById(
+      sessionId,
+      ownerLogin,
+      reason,
+      new Date(this.nowFn()).toISOString(),
+    );
+  }
+
+  public revokeOtherSessions(
+    ownerLogin: string,
+    currentSessionId: string,
+    reason = 'revoke_others',
+  ): number {
+    return this.db.revokeOtherWebAuthnSessions(
+      ownerLogin,
+      currentSessionId,
+      reason,
+      new Date(this.nowFn()).toISOString(),
+    );
   }
 
   public async startRegistration(params: {
@@ -199,9 +605,13 @@ export class WebAuthnService {
         'Active WebAuthn session required to register additional passkeys',
         401,
       );
+    } else if (!this.isSessionElevated(params.activeSession)) {
+      throw new RedactedError(
+        'step_up_required',
+        'Fresh passkey verification (step-up) required to register additional passkeys',
+        403,
+      );
     }
-
-    this.pruneExpiredChallenges();
 
     const options = await generateRegistrationOptions({
       rpName: 't3-hub',
@@ -220,14 +630,18 @@ export class WebAuthnService {
       })),
     });
 
+    const nowMs = this.nowFn();
     const challengeId = crypto.randomUUID();
-    this.storeChallenge(challengeId, {
+    this.db.insertWebAuthnChallenge({
       id: challengeId,
       challenge: options.challenge,
       ownerLogin: params.ownerLogin,
       kind: 'register',
+      sessionId: params.activeSession?.id ?? null,
       label: (params.label?.trim() || 'Owner Passkey').slice(0, 80),
-      expiresAtMs: this.nowFn() + CHALLENGE_TTL_MS,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + CHALLENGE_TTL_MS).toISOString(),
+      maxPending: MAX_PENDING_CHALLENGES,
     });
 
     return { challengeId, options };
@@ -238,8 +652,16 @@ export class WebAuthnService {
     challengeId: string;
     response: RegistrationResponseJSON;
     label?: string;
+    previousSessionId?: string | null;
+    context?: SessionContextMeta;
   }): Promise<{ credentialId: string; session: WebAuthnSessionResult }> {
-    const pending = this.consumeChallenge(params.challengeId, params.ownerLogin, 'register');
+    const pending = this.consumeChallenge({
+      challengeId: params.challengeId,
+      ownerLogin: params.ownerLogin,
+      expectedKind: 'register',
+      expectedSessionId:
+        this.db.countWebAuthnCredentials() > 0 ? (params.previousSessionId ?? null) : undefined,
+    });
 
     const verification = await verifyRegistrationResponse({
       response: params.response,
@@ -251,7 +673,11 @@ export class WebAuthnService {
     });
 
     if (!verification.verified || !verification.registrationInfo) {
-      throw new RedactedError('webauthn_registration_failed', 'Passkey registration verification failed', 403);
+      throw new RedactedError(
+        'webauthn_registration_failed',
+        'Passkey registration verification failed',
+        403,
+      );
     }
 
     const { credential } = verification.registrationInfo;
@@ -266,7 +692,12 @@ export class WebAuthnService {
       transports: credential.transports ?? [],
     });
 
-    const session = this.createSession(params.ownerLogin, credential.id);
+    const session = this.createBrowserSession({
+      ownerLogin: params.ownerLogin,
+      credentialId: credential.id,
+      previousSessionId: params.previousSessionId ?? null,
+      context: params.context,
+    });
     return { credentialId: credential.id, session };
   }
 
@@ -282,7 +713,69 @@ export class WebAuthnService {
       );
     }
 
-    this.pruneExpiredChallenges();
+    const options = await generateAuthenticationOptions({
+      rpID: this.config.rpId,
+      timeout: 60_000,
+      userVerification: 'required',
+      allowCredentials: creds.map((c) => ({
+        id: c.id,
+        transports: safeParseTransports(c.transports_json),
+      })),
+    });
+
+    const nowMs = this.nowFn();
+    const challengeId = crypto.randomUUID();
+    this.db.insertWebAuthnChallenge({
+      id: challengeId,
+      challenge: options.challenge,
+      ownerLogin,
+      kind: 'login',
+      sessionId: null,
+      label: null,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + CHALLENGE_TTL_MS).toISOString(),
+      maxPending: MAX_PENDING_CHALLENGES,
+    });
+
+    return { challengeId, options };
+  }
+
+  public async finishAuthentication(params: {
+    ownerLogin: string;
+    challengeId: string;
+    response: AuthenticationResponseJSON;
+    previousSessionId?: string | null;
+    context?: SessionContextMeta;
+  }): Promise<{ credentialId: string; session: WebAuthnSessionResult }> {
+    const pending = this.consumeChallenge({
+      challengeId: params.challengeId,
+      ownerLogin: params.ownerLogin,
+      expectedKind: 'login',
+    });
+
+    const stored = await this.verifyAssertionAgainstStoredPasskey({
+      ownerLogin: params.ownerLogin,
+      challenge: pending.challenge,
+      response: params.response,
+    });
+
+    const session = this.createBrowserSession({
+      ownerLogin: params.ownerLogin,
+      credentialId: stored.id,
+      previousSessionId: params.previousSessionId ?? null,
+      context: params.context,
+    });
+    return { credentialId: stored.id, session };
+  }
+
+  public async startStepUp(
+    ownerLogin: string,
+    activeSession: WebAuthnSessionRecord,
+  ): Promise<{ challengeId: string; options: PublicKeyCredentialRequestOptionsJSON }> {
+    const creds = this.db.listWebAuthnCredentials(ownerLogin);
+    if (creds.length === 0) {
+      throw new RedactedError('no_passkeys_registered', 'No WebAuthn passkeys registered', 409);
+    }
 
     const options = await generateAuthenticationOptions({
       rpID: this.config.rpId,
@@ -294,33 +787,375 @@ export class WebAuthnService {
       })),
     });
 
+    const nowMs = this.nowFn();
     const challengeId = crypto.randomUUID();
-    this.storeChallenge(challengeId, {
+    this.db.insertWebAuthnChallenge({
       id: challengeId,
       challenge: options.challenge,
       ownerLogin,
-      kind: 'login',
-      expiresAtMs: this.nowFn() + CHALLENGE_TTL_MS,
+      kind: 'step_up',
+      sessionId: activeSession.id,
+      label: null,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + CHALLENGE_TTL_MS).toISOString(),
+      maxPending: MAX_PENDING_CHALLENGES,
     });
 
     return { challengeId, options };
   }
 
-  public async finishAuthentication(params: {
+  public async finishStepUp(params: {
     ownerLogin: string;
+    activeSession: WebAuthnSessionRecord;
     challengeId: string;
     response: AuthenticationResponseJSON;
-  }): Promise<{ credentialId: string; session: WebAuthnSessionResult }> {
-    const pending = this.consumeChallenge(params.challengeId, params.ownerLogin, 'login');
+    context?: SessionContextMeta;
+  }): Promise<{ credentialId: string; oldSessionId: string; session: WebAuthnSessionResult }> {
+    const pending = this.consumeChallenge({
+      challengeId: params.challengeId,
+      ownerLogin: params.ownerLogin,
+      expectedKind: 'step_up',
+      expectedSessionId: params.activeSession.id,
+    });
 
+    const stored = await this.verifyAssertionAgainstStoredPasskey({
+      ownerLogin: params.ownerLogin,
+      challenge: pending.challenge,
+      response: params.response,
+    });
+
+    // Preserve original absolute ceiling on step-up rotation so step-up never infinitely extends absolute lifetime
+    const existingAbsMs = Date.parse(
+      params.activeSession.absolute_expires_at || params.activeSession.expires_at,
+    );
+    const nowMs = this.nowFn();
+    const maxRemainingAbsMs = Math.max(
+      nowMs + 30_000,
+      Number.isNaN(existingAbsMs) ? nowMs + this.absoluteTtlSeconds * 1000 : existingAbsMs,
+    );
+
+    const session = this.createBrowserSession({
+      ownerLogin: params.ownerLogin,
+      credentialId: stored.id,
+      previousSessionId: params.activeSession.id,
+      preserveAbsoluteExpiresAtMs: maxRemainingAbsMs,
+      context: {
+        nodeStableId: params.context?.nodeStableId ?? params.activeSession.bound_node_stable_id,
+        nodeName: params.context?.nodeName ?? params.activeSession.bound_node_name,
+        userAgent: params.context?.userAgent ?? params.activeSession.user_agent,
+        peerIp: params.context?.peerIp ?? params.activeSession.last_ip,
+      },
+    });
+
+    return {
+      credentialId: stored.id,
+      oldSessionId: params.activeSession.id,
+      session,
+    };
+  }
+
+  // ---- CLI Browser-Passkey Login Ceremony ----
+
+  public startCliLogin(params: {
+    ownerLogin: string;
+    verifierHash: string;
+    nodeStableId: string;
+    nodeName: string;
+    peerIp: string;
+    clientLabel?: string;
+    stepUpOnly?: boolean;
+  }): {
+    requestId: string;
+    userCode: string;
+    verificationUrl: string;
+    expiresAt: string;
+    pollIntervalMs: number;
+  } {
+    if (!/^[0-9a-f]{64}$/i.test(params.verifierHash)) {
+      throw new RedactedError(
+        'invalid_verifier_hash',
+        'verifierHash must be a 64-character hex SHA-256 digest',
+        400,
+      );
+    }
+    if (!params.nodeStableId) {
+      throw new RedactedError(
+        'missing_node_identity',
+        'Tailscale node StableID is required for CLI login binding',
+        403,
+      );
+    }
+
+    const nowMs = this.nowFn();
+    const requestId = crypto.randomUUID();
+    const userCode = generateCliUserCode();
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + this.cliLoginTtlSeconds * 1000).toISOString();
+    const label = params.clientLabel ? params.clientLabel.trim().slice(0, 80) : null;
+
+    this.db.insertCliLoginRequest({
+      id: requestId,
+      userCode,
+      verifierHash: params.verifierHash.toLowerCase(),
+      ownerLogin: params.ownerLogin,
+      requesterNodeStableId: params.nodeStableId,
+      requesterNodeName: params.nodeName || params.peerIp,
+      requesterIp: params.peerIp,
+      clientLabel: label,
+      stepUpOnly: params.stepUpOnly === true,
+      createdAt,
+      expiresAt,
+    });
+
+    const verificationUrl = `${this.config.origin}/hub#cli-login=${encodeURIComponent(requestId)}`;
+    return {
+      requestId,
+      userCode,
+      verificationUrl,
+      expiresAt,
+      pollIntervalMs: 2000,
+    };
+  }
+
+  public getPendingCliLogin(
+    requestId: string,
+    ownerLogin: string,
+  ): {
+    requestId: string;
+    userCode: string;
+    status: string;
+    requesterNodeName: string;
+    requesterIp: string;
+    clientLabel: string | null;
+    stepUpOnly: boolean;
+    createdAt: string;
+    expiresAt: string;
+  } {
+    const row = this.db.getCliLoginRequestById(requestId);
+    if (!row || row.owner_login.toLowerCase() !== ownerLogin.toLowerCase()) {
+      throw new RedactedError('cli_login_not_found', 'CLI login request not found', 404);
+    }
+    const expired = Date.parse(row.expires_at) <= this.nowFn();
+    return {
+      requestId: row.id,
+      userCode: row.user_code,
+      status: expired && row.status === 'pending' ? 'expired' : row.status,
+      requesterNodeName: row.requester_node_name,
+      requesterIp: row.requester_ip,
+      clientLabel: row.client_label,
+      stepUpOnly: row.step_up_only === 1,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  public approveCliLogin(params: {
+    requestId: string;
+    ownerLogin: string;
+    activeSession: WebAuthnSessionRecord;
+    userCode?: string;
+  }): { approved: true; issuedSessionId: string; requesterNodeName: string } {
+    if (!this.isSessionElevated(params.activeSession)) {
+      throw new RedactedError(
+        'step_up_required',
+        'Fresh passkey verification (step-up) required to approve a CLI login',
+        403,
+      );
+    }
+
+    const row = this.db.getCliLoginRequestById(params.requestId);
+    if (!row || row.owner_login.toLowerCase() !== params.ownerLogin.toLowerCase()) {
+      throw new RedactedError('cli_login_not_found', 'CLI login request not found', 404);
+    }
+    const nowMs = this.nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    if (row.status !== 'pending' || Date.parse(row.expires_at) <= nowMs) {
+      throw new RedactedError(
+        'cli_login_not_pending',
+        'CLI login request is expired or already resolved',
+        409,
+      );
+    }
+    if (
+      typeof params.userCode !== 'string' ||
+      params.userCode.trim().length === 0 ||
+      !timingSafeEqualStrings(params.userCode.trim().toUpperCase(), row.user_code.toUpperCase())
+    ) {
+      throw new RedactedError(
+        'cli_user_code_mismatch',
+        'Confirmation code is required and must match the CLI login request',
+        400,
+      );
+    }
+
+    // Mint a dedicated CLI session bound to the requesting CLI's Tailscale StableID
+    const cliSession = this.createCliSession({
+      ownerLogin: params.ownerLogin,
+      credentialId: params.activeSession.credential_id,
+      nodeStableId: row.requester_node_stable_id,
+      nodeName: row.requester_node_name,
+      clientLabel: row.client_label,
+      peerIp: row.requester_ip,
+    });
+
+    const ok = this.db.approveCliLoginRequest({
+      id: row.id,
+      ownerLogin: params.ownerLogin,
+      approvedBySessionId: params.activeSession.id,
+      approvedCredentialId: params.activeSession.credential_id,
+      issuedSessionId: cliSession.session.id,
+      rawToken: cliSession.rawToken,
+      nowIso,
+    });
+    if (!ok) {
+      // Roll back minted CLI session if approval race occurred
+      this.db.revokeWebAuthnSessionById(
+        cliSession.session.id,
+        params.ownerLogin,
+        'approval_race_rollback',
+        nowIso,
+      );
+      throw new RedactedError(
+        'cli_login_not_pending',
+        'CLI login request is expired or already resolved',
+        409,
+      );
+    }
+
+    return {
+      approved: true,
+      issuedSessionId: cliSession.session.id,
+      requesterNodeName: row.requester_node_name,
+    };
+  }
+
+  public denyCliLogin(requestId: string, ownerLogin: string): boolean {
+    return this.db.denyCliLoginRequest(requestId, ownerLogin, new Date(this.nowFn()).toISOString());
+  }
+
+  public pollCliLogin(params: {
+    requestId: string;
+    verifier: string;
+    ownerLogin: string;
+    nodeStableId: string;
+  }):
+    | { status: 'pending'; expiresAt: string }
+    | { status: 'denied' | 'expired' }
+    | {
+        status: 'approved';
+        token: string;
+        sessionId: string;
+        idleExpiresAt: string;
+        absoluteExpiresAt: string;
+        elevatedUntil: string | null;
+      } {
+    const row = this.db.getCliLoginRequestById(params.requestId);
+    // Uniform 403 error across missing requestId, wrong Tailscale node, and wrong verifier
+    // to prevent requestId existence or binding enumeration oracles under public exposure.
+    const candidateHash = sha256Hex(params.verifier);
+    if (
+      !row ||
+      row.owner_login.toLowerCase() !== params.ownerLogin.toLowerCase() ||
+      !params.nodeStableId ||
+      params.nodeStableId !== row.requester_node_stable_id ||
+      !timingSafeEqualStrings(candidateHash, row.verifier_hash)
+    ) {
+      throw new RedactedError('cli_login_denied', 'CLI login verification failed', 403);
+    }
+
+    const nowMs = this.nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    if (Date.parse(row.expires_at) <= nowMs && row.status !== 'consumed') {
+      return { status: 'expired' };
+    }
+    if (row.status === 'pending') {
+      return { status: 'pending', expiresAt: row.expires_at };
+    }
+    if (row.status === 'denied') {
+      return { status: 'denied' };
+    }
+    if (row.status !== 'approved') {
+      return { status: 'expired' };
+    }
+
+    const consumed = this.db.consumeApprovedCliLoginRequest(row.id, nowIso);
+    if (!consumed) {
+      return { status: 'expired' };
+    }
+    const sess = this.db.getWebAuthnSessionById(consumed.issuedSessionId);
+    if (!sess) {
+      return { status: 'expired' };
+    }
+    return {
+      status: 'approved',
+      token: consumed.rawToken,
+      sessionId: sess.id,
+      idleExpiresAt: sess.expires_at,
+      absoluteExpiresAt: sess.absolute_expires_at,
+      elevatedUntil: sess.elevated_until,
+    };
+  }
+
+  public createCliSession(params: {
+    ownerLogin: string;
+    credentialId: string;
+    nodeStableId: string;
+    nodeName: string;
+    clientLabel?: string | null;
+    peerIp?: string | null;
+  }): { session: WebAuthnSessionRecord; rawToken: string } {
+    const nowMs = this.nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const absMs = nowMs + this.absoluteTtlSeconds * 1000;
+    const idleMs = Math.min(nowMs + this.idleTtlSeconds * 1000, absMs);
+    const elevatedMs = Math.min(nowMs + this.stepUpTtlSeconds * 1000, absMs);
+
+    const rawToken = `${CLI_SESSION_TOKEN_PREFIX}${randomTokenBase64Url(32)}`;
+    const tokenHash = sha256Hex(rawToken);
+    const id = crypto.randomUUID();
+
+    this.db.insertWebAuthnSession({
+      id,
+      tokenHash,
+      ownerLogin: params.ownerLogin,
+      credentialId: params.credentialId,
+      sessionKind: 'cli',
+      createdAt: nowIso,
+      expiresAt: new Date(idleMs).toISOString(),
+      absoluteExpiresAt: new Date(absMs).toISOString(),
+      elevatedUntil: new Date(elevatedMs).toISOString(),
+      boundNodeStableId: params.nodeStableId,
+      boundNodeName: params.nodeName,
+      userAgent: params.clientLabel ? `t3-hub-cli (${params.clientLabel})` : 't3-hub-cli',
+      lastIp: params.peerIp ?? null,
+    });
+
+    const session = this.db.getWebAuthnSessionById(id);
+    if (!session) {
+      throw new Error('Failed to retrieve newly created CLI session');
+    }
+    return { session, rawToken };
+  }
+
+  // ---- Internal helpers ----
+
+  private async verifyAssertionAgainstStoredPasskey(params: {
+    ownerLogin: string;
+    challenge: string;
+    response: AuthenticationResponseJSON;
+  }): Promise<WebAuthnCredentialRecord> {
     const stored = this.db.getWebAuthnCredentialById(params.response.id);
     if (!stored || stored.owner_login.toLowerCase() !== params.ownerLogin.toLowerCase()) {
-      throw new RedactedError('unknown_credential', 'Unknown WebAuthn credential', 403);
+      throw new RedactedError(
+        'webauthn_auth_failed',
+        'Passkey authentication verification failed',
+        403,
+      );
     }
 
     const verification = await verifyAuthenticationResponse({
       response: params.response,
-      expectedChallenge: pending.challenge,
+      expectedChallenge: params.challenge,
       expectedOrigin: this.config.origin,
       expectedRPID: this.config.rpId,
       requireUserVerification: true,
@@ -333,86 +1168,106 @@ export class WebAuthnService {
     });
 
     if (!verification.verified) {
-      throw new RedactedError('webauthn_auth_failed', 'Passkey authentication verification failed', 403);
+      throw new RedactedError(
+        'webauthn_auth_failed',
+        'Passkey authentication verification failed',
+        403,
+      );
     }
 
     this.db.updateWebAuthnCredentialCounter(
       stored.id,
       verification.authenticationInfo.newCounter,
     );
-
-    const session = this.createSession(params.ownerLogin, stored.id);
-    return { credentialId: stored.id, session };
+    return stored;
   }
 
-  private createSession(ownerLogin: string, credentialId: string): WebAuthnSessionResult {
+  private createBrowserSession(params: {
+    ownerLogin: string;
+    credentialId: string;
+    previousSessionId?: string | null;
+    preserveAbsoluteExpiresAtMs?: number;
+    context?: SessionContextMeta;
+  }): WebAuthnSessionResult {
     const nowMs = this.nowFn();
-    const ttlSec = Math.min(this.config.sessionTtlSeconds, 600);
-    const expiresAt = new Date(nowMs + ttlSec * 1000).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
+    const absMs =
+      params.preserveAbsoluteExpiresAtMs !== undefined
+        ? Math.min(params.preserveAbsoluteExpiresAtMs, nowMs + this.absoluteTtlSeconds * 1000)
+        : nowMs + this.absoluteTtlSeconds * 1000;
+    const idleMs = Math.min(nowMs + this.idleTtlSeconds * 1000, absMs);
+    const elevatedMs = Math.min(nowMs + this.stepUpTtlSeconds * 1000, absMs);
+    const cookieMaxAgeSec = Math.max(1, Math.floor((absMs - nowMs) / 1000));
+
     const rawToken = randomTokenBase64Url(32);
     const tokenHash = sha256Hex(rawToken);
     const id = crypto.randomUUID();
 
-    this.db.insertWebAuthnSession({
-      id,
-      tokenHash,
-      ownerLogin,
-      credentialId,
-      expiresAt,
+    this.db.rotateWebAuthnSession({
+      oldSessionId: params.previousSessionId ?? null,
+      nowIso,
+      newSession: {
+        id,
+        tokenHash,
+        ownerLogin: params.ownerLogin,
+        credentialId: params.credentialId,
+        sessionKind: 'browser',
+        createdAt: nowIso,
+        expiresAt: new Date(idleMs).toISOString(),
+        absoluteExpiresAt: new Date(absMs).toISOString(),
+        elevatedUntil: new Date(elevatedMs).toISOString(),
+        boundNodeStableId: params.context?.nodeStableId ?? null,
+        boundNodeName: params.context?.nodeName ?? null,
+        userAgent: params.context?.userAgent ?? null,
+        lastIp: params.context?.peerIp ?? null,
+      },
     });
 
-    const session = this.db.getActiveWebAuthnSessionByHash(tokenHash, new Date(nowMs).toISOString());
+    const session = this.db.getActiveWebAuthnSessionByHash(tokenHash, nowIso);
     if (!session) {
       throw new Error('Failed to retrieve newly created WebAuthn session');
     }
+
     return {
       session,
       rawToken,
-      setCookie: buildSessionSetCookie(rawToken, ttlSec),
+      csrfToken: this.computeSessionCsrfToken(session),
+      setCookie: buildSessionSetCookie(rawToken, cookieMaxAgeSec),
+      rotatedPreviousSession: Boolean(params.previousSessionId),
     };
   }
 
-  private consumeChallenge(
-    challengeId: string,
-    ownerLogin: string,
-    expectedKind: 'register' | 'login',
-  ): PendingChallenge {
-    const pending = this.challenges.get(challengeId);
-    this.challenges.delete(challengeId);
-    if (!pending) {
-      throw new RedactedError('invalid_challenge', 'Missing, expired, or already used WebAuthn challenge', 403);
+  private consumeChallenge(params: {
+    challengeId: string;
+    ownerLogin: string;
+    expectedKind: 'register' | 'login' | 'step_up';
+    expectedSessionId?: string | null;
+  }) {
+    const res = this.db.consumeWebAuthnChallenge({
+      id: params.challengeId,
+      ownerLogin: params.ownerLogin,
+      kind: params.expectedKind,
+      nowIso: new Date(this.nowFn()).toISOString(),
+      expectedSessionId: params.expectedSessionId,
+    });
+    if (!res.ok) {
+      throw new RedactedError(
+        'webauthn_auth_failed',
+        'WebAuthn verification failed',
+        403,
+      );
     }
-    if (pending.expiresAtMs < this.nowFn()) {
-      throw new RedactedError('challenge_expired', 'WebAuthn challenge expired', 403);
-    }
-    if (
-      pending.kind !== expectedKind ||
-      pending.ownerLogin.toLowerCase() !== ownerLogin.toLowerCase()
-    ) {
-      throw new RedactedError('challenge_mismatch', 'WebAuthn challenge does not match request', 403);
-    }
-    return pending;
+    return res.record;
   }
+}
 
-  private storeChallenge(challengeId: string, entry: PendingChallenge): void {
-    this.pruneExpiredChallenges();
-    // H-28: Cap in-memory challenge map at 100 entries, evicting oldest
-    while (this.challenges.size >= MAX_PENDING_CHALLENGES) {
-      const oldestKey = this.challenges.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.challenges.delete(oldestKey);
-    }
-    this.challenges.set(challengeId, entry);
+function generateCliUserCode(): string {
+  const bytes = crypto.randomBytes(8);
+  let raw = '';
+  for (let i = 0; i < 8; i++) {
+    raw += CLI_USER_CODE_ALPHABET[bytes[i]! % CLI_USER_CODE_ALPHABET.length];
   }
-
-  private pruneExpiredChallenges(): void {
-    const nowMs = this.nowFn();
-    for (const [id, entry] of this.challenges) {
-      if (entry.expiresAtMs <= nowMs) {
-        this.challenges.delete(id);
-      }
-    }
-  }
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
 }
 
 function safeParseTransports(jsonStr: string): AuthenticatorTransportFuture[] {

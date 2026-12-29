@@ -591,6 +591,18 @@ export class PoolService {
           403,
         );
       }
+      if (
+        actor.kind === 'passkey' &&
+        actor.isElevated === false &&
+        input['dryRun'] !== true
+      ) {
+        throw new CoreError(
+          'FORBIDDEN',
+          'step_up_required',
+          'Raising pool maxTotal requires fresh passkey verification (step-up)',
+          403,
+        );
+      }
     }
 
     assertValidPoolBounds(nextMinIdle, nextMaxTotal);

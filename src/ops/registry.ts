@@ -18,7 +18,7 @@ function resolveActorScopes(actor: Actor): readonly AgentScope[] {
   }
   if (actor.kind === 'passkey') {
     if (actor.authenticated === false) {
-      return ['read'];
+      return [];
     }
     return actor.scopes ?? AGENT_SCOPES;
   }
@@ -87,8 +87,8 @@ export class OperationRegistry {
         if (actor.kind === 'passkey' && actor.authenticated === false) {
           throw new CoreError(
             'UNAUTHORIZED',
-            'webauthn_required',
-            'Active WebAuthn passkey session required for state-changing requests',
+            'session_required',
+            'Authenticated passkey session required',
             401,
           );
         }
@@ -104,6 +104,24 @@ export class OperationRegistry {
     // 2. Input schema validation (with optional preValidate for domain-specific field error codes)
     const safeInput =
       input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+
+    // 1b. Fresh passkey step-up enforcement for sensitive/destructive human session mutations
+    // (dryRun previews are non-mutating and allowed without step-up; local-admin and scoped agent tokens
+    // are separate non-human lanes gated by admin.sock / agent scopes + ownerOnly).
+    if (
+      descriptor.stepUpRequired &&
+      actor.kind === 'passkey' &&
+      actor.authenticated !== false &&
+      actor.isElevated === false &&
+      safeInput['dryRun'] !== true
+    ) {
+      throw new CoreError(
+        'FORBIDDEN',
+        'step_up_required',
+        `Operation "${opName}" requires fresh passkey verification (step-up)`,
+        403,
+      );
+    }
     if (spec.preValidate) {
       try {
         spec.preValidate(safeInput);

@@ -1,12 +1,14 @@
 const SENSITIVE_KEY_RE =
-  /^(?:access[_-]?token|refresh[_-]?token|subject[_-]?token|id[_-]?token|pairing[_-]?code|credential|dpop|dpop[_-]?proof|authorization|cookie|set-cookie|ticket|ws[_-]?ticket|join[_-]?token|agent[_-]?token|raw[_-]?token|bootstrap[_-]?token|master[_-]?key(?:[_-]?base64)?|private[_-]?jwk|dpop_private_jwk(?:_enc)?|dpop_access_token(?:_enc)?|password|passphrase|backup[_-]?passphrase|wrapping[_-]?key|secret|token|d)$/i;
+  /^(?:access[_-]?token|refresh[_-]?token|subject[_-]?token|id[_-]?token|pairing[_-]?code|credential|dpop|dpop[_-]?proof|authorization|cookie|set-cookie|ticket|ws[_-]?ticket|join[_-]?token|leave[_-]?token|agent[_-]?token|session[_-]?token|csrf[_-]?token|verifier|raw[_-]?token|bootstrap[_-]?token|master[_-]?key(?:[_-]?base64)?|private[_-]?jwk|dpop_private_jwk(?:_enc)?|dpop_access_token(?:_enc)?|password|passphrase|backup[_-]?passphrase|wrapping[_-]?key|secret|token|d)$/i;
 
 // Matches 3-part JWS/JWTs (e.g. DPoP proofs) or 2-part T3 HMAC tokens starting with base64url JSON ("eyJ...")
 const JWT_OR_HMAC_TOKEN_RE =
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?\b/g;
 
-// Matches t3-hub agent & worker tokens
+// Matches t3-hub agent, CLI session & worker tokens
 const AGENT_TOKEN_RE = /\bt3h_[0-9a-f]{16}\.[A-Za-z0-9_-]{20,}\b/g;
+const CLI_SESSION_TOKEN_RE = /\bt3s_[A-Za-z0-9_-]{20,}\b/g;
+const WORKER_LEAVE_TOKEN_RE = /\bt3wl_[A-Za-z0-9_-]{20,}\b/g;
 const WORKER_TOKEN_RE = /\bt3w_[A-Za-z0-9_-]{16,}\b/g;
 
 // Matches Authorization header values in raw strings
@@ -24,6 +26,8 @@ const JSON_SECRET_FIELD_RE =
 export function redactString(input: string): string {
   return input
     .replace(AGENT_TOKEN_RE, '[REDACTED_AGENT_TOKEN]')
+    .replace(CLI_SESSION_TOKEN_RE, '[REDACTED_CLI_SESSION_TOKEN]')
+    .replace(WORKER_LEAVE_TOKEN_RE, '[REDACTED_WORKER_LEAVE_TOKEN]')
     .replace(WORKER_TOKEN_RE, '[REDACTED_WORKER_TOKEN]')
     .replace(JWT_OR_HMAC_TOKEN_RE, '[REDACTED_TOKEN]')
     .replace(AUTH_HEADER_VALUE_RE, '$1 [REDACTED]')

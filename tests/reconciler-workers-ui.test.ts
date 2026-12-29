@@ -110,6 +110,11 @@ describe('ui & worker-token security: strict CSP UI at /hub and WhoIs worker joi
         },
       });
       const cookie = extractCookiePair(regVerify.headers['set-cookie']);
+      const delAuthed = {
+        ...csrfHeaders,
+        'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+        cookie,
+      };
       server.db.upsertDevice({
         id: 'fe01',
         label: 'Retired Device-fe01',
@@ -119,7 +124,7 @@ describe('ui & worker-token security: strict CSP UI at /hub and WhoIs worker joi
       const delRes = await unixRequest(sock, {
         method: 'DELETE',
         path: '/hub/api/v1/devices/fe01',
-        headers: { ...csrfHeaders, cookie },
+        headers: delAuthed,
         body: {},
       });
       assert.equal(delRes.status, 200);
@@ -250,7 +255,11 @@ describe('ui & worker-token security: strict CSP UI at /hub and WhoIs worker joi
         },
       });
       const cookie = extractCookiePair(regVerify.headers['set-cookie']);
-      const authed = { ...csrfHeaders, cookie };
+      const authed = {
+        ...csrfHeaders,
+        'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+        cookie,
+      };
 
       // Attempting to mint a 'core' worker token MUST fail 400
       const badTier = await unixRequest(sock, {
@@ -322,6 +331,15 @@ describe('ui & worker-token security: strict CSP UI at /hub and WhoIs worker joi
         headers: { 'x-forwarded-for': untaggedIp },
       });
       assert.equal(badLeave.status, 403);
+
+      // Battle-test: matching WhoIs StableID WITHOUT cryptographic leaveToken MUST ALSO fail 403!
+      const noTokLeave = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/workers/${String(env['id'])}/leave`,
+        headers: { 'x-forwarded-for': workerIp },
+      });
+      assert.equal(noTokLeave.status, 403);
+      assert.ok(String(joinRes.json?.['leaveToken'] ?? '').startsWith('t3wl_'));
     } finally {
       await server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

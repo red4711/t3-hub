@@ -291,8 +291,8 @@ export class HubCore {
     return this.workerRoutes.handleWorkerJoin(peerIp, body);
   }
 
-  public handleWorkerLeave(peerIp: string, workerId: string) {
-    return this.workerRoutes.handleWorkerLeave(peerIp, workerId);
+  public handleWorkerLeave(peerIp: string, workerId: string, leaveToken?: string | null) {
+    return this.workerRoutes.handleWorkerLeave(peerIp, workerId, leaveToken);
   }
 
   public resolveEnvironment(idOrLabel: string): EnvironmentRecord | null {
@@ -403,7 +403,7 @@ export class HubCore {
             ? [...(actor.scopes ?? AGENT_SCOPES)]
             : actor.kind === 'passkey'
               ? actor.authenticated === false
-                ? ['read']
+                ? []
                 : [...(actor.scopes ?? AGENT_SCOPES)]
               : [...(actor.scopes ?? [])];
         const authenticated =
@@ -413,11 +413,15 @@ export class HubCore {
         return {
           authenticated,
           authKind: actor.kind,
-          actor: actor.id,
+          actor: authenticated ? actor.id : null,
           scopes,
           tokenId: actor.tokenId ?? null,
           tokenLabel: actor.label ?? null,
-          nodeName: actor.nodeName ?? null,
+          nodeName: authenticated ? (actor.nodeName ?? null) : null,
+          sessionId: actor.sessionId ?? null,
+          sessionKind: actor.sessionKind ?? null,
+          elevatedUntil: actor.elevatedUntil ?? null,
+          isElevated: actor.kind === 'passkey' ? actor.isElevated === true : null,
           ownerLogin: this.config.ownerLogin,
           hasPasskeys: this.db.listWebAuthnCredentials().length > 0,
           sessionExpiresAt: null,

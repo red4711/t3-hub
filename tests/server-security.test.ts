@@ -69,13 +69,12 @@ describe('server-security: Unix 0600 socket, WebAuthn gate, CSRF, CSP, and immut
       });
       assert.equal(spoofed.status, 403);
 
-      // Valid owner read-only overview works
-      const overview = await unixRequest(sock, {
+      // Unauthenticated owner read MUST be gated at the door (401)
+      const unauthOverview = await unixRequest(sock, {
         path: '/hub/api/v1/overview',
         headers: { 'x-forwarded-for': ownerIp },
       });
-      assert.equal(overview.status, 200);
-      assert.equal(overview.json?.['totalHosts'], 0);
+      assert.equal(unauthOverview.status, 401);
 
       // Unauthenticated curl-like POST/PATCH/DELETE to mutating endpoints -> 403 (CSRF) or 401 (WebAuthn)
       const csrfFail = await unixRequest(sock, {
@@ -131,6 +130,19 @@ describe('server-security: Unix 0600 socket, WebAuthn gate, CSRF, CSP, and immut
       });
       assert.equal(regVerify.status, 200);
       const sessionCookie = extractCookiePair(regVerify.headers['set-cookie']);
+      const authedHeaders = {
+        ...csrfHeaders,
+        'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+        cookie: sessionCookie,
+      };
+
+      // Authenticated owner read works
+      const overview = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: { 'x-forwarded-for': ownerIp, cookie: sessionCookie },
+      });
+      assert.equal(overview.status, 200);
+      assert.equal(overview.json?.['totalHosts'], 0);
 
       // Seed a host directly in DB with an unknown T3 version to test immutable primaryUrl + P1-8 observe_only gate
       const kp = await generateDpopKeyPair();
@@ -156,7 +168,7 @@ describe('server-security: Unix 0600 socket, WebAuthn gate, CSRF, CSP, and immut
       const immutRes = await unixRequest(sock, {
         method: 'PATCH',
         path: `/hub/api/v1/environments/${envRow.id}`,
-        headers: { ...csrfHeaders, cookie: sessionCookie },
+        headers: authedHeaders,
         body: { primaryUrl: 'https://hijack.example.ts.net' },
       });
       assert.equal(immutRes.status, 400);
@@ -166,7 +178,7 @@ describe('server-security: Unix 0600 socket, WebAuthn gate, CSRF, CSP, and immut
       const downgradeRes = await unixRequest(sock, {
         method: 'PATCH',
         path: `/hub/api/v1/environments/${envRow.id}`,
-        headers: { ...csrfHeaders, cookie: sessionCookie },
+        headers: authedHeaders,
         body: { status: 'active', trustTier: 'workstation', meshEnabled: true },
       });
       assert.equal(downgradeRes.status, 200);
@@ -178,7 +190,7 @@ describe('server-security: Unix 0600 socket, WebAuthn gate, CSRF, CSP, and immut
       const logoutRes = await unixRequest(sock, {
         method: 'POST',
         path: '/hub/api/v1/auth/logout',
-        headers: { ...csrfHeaders, cookie: sessionCookie },
+        headers: authedHeaders,
       });
       assert.equal(logoutRes.status, 200);
 
