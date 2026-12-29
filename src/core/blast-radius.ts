@@ -179,6 +179,41 @@ export async function computeDeviceBlastRadius(
   }
   const openPending = deps.db.listPendingActions(true);
 
+  // Pre-scan open pending_revocations to identify sessions belonging to already-deleted devices
+  // so Step 2 does not materialize duplicate standalone `session:<sid>` orphan entries.
+  const deletedPendingSessionKeys = new Set<string>();
+  for (const action of openPending) {
+    if (action.action_type !== 'revoke_session') continue;
+    let payload: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(action.payload_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>;
+      }
+    } catch {
+      payload = {};
+    }
+    const payloadDeviceId =
+      typeof payload['deviceId'] === 'string' && payload['deviceId'].trim() !== ''
+        ? payload['deviceId'].trim().toLowerCase()
+        : null;
+    const isDeletedDevice =
+      payload['deletedDevice'] === true ||
+      (payloadDeviceId !== null && !knownDeviceById.has(payloadDeviceId));
+    if (!isDeletedDevice) continue;
+
+    if (typeof payload['sessionId'] === 'string' && payload['sessionId'].trim() !== '') {
+      deletedPendingSessionKeys.add(`${action.env_id}:${payload['sessionId'].trim()}`);
+    }
+    if (Array.isArray(payload['trackedSessionIds'])) {
+      for (const sid of payload['trackedSessionIds']) {
+        if (typeof sid === 'string' && sid.trim() !== '') {
+          deletedPendingSessionKeys.add(`${action.env_id}:${sid.trim()}`);
+        }
+      }
+    }
+  }
+
   const snapshots = await deps.fetchLiveSnapshots(envs);
 
   const accByKey = new Map<string, DeviceAccumulator>();
@@ -326,6 +361,9 @@ export async function computeDeviceBlastRadius(
     if (issued.session_id === env.dpop_session_id) continue;
 
     const key = `${env.id}:${issued.session_id}`;
+    if (issued.device_id === null && deletedPendingSessionKeys.has(key)) {
+      continue;
+    }
     const prot = protectedByKey.get(key) ?? null;
     const knownDev = issued.device_id ? knownDeviceById.get(issued.device_id) ?? null : null;
 
@@ -430,6 +468,10 @@ export async function computeDeviceBlastRadius(
       typeof payload['deviceId'] === 'string' && payload['deviceId'].trim() !== ''
         ? payload['deviceId'].trim().toLowerCase()
         : null;
+    const payloadDeviceLabel =
+      typeof payload['deviceLabel'] === 'string' && payload['deviceLabel'].trim() !== ''
+        ? payload['deviceLabel'].trim()
+        : null;
     const payloadSessionId =
       typeof payload['sessionId'] === 'string' && payload['sessionId'].trim() !== ''
         ? payload['sessionId'].trim()
@@ -437,6 +479,16 @@ export async function computeDeviceBlastRadius(
     const trackedIds = Array.isArray(payload['trackedSessionIds'])
       ? payload['trackedSessionIds'].filter((s): s is string => typeof s === 'string' && s.trim() !== '')
       : [];
+
+    if (
+      action.action_type === 'revoke_pairing_link' &&
+      (payload['deletedDevice'] === true ||
+        (payloadDeviceId !== null &&
+          !knownDeviceById.has(payloadDeviceId) &&
+          !accByKey.has(payloadDeviceId)))
+    ) {
+      continue;
+    }
 
     let targetKey: string | null = null;
     if (payloadDeviceId && (accByKey.has(payloadDeviceId) || knownDeviceById.has(payloadDeviceId))) {
@@ -454,7 +506,26 @@ export async function computeDeviceBlastRadius(
       }
     }
 
-    if (!targetKey && payloadDeviceId) {
+    const isDeletedRevokeSession =
+      action.action_type === 'revoke_session' &&
+      (payload['deletedDevice'] === true ||
+        (payloadDeviceId !== null && !knownDeviceById.has(payloadDeviceId)));
+
+    if (isDeletedRevokeSession) {
+      if (trackedIds.length === 0 && !payloadSessionId && (!targetKey || !accByKey.has(targetKey))) {
+        continue;
+      }
+      if (!targetKey) {
+        const removedId = payloadDeviceId || payloadSessionId!;
+        const created = ensureDevice({
+          deviceKey: `removed:${removedId}`,
+          deviceId: null,
+          label: `${payloadDeviceLabel || removedId} (removed · pending offline revoke)`,
+          lastSeenAt: action.created_at,
+        });
+        targetKey = created.deviceKey;
+      }
+    } else if (!targetKey && payloadDeviceId) {
       const known = knownDeviceById.get(payloadDeviceId) ?? null;
       const created = ensureDevice({
         deviceKey: payloadDeviceId,
