@@ -67,6 +67,10 @@
     meshGraphStatusFilter: 'all',
     meshGraphShowUnreachable: true,
     meshGraphViewport: null,
+    pendingMeshGraphFocusKey: null,
+    meshGraphActiveNodeId: null,
+    meshGraphActiveEdgeId: null,
+    meshGraphFocusControls: null,
     devices: null,
     blastRadius: null,
     activeEnrollSession: null,
@@ -242,6 +246,26 @@
     return 'pending';
   }
 
+  function classifyDirectedEdge(edge) {
+    const base = classifyEdgeState(edge && edge.state);
+    const desired =
+      edge && typeof edge.desiredAccess === 'string' && edge.desiredAccess
+        ? edge.desiredAccess
+        : 'none';
+    const observed =
+      edge && typeof edge.observedAccess === 'string' && edge.observedAccess
+        ? edge.observedAccess
+        : null;
+    const hasObserved = Boolean(observed && observed !== 'none');
+    if (desired === 'none' && hasObserved && (base === 'none' || base === 'converged')) {
+      return 'drift';
+    }
+    if (desired !== 'none' && base === 'none') {
+      return 'pending';
+    }
+    return base;
+  }
+
   function resolvePairCategory(catA, catB) {
     const normA = Object.prototype.hasOwnProperty.call(MESH_STATE_SEVERITY, catA) ? catA : 'none';
     const normB = Object.prototype.hasOwnProperty.call(MESH_STATE_SEVERITY, catB) ? catB : 'none';
@@ -256,7 +280,7 @@
     if (desired !== 'none') return true;
     const observed = typeof edge.observedAccess === 'string' ? edge.observedAccess : null;
     if (observed && observed !== 'none') return true;
-    const cat = classifyEdgeState(edge.state);
+    const cat = classifyDirectedEdge(edge);
     if (cat === 'failed' || cat === 'quarantined' || cat === 'drift' || cat === 'pending') {
       return true;
     }
@@ -268,10 +292,10 @@
 
   function pairDirectedEdges(environments, edges, opts) {
     const options = opts && typeof opts === 'object' ? opts : {};
-    const envList = Array.isArray(environments) ? environments : [];
+    const filterByEnv = Array.isArray(environments);
+    const envList = filterByEnv ? environments : [];
     const edgeList = Array.isArray(edges) ? edges : [];
     const envIds = new Set(envList.map((e) => e && e.id).filter(Boolean));
-    const filterByEnv = envIds.size > 0;
 
     const directedByKey = new Map();
     const pairKeys = new Map();
@@ -282,7 +306,22 @@
       const dst = edge.targetEnvId;
       if (!src || !dst || src === dst) continue;
       if (filterByEnv && (!envIds.has(src) || !envIds.has(dst))) continue;
-      directedByKey.set(`${src}\u0000${dst}`, edge);
+      const dKey = `${src}\u0000${dst}`;
+      const existing = directedByKey.get(dKey);
+      if (!existing) {
+        directedByKey.set(dKey, edge);
+      } else {
+        const existingActive = isDirectedEdgeActive(existing, options);
+        const nextActive = isDirectedEdgeActive(edge, options);
+        const existingSev = MESH_STATE_SEVERITY[classifyDirectedEdge(existing)] || 0;
+        const nextSev = MESH_STATE_SEVERITY[classifyDirectedEdge(edge)] || 0;
+        if (
+          (nextActive && !existingActive) ||
+          (nextActive === existingActive && nextSev > existingSev)
+        ) {
+          directedByKey.set(dKey, edge);
+        }
+      }
       const a = cmpLex(src, dst) < 0 ? src : dst;
       const b = a === src ? dst : src;
       const pk = `${a}\u0000${b}`;
@@ -299,8 +338,8 @@
       const activeBA = Boolean(edgeBA && isDirectedEdgeActive(edgeBA, options));
 
       if (activeAB && activeBA) {
-        const forwardCategory = classifyEdgeState(edgeAB.state);
-        const reverseCategory = classifyEdgeState(edgeBA.state);
+        const forwardCategory = classifyDirectedEdge(edgeAB);
+        const reverseCategory = classifyDirectedEdge(edgeBA);
         items.push({
           id: `${a}<->${b}`,
           direction: 'bidirectional',
@@ -312,11 +351,11 @@
           reverseCategory,
           category: resolvePairCategory(forwardCategory, reverseCategory),
           asymmetricAccess: edgeAB.desiredAccess !== edgeBA.desiredAccess,
-          asymmetricState: edgeAB.state !== edgeBA.state,
+          asymmetricState: edgeAB.state !== edgeBA.state || forwardCategory !== reverseCategory,
           hasOverride: Boolean(edgeAB.accessOverride || edgeBA.accessOverride),
         });
       } else if (activeAB) {
-        const forwardCategory = classifyEdgeState(edgeAB.state);
+        const forwardCategory = classifyDirectedEdge(edgeAB);
         items.push({
           id: `${a}->${b}`,
           direction: 'one-way',
@@ -332,7 +371,7 @@
           hasOverride: Boolean(edgeAB.accessOverride),
         });
       } else if (activeBA) {
-        const forwardCategory = classifyEdgeState(edgeBA.state);
+        const forwardCategory = classifyDirectedEdge(edgeBA);
         items.push({
           id: `${b}->${a}`,
           direction: 'one-way',
@@ -701,20 +740,112 @@
     return String(access || 'none');
   }
 
-  function formatCompactEdgeLabel(edgeItem) {
-    if (!edgeItem || !edgeItem.forward) return '';
-    if (edgeItem.direction === 'bidirectional' && edgeItem.reverse) {
-      if (!edgeItem.asymmetricAccess) {
-        return String(edgeItem.forward.desiredAccess || 'none');
+  function buildMeshGraphModel(meshData, opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const environments = Array.isArray(meshData && meshData.environments)
+      ? meshData.environments
+      : [];
+    const rawEdges = Array.isArray(meshData && meshData.edges) ? meshData.edges : [];
+    const paired = pairDirectedEdges(environments, rawEdges, options);
+    const statusFilter = options.statusFilter || 'all';
+    const filteredEdges = paired.edges.filter((item) => {
+      if (statusFilter === 'converged') return item.category === 'converged';
+      if (statusFilter === 'issues') {
+        return (
+          item.category === 'failed' ||
+          item.category === 'quarantined' ||
+          item.category === 'drift' ||
+          item.category === 'pending'
+        );
       }
-      return `${shortAccessLabel(edgeItem.forward.desiredAccess)} ↔ ${shortAccessLabel(edgeItem.reverse.desiredAccess)}`;
+      return true;
+    });
+    const layout = computeMeshLayout(environments, filteredEdges);
+    return {
+      environments,
+      pairedEdges: paired.edges,
+      filteredEdges,
+      inactivePairCount: paired.inactivePairCount,
+      layout,
+    };
+  }
+
+  function edgePillPart(edge, category) {
+    if (
+      edge &&
+      typeof edge.desiredAccess === 'string' &&
+      edge.desiredAccess &&
+      edge.desiredAccess !== 'none'
+    ) {
+      return shortAccessLabel(edge.desiredAccess);
     }
-    const desired = String(edgeItem.forward.desiredAccess || 'none');
-    if (desired === 'none') {
-      if (edgeItem.category === 'unreachable') return 'unreachable';
-      if (edgeItem.category === 'quarantined') return 'quarantined';
+    const rawState =
+      edge && typeof edge.state === 'string' ? edge.state.trim().toUpperCase() : '';
+    if (rawState === 'UNLINKING') return 'unlinking';
+    if (category === 'quarantined') return 'quarantined';
+    if (category === 'unreachable') return 'unreachable';
+    if (category === 'failed') return 'failed';
+    if (category === 'drift') {
+      return edge && edge.observedAccess && edge.observedAccess !== 'none'
+        ? `obs:${shortAccessLabel(edge.observedAccess)}`
+        : 'drift';
     }
-    return desired;
+    if (category === 'pending') return 'pending';
+    return 'none';
+  }
+
+  function formatCompactEdgeLabel(edgeItem, opts) {
+    if (!edgeItem || !edgeItem.forward) return '';
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const forward = edgeItem.forward;
+    const forwardCategory = edgeItem.forwardCategory || classifyDirectedEdge(forward);
+
+    if (edgeItem.direction === 'bidirectional' && edgeItem.reverse) {
+      const reverse = edgeItem.reverse;
+      const reverseCategory = edgeItem.reverseCategory || classifyDirectedEdge(reverse);
+      const fwdPart = edgePillPart(forward, forwardCategory);
+      const revPart = edgePillPart(reverse, reverseCategory);
+
+      let leftPart = fwdPart;
+      let rightPart = revPart;
+      const srcPos = options.srcPos;
+      const dstPos = options.dstPos;
+      if (
+        srcPos &&
+        dstPos &&
+        (srcPos.x > dstPos.x || (srcPos.x === dstPos.x && srcPos.y > dstPos.y))
+      ) {
+        leftPart = revPart;
+        rightPart = fwdPart;
+      }
+
+      if (leftPart === rightPart) {
+        if (
+          forward.desiredAccess &&
+          forward.desiredAccess !== 'none' &&
+          reverse.desiredAccess &&
+          reverse.desiredAccess !== 'none' &&
+          forward.desiredAccess === reverse.desiredAccess
+        ) {
+          if (
+            edgeItem.asymmetricState &&
+            (edgeItem.category === 'failed' ||
+              edgeItem.category === 'quarantined' ||
+              edgeItem.category === 'drift')
+          ) {
+            return `${shortAccessLabel(forward.desiredAccess)} · ${edgeItem.category}`;
+          }
+          return String(forward.desiredAccess);
+        }
+        return leftPart;
+      }
+      return `${leftPart} ↔ ${rightPart}`;
+    }
+
+    if (forward.desiredAccess && forward.desiredAccess !== 'none') {
+      return String(forward.desiredAccess);
+    }
+    return edgePillPart(forward, forwardCategory);
   }
 
   function lookupNodeLabel(nodeById, id, fallback) {
@@ -775,11 +906,14 @@
     TIER_RANK: MESH_TIER_RANK,
     EDGE_CATEGORIES: MESH_EDGE_CATEGORIES,
     classifyEdgeState,
+    classifyDirectedEdge,
     resolvePairCategory,
     isDirectedEdgeActive,
     pairDirectedEdges,
     computeEdgeGeometry,
     computeMeshLayout,
+    buildMeshGraphModel,
+    edgePillPart,
     formatCompactEdgeLabel,
     describeEdgeAriaLabel,
     describeNodeAriaLabel,
@@ -1684,10 +1818,8 @@
     body.replaceChildren(contentNode);
     $('drawer-backdrop').classList.remove('hidden');
     drawer.classList.remove('hidden');
-    if (wasHidden) {
-      const closeBtn = $('btn-drawer-close');
-      if (closeBtn) closeBtn.focus();
-    }
+    const closeBtn = $('btn-drawer-close');
+    if (closeBtn) closeBtn.focus();
   }
 
   function closeDrawer() {
@@ -1758,8 +1890,13 @@
   }
 
   function edgeBadge(edgeState) {
-    if (edgeState === 'CONVERGED') return el('span', { class: 'badge badge-ok', text: edgeState });
-    if (edgeState === 'UNREACHABLE_ZONE') {
+    const raw = typeof edgeState === 'string' ? edgeState.trim() : '';
+    const norm = raw.toUpperCase();
+    if (!norm || norm === 'NONE' || norm === 'REMOVED') {
+      return el('span', { class: 'badge badge-muted', text: raw || 'NONE' });
+    }
+    if (norm === 'CONVERGED') return el('span', { class: 'badge badge-ok', text: raw });
+    if (norm === 'UNREACHABLE_ZONE') {
       return el('span', {
         class: 'badge badge-zone',
         title: 'No shared egress zone between source and target (non-error, zero pairing codes minted)',
@@ -1767,26 +1904,26 @@
       });
     }
     if (
-      edgeState === 'WAITING_HOST' ||
-      edgeState === 'CO_PRESENCE' ||
-      edgeState === 'DRIFT_UPGRADE_WAIT' ||
-      edgeState === 'OBSERVE_ONLY' ||
-      edgeState === 'PENDING' ||
-      edgeState === 'LINKING' ||
-      edgeState === 'RENEWING' ||
-      edgeState === 'UNLINKING'
+      norm === 'BACKOFF_ERROR' ||
+      norm === 'INCOMPATIBLE' ||
+      norm === 'NEEDS_REAUTH' ||
+      norm === 'QUARANTINED'
     ) {
-      return el('span', { class: 'badge badge-warn', text: edgeState });
+      return el('span', { class: 'badge badge-danger', text: raw });
     }
     if (
-      edgeState === 'BACKOFF_ERROR' ||
-      edgeState === 'INCOMPATIBLE' ||
-      edgeState === 'NEEDS_REAUTH' ||
-      edgeState === 'QUARANTINED'
+      norm === 'WAITING_HOST' ||
+      norm === 'CO_PRESENCE' ||
+      norm === 'DRIFT_UPGRADE_WAIT' ||
+      norm === 'OBSERVE_ONLY' ||
+      norm === 'PENDING' ||
+      norm === 'LINKING' ||
+      norm === 'RENEWING' ||
+      norm === 'UNLINKING'
     ) {
-      return el('span', { class: 'badge badge-danger', text: edgeState });
+      return el('span', { class: 'badge badge-warn', text: raw });
     }
-    return el('span', { class: 'badge badge-muted', text: edgeState });
+    return el('span', { class: 'badge badge-warn', text: raw });
   }
 
   function formatDaysLeft(iso) {
@@ -3292,17 +3429,73 @@
     applyMeshViewUI();
   }
 
-  function applyMeshGraphViewBox() {
+  function captureMeshGraphFocusKey(elRef) {
+    if (!elRef || typeof elRef.getAttribute !== 'function') return null;
+    const nodeId = elRef.getAttribute('data-node-id');
+    if (nodeId) return { kind: 'node', id: nodeId };
+    const edgeId = elRef.getAttribute('data-edge-id');
+    if (edgeId) return { kind: 'edge', id: edgeId };
+    if (elRef.id === 'mesh-graph-svg') return { kind: 'svg', id: '' };
+    return null;
+  }
+
+  function stashMeshFocusBeforeDrawerClose() {
+    const key = captureMeshGraphFocusKey(state.lastFocusedBeforeDrawer);
+    if (key) state.pendingMeshGraphFocusKey = key;
+  }
+
+  function applyMeshGraphViewBox(svgRef) {
     const vp = state.meshGraphViewport;
-    const svg = $('mesh-graph-svg');
+    const svg = svgRef || $('mesh-graph-svg');
     if (!vp || !svg) return;
     const c = vp.current;
     svg.setAttribute(
       'viewBox',
       `${round1(c.x)} ${round1(c.y)} ${round1(c.width)} ${round1(c.height)}`,
     );
+    svg.classList.toggle('mg-is-zoomed', vp.zoom > 1.001);
     const label = $('mesh-graph-zoom-label');
     if (label) label.textContent = `${Math.round(vp.zoom * 100)}%`;
+  }
+
+  function applyMeshGraphSearchHighlight(svg, envs, rawQuery) {
+    if (!svg) return;
+    const query = String(rawQuery || '').trim().toLowerCase();
+    const envList = Array.isArray(envs) ? envs : [];
+    const nodeNodes = svg.querySelectorAll('.mg-node');
+    const edgeNodes = svg.querySelectorAll('.mg-edge');
+
+    if (!query) {
+      svg.classList.remove('mg-has-search');
+      for (const nEl of nodeNodes) {
+        nEl.classList.remove('is-search-match', 'is-search-dim');
+      }
+      for (const eEl of edgeNodes) {
+        eEl.classList.remove('is-search-dim');
+      }
+      return;
+    }
+
+    const matchedIds = new Set();
+    for (const env of envList) {
+      const hay =
+        `${env.label || ''} ${env.trustTier || ''} ${env.transportClass || ''} ${env.status || ''}`.toLowerCase();
+      if (hay.includes(query)) matchedIds.add(env.id);
+    }
+
+    svg.classList.add('mg-has-search');
+    for (const nEl of nodeNodes) {
+      const id = nEl.getAttribute('data-node-id');
+      const match = Boolean(id && matchedIds.has(id));
+      nEl.classList.toggle('is-search-match', match);
+      nEl.classList.toggle('is-search-dim', !match);
+    }
+    for (const eEl of edgeNodes) {
+      const src = eEl.getAttribute('data-source-id');
+      const dst = eEl.getAttribute('data-target-id');
+      const keep = Boolean((src && matchedIds.has(src)) || (dst && matchedIds.has(dst)));
+      eEl.classList.toggle('is-search-dim', !keep);
+    }
   }
 
   function zoomMeshGraph(factor, anchorRatioX = 0.5, anchorRatioY = 0.5) {
@@ -3351,8 +3544,8 @@
 
     function lineItem(cls, label) {
       return el('span', { class: 'mg-legend-item' }, [
-        svgEl('svg', { class: 'mg-legend-swatch', viewBox: '0 0 24 10', width: 24, height: 10, 'aria-hidden': 'true' }, [
-          svgEl('line', { x1: 1, y1: 5, x2: 23, y2: 5, class: `mg-legend-line ${cls}` }),
+        svgEl('svg', { class: 'mg-legend-swatch', viewBox: '0 0 32 10', width: 32, height: 10, 'aria-hidden': 'true' }, [
+          svgEl('line', { x1: 1, y1: 5, x2: 31, y2: 5, class: `mg-legend-line ${cls}` }),
         ]),
         el('span', { text: label }),
       ]);
@@ -3401,12 +3594,33 @@
     const hud = $('mesh-graph-hud');
     if (!canvasWrap) return;
 
+    // P1-5: Capture focus target inside current SVG or pending post-mutation focus key
+    let restoreKey = null;
+    const activeEl = document.activeElement;
+    if (activeEl && canvasWrap.contains(activeEl)) {
+      restoreKey = captureMeshGraphFocusKey(activeEl);
+    } else if (state.pendingMeshGraphFocusKey) {
+      restoreKey = state.pendingMeshGraphFocusKey;
+    }
+    state.pendingMeshGraphFocusKey = null;
+
+    const btnFocusNodes = $('btn-mesh-focus-nodes');
+    const btnFocusEdges = $('btn-mesh-focus-edges');
+
     const envs = (data && data.environments) || [];
-    const rawEdges = (data && data.edges) || [];
     renderMeshGraphLegend();
 
     if (envs.length === 0) {
       state.meshGraphViewport = null;
+      state.meshGraphFocusControls = null;
+      if (btnFocusNodes) {
+        btnFocusNodes.textContent = 'Hosts (0)';
+        btnFocusNodes.disabled = true;
+      }
+      if (btnFocusEdges) {
+        btnFocusEdges.textContent = 'Edges (0)';
+        btnFocusEdges.disabled = true;
+      }
       if (hud) hud.textContent = '0 hosts enrolled';
       canvasWrap.replaceChildren(
         el('div', { class: 'empty-state' }, [
@@ -3429,33 +3643,31 @@
       return;
     }
 
-    const paired = MeshGraph.pairDirectedEdges(envs, rawEdges, {
+    const model = MeshGraph.buildMeshGraphModel(data, {
       includeUnreachable: state.meshGraphShowUnreachable,
+      statusFilter: state.meshGraphStatusFilter || 'all',
     });
-
-    const statusFilter = state.meshGraphStatusFilter || 'all';
-    const filteredEdges = paired.edges.filter((item) => {
-      if (statusFilter === 'converged') return item.category === 'converged';
-      if (statusFilter === 'issues') {
-        return (
-          item.category === 'failed' ||
-          item.category === 'quarantined' ||
-          item.category === 'drift' ||
-          item.category === 'pending'
-        );
-      }
-      return true;
-    });
-
-    const layout = MeshGraph.computeMeshLayout(envs, filteredEdges);
+    const pairedEdges = model.pairedEdges;
+    const filteredEdges = model.filteredEdges;
+    const layout = model.layout;
     const nodeById = new Map(envs.map((e) => [e.id, e]));
+    const posById = new Map(layout.nodes.map((p) => [p.id, p]));
+
+    if (btnFocusNodes) {
+      btnFocusNodes.textContent = `Hosts (${envs.length})`;
+      btnFocusNodes.disabled = envs.length === 0;
+    }
+    if (btnFocusEdges) {
+      btnFocusEdges.textContent = `Edges (${filteredEdges.length})`;
+      btnFocusEdges.disabled = filteredEdges.length === 0;
+    }
 
     // Per-node connection counts for ARIA labels & HUD
     const countsByNode = new Map();
     for (const env of envs) {
       countsByNode.set(env.id, { outgoing: 0, incoming: 0, issues: 0 });
     }
-    for (const item of paired.edges) {
+    for (const item of pairedEdges) {
       const srcCounts = countsByNode.get(item.sourceId);
       const dstCounts = countsByNode.get(item.targetId);
       const isIssue = (cat) =>
@@ -3479,7 +3691,7 @@
     const defaultHudText =
       `${envs.length} ${envs.length === 1 ? 'host' : 'hosts'} · ` +
       `${bidirCount} bidirectional · ${oneWayCount} one-way` +
-      (paired.inactivePairCount > 0 ? ` · ${paired.inactivePairCount} inactive omitted` : '') +
+      (model.inactivePairCount > 0 ? ` · ${model.inactivePairCount} inactive omitted` : '') +
       ' · click any edge or host to inspect';
 
     const setHudDefault = () => {
@@ -3487,10 +3699,13 @@
     };
     setHudDefault();
 
-    const defs = svgEl(
-      'defs',
-      {},
-      MeshGraph.EDGE_CATEGORIES.map((cat) =>
+    const safeMarkerCat = (cat) =>
+      MeshGraph.EDGE_CATEGORIES.includes(cat) ? cat : 'pending';
+
+    const halfNodeW = layout.nodeWidth / 2;
+    const halfNodeH = layout.nodeHeight / 2;
+    const defs = svgEl('defs', {}, [
+      ...MeshGraph.EDGE_CATEGORIES.map((cat) =>
         svgEl(
           'marker',
           {
@@ -3511,16 +3726,26 @@
           ],
         ),
       ),
-    );
+      svgEl('clipPath', { id: 'mg-node-text-clip' }, [
+        svgEl('rect', {
+          x: round1(-halfNodeW + 10),
+          y: round1(-halfNodeH + 2),
+          width: round1(layout.nodeWidth - 18),
+          height: round1(layout.nodeHeight - 4),
+          rx: 4,
+        }),
+      ]),
+    ]);
 
     const svgClasses = ['mesh-graph-svg'];
-    if (envs.length > 8) svgClasses.push('mg-compact-labels');
+    if (envs.length > 8 || filteredEdges.length > 10) svgClasses.push('mg-compact-labels');
 
     const svg = svgEl('svg', {
       id: 'mesh-graph-svg',
       class: svgClasses.join(' '),
       role: 'group',
       tabindex: '0',
+      'aria-describedby': 'mesh-graph-kbd-hint',
       'aria-label': `Directed mesh topology graph with ${envs.length} hosts and ${filteredEdges.length} rendered edges`,
       viewBox: `${layout.viewBox.x} ${layout.viewBox.y} ${layout.viewBox.width} ${layout.viewBox.height}`,
     });
@@ -3532,6 +3757,7 @@
 
     const edgeEls = [];
     const nodeEls = new Map();
+    const nodeElList = [];
 
     const clearFocus = () => {
       svg.classList.remove('mg-has-focus');
@@ -3542,6 +3768,19 @@
         nEl.classList.remove('is-active', 'is-adjacent');
       }
       setHudDefault();
+    };
+
+    const handleGraphBlur = (ev) => {
+      const next = ev && ev.relatedTarget;
+      if (
+        next &&
+        typeof next.closest === 'function' &&
+        svg.contains(next) &&
+        next.closest('.mg-node, .mg-edge')
+      ) {
+        return;
+      }
+      clearFocus();
     };
 
     const focusNode = (envId) => {
@@ -3593,20 +3832,22 @@
         const dst = nodeById.get(edgeItem.targetId);
         const srcName = (src && src.label) || edgeItem.sourceId;
         const dstName = (dst && dst.label) || edgeItem.targetId;
-        const routeUrl =
-          (edgeItem.forward && edgeItem.forward.lastLinkedUrl) ||
-          (edgeItem.reverse && edgeItem.reverse.lastLinkedUrl) ||
-          null;
         if (edgeItem.direction === 'bidirectional' && edgeItem.reverse) {
+          const fwdUrl = edgeItem.forward && edgeItem.forward.lastLinkedUrl;
+          const revUrl = edgeItem.reverse && edgeItem.reverse.lastLinkedUrl;
+          const routeParts = [];
+          if (fwdUrl) routeParts.push(`${srcName}→${dstName} via ${fwdUrl}`);
+          if (revUrl) routeParts.push(`${dstName}→${srcName} via ${revUrl}`);
           hud.replaceChildren(
             el('strong', { text: `${srcName} ↔ ${dstName}` }),
             document.createTextNode(
               ` · ${srcName}→${dstName}: ${edgeItem.forward.desiredAccess} (${edgeItem.forward.state})` +
                 ` · ${dstName}→${srcName}: ${edgeItem.reverse.desiredAccess} (${edgeItem.reverse.state})` +
-                (routeUrl ? ` · ${routeUrl}` : ''),
+                (routeParts.length > 0 ? ` · ${routeParts.join(' · ')}` : ''),
             ),
           );
         } else {
+          const routeUrl = (edgeItem.forward && edgeItem.forward.lastLinkedUrl) || null;
           hud.replaceChildren(
             el('strong', { text: `${srcName} → ${dstName}` }),
             document.createTextNode(
@@ -3626,19 +3867,62 @@
       }
     };
 
-    for (const edgeItem of layout.edges) {
+    let activeGroup = layout.nodes.length > 0 ? 'node' : 'edge';
+    let activeNodeIdx = Math.max(
+      0,
+      layout.nodes.findIndex((p) => p.id === state.meshGraphActiveNodeId),
+    );
+    let activeEdgeIdx = Math.max(
+      0,
+      layout.edges.findIndex((e) => e.id === state.meshGraphActiveEdgeId),
+    );
+
+    const setRovingTabindex = (group, idx) => {
+      for (const nEl of nodeElList) nEl.setAttribute('tabindex', '-1');
+      for (const entry of edgeEls) entry.el.setAttribute('tabindex', '-1');
+      if (group === 'node' && nodeElList.length > 0) {
+        activeNodeIdx = ((idx % nodeElList.length) + nodeElList.length) % nodeElList.length;
+        activeGroup = 'node';
+        const target = nodeElList[activeNodeIdx];
+        state.meshGraphActiveNodeId = target.getAttribute('data-node-id');
+        target.setAttribute('tabindex', '0');
+        return target;
+      }
+      if (group === 'edge' && edgeEls.length > 0) {
+        activeEdgeIdx = ((idx % edgeEls.length) + edgeEls.length) % edgeEls.length;
+        activeGroup = 'edge';
+        const target = edgeEls[activeEdgeIdx].el;
+        state.meshGraphActiveEdgeId = target.getAttribute('data-edge-id');
+        target.setAttribute('tabindex', '0');
+        return target;
+      }
+      return null;
+    };
+
+    const setRovingFocus = (group, idx) => {
+      const target = setRovingTabindex(group, idx);
+      if (target && typeof target.focus === 'function') target.focus();
+    };
+
+    for (let eIdx = 0; eIdx < layout.edges.length; eIdx += 1) {
+      const edgeItem = layout.edges[eIdx];
       const geom = edgeItem.geometry;
       const aria = MeshGraph.describeEdgeAriaLabel(edgeItem, nodeById);
+      const safeCat = safeMarkerCat(edgeItem.category);
+      const safeFwdCat = safeMarkerCat(edgeItem.forwardCategory);
       const lineAttrs = {
         class: 'mg-edge-line',
         d: geom.pathD,
-        'marker-end': `url(#mg-arrow-${edgeItem.forwardCategory})`,
+        'marker-end': `url(#mg-arrow-${safeFwdCat})`,
       };
       if (edgeItem.direction === 'bidirectional' && edgeItem.reverseCategory) {
-        lineAttrs['marker-start'] = `url(#mg-arrow-${edgeItem.reverseCategory})`;
+        lineAttrs['marker-start'] = `url(#mg-arrow-${safeMarkerCat(edgeItem.reverseCategory)})`;
       }
 
-      const labelText = MeshGraph.formatCompactEdgeLabel(edgeItem);
+      const labelText = MeshGraph.formatCompactEdgeLabel(edgeItem, {
+        srcPos: posById.get(edgeItem.sourceId),
+        dstPos: posById.get(edgeItem.targetId),
+      });
       const pillW = Math.max(
         46,
         Math.round(labelText.length * 6.3 + 16 + (edgeItem.hasOverride ? 10 : 0)),
@@ -3646,7 +3930,7 @@
       const pillH = 20;
       const pillChildren = [
         svgEl('rect', {
-          class: 'mg-edge-label-bg',
+          class: 'mg-edge-label-bg mg-edge-pill-bg',
           x: round1(geom.labelX - pillW / 2),
           y: round1(geom.labelY - pillH / 2),
           width: pillW,
@@ -3674,9 +3958,9 @@
       const gEdge = svgEl(
         'g',
         {
-          class: `mg-edge mg-cat-${edgeItem.category} mg-dir-${edgeItem.direction}`,
+          class: `mg-edge mg-cat-${safeCat} mg-dir-${edgeItem.direction}`,
           role: 'button',
-          tabindex: '0',
+          tabindex: '-1',
           'aria-label': aria,
           'data-edge-id': edgeItem.id,
           'data-source-id': edgeItem.sourceId,
@@ -3685,6 +3969,7 @@
         [
           svgEl('title', { text: aria }),
           svgEl('path', { class: 'mg-edge-hit', d: geom.pathD }),
+          svgEl('path', { class: 'mg-edge-focus-halo', d: geom.pathD }),
           svgEl('path', lineAttrs),
           svgEl('g', { class: 'mg-edge-label' }, pillChildren),
         ],
@@ -3692,10 +3977,14 @@
 
       gEdge.addEventListener('mouseenter', () => focusEdge(edgeItem, gEdge));
       gEdge.addEventListener('mouseleave', clearFocus);
-      gEdge.addEventListener('focus', () => focusEdge(edgeItem, gEdge));
-      gEdge.addEventListener('blur', clearFocus);
+      gEdge.addEventListener('focus', () => {
+        setRovingTabindex('edge', eIdx);
+        focusEdge(edgeItem, gEdge);
+      });
+      gEdge.addEventListener('blur', handleGraphBlur);
       gEdge.addEventListener('click', (ev) => {
         ev.stopPropagation();
+        setRovingTabindex('edge', eIdx);
         activateEdge(edgeItem);
       });
       gEdge.addEventListener('keydown', (ev) => {
@@ -3717,7 +4006,8 @@
           : 'mg-node-size-sm';
     const maxLabelChars = envs.length <= 8 ? 15 : envs.length <= 20 ? 13 : 12;
 
-    for (const pNode of layout.nodes) {
+    for (let nIdx = 0; nIdx < layout.nodes.length; nIdx += 1) {
+      const pNode = layout.nodes[nIdx];
       const env = pNode.node;
       const w = pNode.width;
       const h = pNode.height;
@@ -3766,7 +4056,7 @@
           class: nodeClasses.join(' '),
           transform: `translate(${round1(pNode.x)}, ${round1(pNode.y)})`,
           role: 'button',
-          tabindex: '0',
+          tabindex: '-1',
           'aria-label': aria,
           'data-node-id': env.id,
         },
@@ -3798,6 +4088,7 @@
             class: 'mg-node-label',
             x: labelX,
             y: row1Y,
+            'clip-path': 'url(#mg-node-text-clip)',
             text: truncateLabel(env.label, maxLabelChars),
           }),
           svgEl('rect', {
@@ -3819,6 +4110,7 @@
                 class: 'mg-node-meta',
                 x: round1(chipX + chipW + 6),
                 y: row2Y,
+                'clip-path': 'url(#mg-node-text-clip)',
                 text: truncateLabel(metaText, 12),
               })
             : null,
@@ -3827,10 +4119,14 @@
 
       gNode.addEventListener('mouseenter', () => focusNode(env.id));
       gNode.addEventListener('mouseleave', clearFocus);
-      gNode.addEventListener('focus', () => focusNode(env.id));
-      gNode.addEventListener('blur', clearFocus);
+      gNode.addEventListener('focus', () => {
+        setRovingTabindex('node', nIdx);
+        focusNode(env.id);
+      });
+      gNode.addEventListener('blur', handleGraphBlur);
       gNode.addEventListener('click', (ev) => {
         ev.stopPropagation();
+        setRovingTabindex('node', nIdx);
         openMeshNodeDrawer(env);
       });
       gNode.addEventListener('keydown', (ev) => {
@@ -3842,47 +4138,58 @@
 
       nodeLayer.appendChild(gNode);
       nodeEls.set(env.id, gNode);
+      nodeElList.push(gNode);
     }
+
+    // P1-6: Initialize roving tabindex so Hosts always come first (1 Tab stop total inside SVG)
+    if (nodeElList.length > 0) {
+      setRovingTabindex('node', activeNodeIdx);
+    } else if (edgeEls.length > 0) {
+      setRovingTabindex('edge', activeEdgeIdx);
+    }
+
+    state.meshGraphFocusControls = {
+      focusNodes: () => setRovingFocus('node', activeNodeIdx),
+      focusEdges: () => setRovingFocus('edge', activeEdgeIdx),
+    };
 
     svg.appendChild(edgeLayer);
     svg.appendChild(nodeLayer);
 
-    // Search highlight
-    const query = (state.meshGraphSearch || '').trim().toLowerCase();
-    if (query) {
-      svg.classList.add('mg-has-search');
-      const matchedIds = new Set();
-      for (const env of envs) {
-        const hay = `${env.label || ''} ${env.trustTier || ''} ${env.transportClass || ''} ${env.status || ''}`.toLowerCase();
-        const match = hay.includes(query);
-        const nEl = nodeEls.get(env.id);
-        if (nEl) {
-          nEl.classList.toggle('is-search-match', match);
-          nEl.classList.toggle('is-search-dim', !match);
-        }
-        if (match) matchedIds.add(env.id);
-      }
-      for (const entry of edgeEls) {
-        const keep =
-          matchedIds.has(entry.item.sourceId) || matchedIds.has(entry.item.targetId);
-        entry.el.classList.toggle('is-search-dim', !keep);
-      }
-    }
+    // Search highlight (in-place helper)
+    applyMeshGraphSearchHighlight(svg, envs, state.meshGraphSearch);
 
-    // Pan & Zoom state (strictly via SVG viewBox — zero inline styles)
-    state.meshGraphViewport = {
-      base: { ...layout.viewBox },
-      current: { ...layout.viewBox },
-      zoom: 1,
-    };
-    applyMeshGraphViewBox();
+    // Pan & Zoom state (P2-1: preserve viewport when base viewBox dimensions are unchanged)
+    const prevVp = state.meshGraphViewport;
+    if (
+      prevVp &&
+      prevVp.base &&
+      prevVp.base.width === layout.viewBox.width &&
+      prevVp.base.height === layout.viewBox.height &&
+      prevVp.base.x === layout.viewBox.x &&
+      prevVp.base.y === layout.viewBox.y
+    ) {
+      state.meshGraphViewport = {
+        base: { ...layout.viewBox },
+        current: { ...prevVp.current },
+        zoom: prevVp.zoom,
+      };
+    } else {
+      state.meshGraphViewport = {
+        base: { ...layout.viewBox },
+        current: { ...layout.viewBox },
+        zoom: 1,
+      };
+    }
+    applyMeshGraphViewBox(svg);
 
     let panState = null;
     svg.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || panState !== null) return;
       if (ev.target && ev.target.closest && ev.target.closest('.mg-node, .mg-edge')) return;
       const vp = state.meshGraphViewport;
       if (!vp) return;
+      if (ev.pointerType === 'touch' && vp.zoom <= 1.001) return;
       panState = {
         pointerId: ev.pointerId,
         clientX: ev.clientX,
@@ -3901,7 +4208,7 @@
     });
 
     svg.addEventListener('pointermove', (ev) => {
-      if (!panState || !state.meshGraphViewport) return;
+      if (!panState || ev.pointerId !== panState.pointerId || !state.meshGraphViewport) return;
       const rect = svg.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       const vp = state.meshGraphViewport;
@@ -3909,11 +4216,11 @@
       const dy = ((ev.clientY - panState.clientY) / rect.height) * vp.current.height;
       vp.current.x = panState.startX - dx;
       vp.current.y = panState.startY - dy;
-      applyMeshGraphViewBox();
+      applyMeshGraphViewBox(svg);
     });
 
     const endPan = (ev) => {
-      if (!panState) return;
+      if (!panState || ev.pointerId !== panState.pointerId) return;
       svg.classList.remove('is-panning');
       if (typeof svg.releasePointerCapture === 'function') {
         try {
@@ -3941,6 +4248,7 @@
     );
 
     svg.addEventListener('keydown', (ev) => {
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
       if (ev.key === '+' || ev.key === '=') {
         ev.preventDefault();
         zoomMeshGraph(1.2);
@@ -3950,10 +4258,89 @@
       } else if (ev.key === '0') {
         ev.preventDefault();
         resetMeshGraphZoom();
+      } else if (
+        ev.key === 'ArrowUp' ||
+        ev.key === 'ArrowDown' ||
+        ev.key === 'ArrowLeft' ||
+        ev.key === 'ArrowRight'
+      ) {
+        const vp = state.meshGraphViewport;
+        if (!vp) return;
+        ev.preventDefault();
+        const stepX = vp.current.width * 0.12;
+        const stepY = vp.current.height * 0.12;
+        if (ev.key === 'ArrowLeft') vp.current.x -= stepX;
+        else if (ev.key === 'ArrowRight') vp.current.x += stepX;
+        else if (ev.key === 'ArrowUp') vp.current.y -= stepY;
+        else if (ev.key === 'ArrowDown') vp.current.y += stepY;
+        applyMeshGraphViewBox(svg);
+      } else if (ev.key === '[' || ev.key === 'PageUp') {
+        ev.preventDefault();
+        const target = ev.target;
+        const isEdge = Boolean(
+          target && typeof target.closest === 'function' && target.closest('.mg-edge'),
+        );
+        if (isEdge || (activeGroup === 'edge' && nodeElList.length === 0)) {
+          setRovingFocus('edge', activeEdgeIdx - 1);
+        } else {
+          setRovingFocus('node', activeNodeIdx - 1);
+        }
+      } else if (ev.key === ']' || ev.key === 'PageDown') {
+        ev.preventDefault();
+        const target = ev.target;
+        const isEdge = Boolean(
+          target && typeof target.closest === 'function' && target.closest('.mg-edge'),
+        );
+        if (isEdge || (activeGroup === 'edge' && nodeElList.length === 0)) {
+          setRovingFocus('edge', activeEdgeIdx + 1);
+        } else {
+          setRovingFocus('node', activeNodeIdx + 1);
+        }
+      } else if (ev.key === 'n' || ev.key === 'N') {
+        if (nodeElList.length > 0) {
+          ev.preventDefault();
+          setRovingFocus('node', activeNodeIdx);
+        }
+      } else if (ev.key === 'e' || ev.key === 'E') {
+        if (edgeEls.length > 0) {
+          ev.preventDefault();
+          setRovingFocus('edge', activeEdgeIdx);
+        }
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        clearFocus();
+        if (state.meshGraphSearch) {
+          state.meshGraphSearch = '';
+          const searchInput = $('mesh-graph-search');
+          if (searchInput) searchInput.value = '';
+          applyMeshGraphSearchHighlight(svg, envs, '');
+        }
+        svg.focus();
       }
     });
 
     canvasWrap.replaceChildren(svg);
+
+    // P1-5: Restore focus to matching node/edge in new SVG (or fallback to SVG)
+    if (restoreKey) {
+      if (restoreKey.kind === 'node') {
+        const idx = layout.nodes.findIndex((p) => p.id === restoreKey.id);
+        if (idx >= 0) {
+          setRovingFocus('node', idx);
+        } else {
+          svg.focus();
+        }
+      } else if (restoreKey.kind === 'edge') {
+        const idx = edgeEls.findIndex((entry) => entry.item.id === restoreKey.id);
+        if (idx >= 0) {
+          setRovingFocus('edge', idx);
+        } else {
+          svg.focus();
+        }
+      } else {
+        svg.focus();
+      }
+    }
   }
 
   function renderMeshMatrix(data) {
@@ -4213,6 +4600,7 @@
               ? `Saved time-boxed override (${body.expiresIn}).`
               : 'Saved edge policy override.',
           );
+          stashMeshFocusBeforeDrawerClose();
           closeDrawer();
           await refreshActiveTabAfterMutation('mesh');
         } catch (err) {
@@ -4238,6 +4626,7 @@
                 body: { forceEdges: [{ sourceEnvId: edge.sourceEnvId, targetEnvId: edge.targetEnvId }] },
               });
               showToast('Force re-linked edge.');
+              stashMeshFocusBeforeDrawerClose();
               closeDrawer();
               await refreshActiveTabAfterMutation('mesh');
             } catch (err) {
@@ -4323,6 +4712,19 @@
     const incoming = allEdges.filter(
       (e) => e.targetEnvId === env.id && MeshGraph.isDirectedEdgeActive(e, { includeUnreachable: true }),
     );
+    const blockedOrOverridden = allEdges.filter(
+      (e) =>
+        (e.sourceEnvId === env.id || e.targetEnvId === env.id) &&
+        !MeshGraph.isDirectedEdgeActive(e, { includeUnreachable: true }) &&
+        e.accessOverride !== null &&
+        e.accessOverride !== undefined,
+    );
+    const otherInactiveEdges = allEdges.filter(
+      (e) =>
+        (e.sourceEnvId === env.id || e.targetEnvId === env.id) &&
+        !MeshGraph.isDirectedEdgeActive(e, { includeUnreachable: true }) &&
+        (e.accessOverride === null || e.accessOverride === undefined),
+    );
 
     wrap.appendChild(
       el('div', { class: 'kv-list' }, [
@@ -4368,6 +4770,7 @@
                 body: {},
               });
               showToast(`Reconciled ${env.label}.`);
+              stashMeshFocusBeforeDrawerClose();
               closeDrawer();
               await refreshActiveTabAfterMutation('mesh');
             } catch (err) {
@@ -4390,6 +4793,9 @@
           el('strong', { text: `${dirArrow} ${peerLabel}` }),
           el('div', { class: 'blast-badges' }, [
             el('span', { class: 'badge badge-muted', text: edge.desiredAccess }),
+            edge.accessOverride !== null && edge.accessOverride !== undefined
+              ? el('span', { class: 'badge badge-info', text: 'override' })
+              : null,
             edgeBadge(edge.state),
           ]),
         ],
@@ -4420,6 +4826,61 @@
           : el('p', { class: 'hint', text: 'No active incoming mesh edges.' }),
       ]),
     );
+
+    if (blockedOrOverridden.length > 0) {
+      wrap.appendChild(
+        el('div', { class: 'drawer-section' }, [
+          el('h4', { text: `Blocked / Overridden Peers (${blockedOrOverridden.length})` }),
+          el(
+            'div',
+            { class: 'mesh-node-conn-list' },
+            blockedOrOverridden.map((e) =>
+              buildConnRow(
+                e,
+                e.sourceEnvId === env.id ? '→' : '←',
+                e.sourceEnvId === env.id ? e.targetLabel : e.sourceLabel,
+              ),
+            ),
+          ),
+        ]),
+      );
+    }
+
+    if (otherInactiveEdges.length > 0) {
+      const peerSelect = el(
+        'select',
+        { 'aria-label': `Select inactive peer edge for ${env.label}` },
+        otherInactiveEdges.map((e) => {
+          const isOut = e.sourceEnvId === env.id;
+          const label = isOut
+            ? `→ ${e.targetLabel} (${e.desiredAccess} · ${e.state})`
+            : `← ${e.sourceLabel} (${e.desiredAccess} · ${e.state})`;
+          return el('option', {
+            value: `${e.sourceEnvId}:${e.targetEnvId}`,
+            text: label,
+          });
+        }),
+      );
+      wrap.appendChild(
+        el('div', { class: 'drawer-section' }, [
+          el('h4', { text: 'Inspect / Override Other Peer' }),
+          el('div', { class: 'mesh-node-peer-picker' }, [
+            peerSelect,
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              text: 'Inspect',
+              onclick: () => {
+                const chosen = edgeByKey.get(peerSelect.value);
+                if (!chosen) return;
+                const rev = edgeByKey.get(`${chosen.targetEnvId}:${chosen.sourceEnvId}`) || null;
+                openEdgeDrawer(chosen, rev);
+              },
+            }),
+          ]),
+        ]),
+      );
+    }
 
     openDrawer(`Mesh Host · ${env.label}`, wrap);
   }
@@ -7522,7 +7983,24 @@
     if (meshSearchInput) {
       meshSearchInput.addEventListener('input', (ev) => {
         state.meshGraphSearch = ev.target.value || '';
-        if (state.mesh) renderMeshGraph(state.mesh);
+        const svg = $('mesh-graph-svg');
+        if (svg && state.mesh) {
+          applyMeshGraphSearchHighlight(svg, state.mesh.environments || [], state.meshGraphSearch);
+        } else if (state.mesh) {
+          renderMeshGraph(state.mesh);
+        }
+      });
+    }
+    const btnFocusNodes = $('btn-mesh-focus-nodes');
+    if (btnFocusNodes) {
+      btnFocusNodes.addEventListener('click', () => {
+        if (state.meshGraphFocusControls) state.meshGraphFocusControls.focusNodes();
+      });
+    }
+    const btnFocusEdges = $('btn-mesh-focus-edges');
+    if (btnFocusEdges) {
+      btnFocusEdges.addEventListener('click', () => {
+        if (state.meshGraphFocusControls) state.meshGraphFocusControls.focusEdges();
       });
     }
     const meshStatusFilter = $('mesh-graph-status-filter');

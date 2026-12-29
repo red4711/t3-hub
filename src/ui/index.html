@@ -369,6 +369,10 @@
                   <input type="checkbox" id="mesh-graph-show-unreachable" checked>
                   <span>Unreachable</span>
                 </label>
+                <div class="mesh-jump-group" role="group" aria-label="Jump to graph items">
+                  <button type="button" id="btn-mesh-focus-nodes" class="btn btn-ghost btn-sm">Hosts (0)</button>
+                  <button type="button" id="btn-mesh-focus-edges" class="btn btn-ghost btn-sm">Edges (0)</button>
+                </div>
                 <div class="mesh-zoom-group" role="group" aria-label="Graph zoom controls">
                   <button type="button" id="btn-mesh-zoom-out" class="btn btn-ghost btn-sm" aria-label="Zoom out">−</button>
                   <span id="mesh-graph-zoom-label" class="mesh-zoom-label mono">100%</span>
@@ -379,7 +383,8 @@
             </div>
 
             <div id="mesh-graph-wrap" class="mesh-graph-wrap">
-              <div id="mesh-graph-hud" class="mesh-graph-hud" aria-live="polite">Loading mesh topology…</div>
+              <div id="mesh-graph-hud" class="mesh-graph-hud" aria-live="polite" aria-atomic="true">Loading mesh topology…</div>
+              <p id="mesh-graph-kbd-hint" class="sr-only">Use Arrow keys to pan, plus or minus to zoom, 0 to fit, bracket keys or PageUp and PageDown to step between hosts or edges, n to focus hosts, e to focus edges, Enter or Space to inspect, and Escape to clear highlights.</p>
               <div id="mesh-graph-canvas-wrap" class="mesh-graph-canvas-wrap"></div>
               <div id="mesh-graph-legend" class="mesh-graph-legend" aria-label="Mesh graph legend"></div>
             </div>
