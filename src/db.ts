@@ -2901,6 +2901,12 @@ export class HubDatabase {
       .run(lastError, id);
   }
 
+  public updatePendingActionPayload(id: string, payload: Record<string, unknown>): void {
+    this.db
+      .prepare('UPDATE pending_revocations SET payload_json = ? WHERE id = ?')
+      .run(JSON.stringify(payload), id);
+  }
+
   /**
    * H-37: Periodic retention sweep bounding SQLite table growth.
    * Prunes audit_log entries > 90d, completed pending_revocations > 30d, and expired WebAuthn sessions.

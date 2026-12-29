@@ -71,6 +71,10 @@
     canaryResultsByEnv: {},
     confirmHandler: null,
     confirmBusy: false,
+    lastFocusedBeforeModal: null,
+    lastFocusedBeforeDrawer: null,
+    lastFocusedBeforeBootstrapModal: null,
+    lastFocusedBeforeAddPasskeyModal: null,
   };
 
   const AGENT_SCOPES = [
@@ -299,12 +303,64 @@
     }
   }
 
+  // ---- Accessible Dialog Focus Trap & Restore Helpers ----
+  function getFocusableElements(container) {
+    if (!container) return [];
+    const selector = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled]):not([type="hidden"])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(', ');
+    return [...container.querySelectorAll(selector)].filter((node) => {
+      if (node.closest('.hidden')) return false;
+      const style = window.getComputedStyle(node);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    });
+  }
+
+  function attachDialogFocusTrap(container) {
+    if (!container || container.dataset.focusTrapAttached === '1') return;
+    container.dataset.focusTrapAttached = '1';
+    container.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Tab' || container.classList.contains('hidden')) return;
+      const focusables = getFocusableElements(container);
+      if (focusables.length === 0) {
+        ev.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (ev.shiftKey) {
+        if (active === first || !container.contains(active)) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !container.contains(active)) {
+        ev.preventDefault();
+        first.focus();
+      }
+    });
+  }
+
+  function restoreFocusSafely(elRef) {
+    if (elRef && typeof elRef.focus === 'function' && document.contains(elRef)) {
+      elRef.focus();
+    }
+  }
+
   // ---- Reusable In-App Confirmation Modal ----
   function closeConfirmModal() {
     if (state.confirmBusy) return;
     state.confirmHandler = null;
     const modal = $('confirm-modal');
     if (modal) modal.classList.add('hidden');
+    const prev = state.lastFocusedBeforeModal;
+    state.lastFocusedBeforeModal = null;
+    restoreFocusSafely(prev);
   }
 
   function openConfirmModal(opts) {
@@ -315,6 +371,10 @@
     const cancelBtn = $('btn-confirm-cancel');
     const closeBtn = $('btn-confirm-close');
     if (!modal || !titleEl || !bodyEl || !acceptBtn) return;
+
+    if (modal.classList.contains('hidden')) {
+      state.lastFocusedBeforeModal = document.activeElement;
+    }
 
     titleEl.textContent = opts.title || 'Confirm Action';
     const contentNodes = [];
@@ -368,7 +428,8 @@
 
     modal.classList.remove('hidden');
     if (checkbox) checkbox.focus();
-    else acceptBtn.focus();
+    else if (cancelBtn) cancelBtn.focus();
+    else if (closeBtn) closeBtn.focus();
   }
 
   // ---- WebAuthn Passkey Bootstrap, Backup Registration & Unlock ----
@@ -497,31 +558,100 @@
     await refreshAuthStatus();
   }
 
+  function openBootstrapModal() {
+    const modal = $('bootstrap-modal');
+    if (!modal) return;
+    if (modal.classList.contains('hidden')) {
+      state.lastFocusedBeforeBootstrapModal = document.activeElement;
+    }
+    modal.classList.remove('hidden');
+    const tokInput = $('bootstrap-token-input');
+    if (tokInput) tokInput.focus();
+  }
+
+  function closeBootstrapModal() {
+    const modal = $('bootstrap-modal');
+    if (modal) modal.classList.add('hidden');
+    const prev = state.lastFocusedBeforeBootstrapModal;
+    state.lastFocusedBeforeBootstrapModal = null;
+    restoreFocusSafely(prev);
+  }
+
+  function openAddPasskeyModal() {
+    const modal = $('add-passkey-modal');
+    if (!modal) return;
+    if (modal.classList.contains('hidden')) {
+      state.lastFocusedBeforeAddPasskeyModal = document.activeElement;
+    }
+    const labelInput = $('add-passkey-label-input');
+    if (labelInput) labelInput.value = '';
+    modal.classList.remove('hidden');
+    if (labelInput) labelInput.focus();
+  }
+
+  function closeAddPasskeyModal() {
+    const modal = $('add-passkey-modal');
+    if (modal) modal.classList.add('hidden');
+    const prev = state.lastFocusedBeforeAddPasskeyModal;
+    state.lastFocusedBeforeAddPasskeyModal = null;
+    restoreFocusSafely(prev);
+  }
+
   async function registerBootstrapPasskey(bootstrapToken, label) {
     await registerPasskeyCeremony({ bootstrapToken, label }, label);
-    $('bootstrap-modal').classList.add('hidden');
+    closeBootstrapModal();
     showToast('Passkey registered and session unlocked.');
   }
 
   async function registerBackupPasskey(label) {
     await registerPasskeyCeremony({ label }, label);
-    $('add-passkey-modal').classList.add('hidden');
+    closeAddPasskeyModal();
     showToast(`Backup passkey "${label}" registered.`);
     if (state.activeTab === 'doctor') await loadDoctor();
   }
 
   // ---- Slide-Over Detail Drawer ----
   function openDrawer(title, contentNode) {
+    const drawer = $('drawer');
+    const wasHidden = drawer && drawer.classList.contains('hidden');
+    if (wasHidden) {
+      state.lastFocusedBeforeDrawer = document.activeElement;
+    }
     $('drawer-title').textContent = title;
     const body = $('drawer-body');
     body.replaceChildren(contentNode);
     $('drawer-backdrop').classList.remove('hidden');
-    $('drawer').classList.remove('hidden');
+    drawer.classList.remove('hidden');
+    if (wasHidden) {
+      const closeBtn = $('btn-drawer-close');
+      if (closeBtn) closeBtn.focus();
+    }
   }
 
   function closeDrawer() {
     $('drawer-backdrop').classList.add('hidden');
     $('drawer').classList.add('hidden');
+    const prev = state.lastFocusedBeforeDrawer;
+    state.lastFocusedBeforeDrawer = null;
+    restoreFocusSafely(prev);
+  }
+
+  async function refreshTabData(tabName) {
+    if (tabName === 'overview') await loadOverview();
+    else if (tabName === 'environments') await loadEnvironments();
+    else if (tabName === 'mesh') await loadMesh();
+    else if (tabName === 'devices') await loadDevices();
+    else if (tabName === 'workers') await loadWorkers();
+    else if (tabName === 'tokens') await loadTokens();
+    else if (tabName === 'doctor') await loadDoctor();
+    else if (tabName === 'audit') await loadAudit();
+  }
+
+  async function refreshActiveTabAfterMutation(primaryTab) {
+    await refreshTabData(primaryTab);
+    if (state.activeTab && state.activeTab !== primaryTab) {
+      await refreshTabData(state.activeTab);
+    }
   }
 
   // ---- Status badge helpers ----
@@ -1305,6 +1435,15 @@
     state.audit = auditRes.entries || [];
     if (devRes) state.devices = devRes;
 
+    const registeredCount =
+      devRes && Array.isArray(devRes.devices) ? devRes.devices.length : 0;
+    const observedTotal =
+      blastRes && Array.isArray(blastRes.devices) ? blastRes.devices.length : 0;
+    const observedOnlyCount = Math.max(0, observedTotal - registeredCount);
+    const devicesSubParts = [];
+    if (observedOnlyCount > 0) devicesSubParts.push(`+${observedOnlyCount} observed`);
+    devicesSubParts.push(`${ov.pendingActions} pending revocations`);
+
     const cards = [
       {
         label: 'Online Hosts',
@@ -1319,9 +1458,9 @@
         tab: 'mesh',
       },
       {
-        label: 'Devices Observed',
-        value: String((blastRes && blastRes.devices ? blastRes.devices.length : 0)),
-        sub: `${ov.pendingActions} pending revocations`,
+        label: 'Registered Devices',
+        value: String(registeredCount),
+        sub: devicesSubParts.join(' · '),
         tab: 'devices',
       },
       {
@@ -1558,7 +1697,7 @@
           });
           showToast(`Updated ${env.label}`);
           closeDrawer();
-          await loadEnvironments();
+          await refreshActiveTabAfterMutation('environments');
         } catch (err) {
           showToast(err.message, true);
         }
@@ -1636,7 +1775,7 @@
               body: {},
             });
             showToast(`Renewed DPoP token for ${env.label}.`);
-            await loadEnvironments();
+            await refreshActiveTabAfterMutation('environments');
             if (res && res.environment) openEnvDrawer(res.environment);
           } catch (err) {
             showToast(`Token renewal failed: ${err.message}`, true);
@@ -1654,7 +1793,7 @@
               body: {},
             });
             showToast(`Reconciled ${env.label}`);
-            await loadEnvironments();
+            await refreshActiveTabAfterMutation('environments');
           } catch (err) {
             showToast(err.message, true);
           }
@@ -1681,7 +1820,7 @@
               });
               showToast(`Lost Host complete: ${res.revokedPeerSessions.length} peer session(s) revoked.`);
               closeDrawer();
-              await loadEnvironments();
+              await refreshActiveTabAfterMutation('environments');
             },
           });
         },
@@ -1702,7 +1841,7 @@
               await api(`/hub/api/v1/environments/${encodeURIComponent(env.id)}`, { method: 'DELETE' });
               showToast(`Deleted ${env.label}`);
               closeDrawer();
-              await loadEnvironments();
+              await refreshActiveTabAfterMutation('environments');
             },
           });
         },
@@ -1730,7 +1869,7 @@
             const okCount = (res.results || []).filter((r) => r.ok).length;
             const total = (res.results || []).length;
             showToast(`Probed ${total} route(s): ${okCount} healthy.`);
-            await loadEnvironments();
+            await refreshActiveTabAfterMutation('environments');
             if (res.environment) openEnvDrawer(res.environment);
           } catch (err) {
             showToast(err.message, true);
@@ -1776,7 +1915,7 @@
                         { method: 'POST', body: {} },
                       );
                       showToast(`Approved ${ep.url}.`);
-                      await loadEnvironments();
+                      await refreshActiveTabAfterMutation('environments');
                       if (res.environment) openEnvDrawer(res.environment);
                     } catch (err) {
                       showToast(err.message, true);
@@ -1797,7 +1936,7 @@
                         { method: 'POST', body: {} },
                       );
                       showToast(`Promoted ${ep.url} to primary control route.`);
-                      await loadEnvironments();
+                      await refreshActiveTabAfterMutation('environments');
                       if (res.environment) openEnvDrawer(res.environment);
                     } catch (err) {
                       showToast(err.message, true);
@@ -1819,7 +1958,7 @@
                         { method: 'DELETE' },
                       );
                       showToast(`Removed ${ep.purpose} route.`);
-                      await loadEnvironments();
+                      await refreshActiveTabAfterMutation('environments');
                       if (res.environment) openEnvDrawer(res.environment);
                     } catch (err) {
                       showToast(err.message, true);
@@ -1900,7 +2039,7 @@
               body: payload,
             });
             showToast(`Added ${epPurposeSel.value} route.`);
-            await loadEnvironments();
+            await refreshActiveTabAfterMutation('environments');
             if (res.environment) openEnvDrawer(res.environment);
           } catch (err) {
             showToast(err.message, true);
@@ -2003,7 +2142,7 @@
             });
             showToast('Updated trust-tier default matrix.');
             closeDrawer();
-            await loadMesh();
+            await refreshActiveTabAfterMutation('mesh');
           } catch (err) {
             showToast(err.message, true);
           }
@@ -2040,11 +2179,14 @@
     if (strip) {
       const rec = data.reconcilerStatus || {};
       const overridesCount = Array.isArray(data.overrides) ? data.overrides.length : 0;
-      const lastDur =
-        rec.lastResult && typeof rec.lastResult.durationMs === 'number'
-          ? `${rec.lastResult.durationMs}ms`
-          : '—';
-      const cycleCount = typeof rec.cycleCount === 'number' ? String(rec.cycleCount) : '0';
+      const lastDurMs =
+        typeof rec.lastDurationMs === 'number'
+          ? rec.lastDurationMs
+          : rec.lastCycle && typeof rec.lastCycle.durationMs === 'number'
+            ? rec.lastCycle.durationMs
+            : null;
+      const lastDur = lastDurMs !== null && (rec.cyclesTotal || 0) > 0 ? `${lastDurMs}ms` : '—';
+      const cycleCount = typeof rec.cyclesTotal === 'number' ? String(rec.cyclesTotal) : '0';
       strip.replaceChildren(
         el('div', { class: 'telemetry-item' }, [
           el('span', { class: 'telemetry-key', text: 'Reconciler' }),
@@ -2249,7 +2391,7 @@
               : 'Saved edge policy override.',
           );
           closeDrawer();
-          await loadMesh();
+          await refreshActiveTabAfterMutation('mesh');
         } catch (err) {
           showToast(err.message, true);
         }
@@ -2274,7 +2416,7 @@
               });
               showToast('Force re-linked edge.');
               closeDrawer();
-              await loadMesh();
+              await refreshActiveTabAfterMutation('mesh');
             } catch (err) {
               showToast(err.message, true);
             }
@@ -2324,74 +2466,128 @@
     return state.devices.devices.some((d) => d.id === deviceId);
   }
 
-  function openRemoveDeviceModal(deviceMeta, blastEntry) {
-    const deviceId = deviceMeta.id || (blastEntry && blastEntry.deviceId);
-    const label = deviceMeta.label || (blastEntry && blastEntry.label) || deviceId;
-    if (!deviceId) return;
+  async function fetchFreshDeviceBlastEntry(deviceId, fallbackEntry) {
+    if (!deviceId) return fallbackEntry || null;
+    try {
+      const report = await api(`/hub/api/v1/devices/blast-radius?device=${encodeURIComponent(deviceId)}`);
+      if (report && report.device) return report.device;
+      if (report && Array.isArray(report.devices)) {
+        const q = String(deviceId).toLowerCase();
+        const exact = report.devices.find(
+          (d) =>
+            (typeof d.deviceId === 'string' && d.deviceId.toLowerCase() === q) ||
+            (typeof d.deviceKey === 'string' && d.deviceKey.toLowerCase() === q) ||
+            (typeof d.label === 'string' && d.label.toLowerCase() === q),
+        );
+        if (exact) return exact;
+        if (report.devices.length === 1) return report.devices[0];
+      }
+    } catch {
+      // Fall back gracefully to cached blastEntry on error
+    }
+    return fallbackEntry || null;
+  }
 
-    const envs = (blastEntry && Array.isArray(blastEntry.environments)) ? blastEntry.environments : [];
-    const activeSessions = (blastEntry && Array.isArray(blastEntry.sessionIds)) ? blastEntry.sessionIds : [];
+  function buildDeviceBlastSummaryNodes(deviceLabel, deviceId, blastEntry, opts = {}) {
+    const mode = opts.mode || 'remove';
+    const envs = blastEntry && Array.isArray(blastEntry.environments) ? blastEntry.environments : [];
+    const activeSessions = blastEntry && Array.isArray(blastEntry.sessionIds) ? blastEntry.sessionIds : [];
     const hasActiveSessions = activeSessions.length > 0;
+    const pendingCount =
+      blastEntry && typeof blastEntry.offlinePendingCount === 'number' ? blastEntry.offlinePendingCount : 0;
+    const hasPendingRevokes = pendingCount > 0;
     const hasProtected = Boolean(blastEntry && blastEntry.protected);
+    const highestTier = (blastEntry && blastEntry.highestAccessTier) || 'none';
 
     const bodyNodes = [
       el('div', {}, [
-        el('strong', { text: label }),
-        document.createTextNode(' '),
-        el('code', { text: deviceId }),
+        el('strong', { text: deviceLabel }),
+        deviceId ? document.createTextNode(' ') : null,
+        deviceId ? el('code', { text: deviceId }) : null,
       ]),
     ];
 
-    if (hasActiveSessions) {
-      bodyNodes.push(
-        el('div', { class: 'blast-badges' }, [
-          el('span', {
-            class: blastTierBadgeClass(blastEntry.highestAccessTier),
-            text: `Highest tier: ${(blastEntry.highestAccessTier || 'none').toUpperCase()}`,
-          }),
-          el('span', {
-            class: 'badge badge-danger',
-            text: `${activeSessions.length} active ${activeSessions.length === 1 ? 'session' : 'sessions'}`,
-          }),
-        ]),
-      );
-      bodyNodes.push(
-        el('p', {
-          text: 'Removing this device will immediately revoke its active sessions on online hosts, queue offline revocations, revoke unredeemed pairing links, and delete the device record from hub inventory.',
+    if (hasActiveSessions || hasPendingRevokes || mode === 'revoke') {
+      const badgeItems = [
+        el('span', {
+          class: blastTierBadgeClass(highestTier === 'none' ? null : highestTier),
+          text: `Highest tier: ${highestTier.toUpperCase()}`,
         }),
-      );
-      if (envs.length > 0) {
+        el('span', {
+          class: hasActiveSessions ? 'badge badge-danger' : 'badge badge-muted',
+          text: `${activeSessions.length} active ${activeSessions.length === 1 ? 'session' : 'sessions'}`,
+        }),
+      ];
+      if (hasPendingRevokes) {
+        badgeItems.push(
+          el('span', {
+            class: 'badge badge-warn',
+            text: `${pendingCount} pending offline ${pendingCount === 1 ? 'revoke' : 'revokes'}`,
+          }),
+        );
+      }
+      if (hasProtected) {
+        badgeItems.push(el('span', { class: 'badge badge-warn', text: 'protected' }));
+      }
+      bodyNodes.push(el('div', { class: 'blast-badges' }, badgeItems));
+    }
+
+    if (mode === 'remove') {
+      if (hasActiveSessions || hasPendingRevokes) {
         bodyNodes.push(
-          el(
-            'div',
-            { class: 'confirm-host-list' },
-            envs.map((e) =>
-              el('div', { class: 'confirm-host-item' }, [
-                el('span', {}, [
-                  el('strong', { text: e.envLabel }),
-                  document.createTextNode(` (${e.trustTier})`),
-                ]),
-                el('span', { class: 'blast-badges' }, [
-                  el('span', {
-                    class: e.online ? 'badge badge-ok' : 'badge badge-muted',
-                    text: e.online ? 'online' : 'offline',
-                  }),
-                  el('span', {
-                    class: 'badge badge-muted',
-                    text: `${(e.sessionIds || []).length} sess`,
-                  }),
-                ]),
-              ]),
-            ),
-          ),
+          el('p', {
+            text: hasActiveSessions
+              ? 'Removing this device will immediately revoke its active sessions on online hosts, queue or preserve offline revocations, revoke unredeemed pairing links, and delete the device record from hub inventory.'
+              : `This device has ${pendingCount} pending offline revocation(s) queued across offline host(s). Removing it will preserve offline revocation enforcement, revoke any unredeemed pairing links, and delete the device record from hub inventory.`,
+          }),
+        );
+      } else {
+        bodyNodes.push(
+          el('div', {
+            class: 'info-banner',
+            text: '0 active sessions across 0 hosts — routine inventory cleanup. Any unredeemed pairing links will be revoked and this device record will be deleted from t3-hub.',
+          }),
         );
       }
     } else {
       bodyNodes.push(
-        el('div', {
-          class: 'info-banner',
-          text: '0 active sessions across 0 hosts — routine inventory cleanup. Any unredeemed pairing links will be revoked and this device record will be deleted from t3-hub.',
+        el('p', {
+          text: `Revoke "${deviceLabel}" across all fleet hosts? Online sessions are terminated immediately and offline hosts are queued.${hasPendingRevokes ? ` (${pendingCount} offline revocation(s) already queued.)` : ''} The registered device record remains in inventory for future re-pairing.`,
         }),
+      );
+    }
+
+    if (envs.length > 0) {
+      bodyNodes.push(
+        el(
+          'div',
+          { class: 'confirm-host-list' },
+          envs.map((e) =>
+            el('div', { class: 'confirm-host-item' }, [
+              el('span', {}, [
+                el('strong', { text: e.envLabel }),
+                document.createTextNode(` (${e.trustTier})`),
+              ]),
+              el('span', { class: 'blast-badges' }, [
+                el('span', {
+                  class: e.online ? 'badge badge-ok' : 'badge badge-muted',
+                  text: e.online ? 'online' : 'offline',
+                }),
+                el('span', {
+                  class: 'badge badge-muted',
+                  text: `${(e.sessionIds || []).length} sess`,
+                }),
+                e.pendingRevocationCount > 0
+                  ? el('span', {
+                      class: 'badge badge-warn',
+                      text: `${e.pendingRevocationCount} pending`,
+                    })
+                  : null,
+                e.protected ? el('span', { class: 'badge badge-warn', text: 'protected' }) : null,
+              ]),
+            ]),
+          ),
+        ),
       );
     }
 
@@ -2399,35 +2595,47 @@
       bodyNodes.push(
         el('div', {
           class: 'warning-banner',
-          text: `Protected sessions block removal: this device holds ${(blastEntry.protectedSessionIds || []).length} protected session(s). Check the confirmation box below to unprotect and revoke them first.`,
+          text:
+            mode === 'remove'
+              ? `Protected sessions block removal: this device holds ${(blastEntry.protectedSessionIds || []).length} protected session(s). Check the confirmation box below to atomically unprotect and revoke them server-side.`
+              : `This device holds ${(blastEntry.protectedSessionIds || []).length} protected session(s).${opts.allowUnprotectToggle ? ' Check the confirmation box below to also unprotect and revoke them.' : ' Protected sessions are preserved unless unprotected first.'}`,
         }),
       );
     }
 
+    return el('div', {}, bodyNodes);
+  }
+
+  async function openRemoveDeviceModal(deviceMeta, cachedBlastEntry) {
+    const deviceId = deviceMeta.id || (cachedBlastEntry && cachedBlastEntry.deviceId);
+    const label = deviceMeta.label || (cachedBlastEntry && cachedBlastEntry.label) || deviceId;
+    if (!deviceId) return;
+
+    const blastEntry = await fetchFreshDeviceBlastEntry(deviceId, cachedBlastEntry);
+    const activeSessions = blastEntry && Array.isArray(blastEntry.sessionIds) ? blastEntry.sessionIds : [];
+    const hasActiveSessions = activeSessions.length > 0;
+    const hasPendingRevokes = Boolean(blastEntry && blastEntry.offlinePendingCount > 0);
+    const hasProtected = Boolean(blastEntry && blastEntry.protected);
+    const needsRevoke = hasActiveSessions || hasProtected || hasPendingRevokes;
+
     openConfirmModal({
-      title: hasActiveSessions ? `Revoke & Remove Device · ${label}` : `Remove Device · ${label}`,
-      bodyNode: el('div', {}, bodyNodes),
-      confirmLabel: hasActiveSessions ? 'Revoke Sessions & Remove' : 'Remove Device',
-      confirmClass: hasActiveSessions ? 'btn btn-danger-solid' : 'btn btn-danger',
+      title: needsRevoke ? `Revoke & Remove Device · ${label}` : `Remove Device · ${label}`,
+      bodyNode: buildDeviceBlastSummaryNodes(label, deviceId, blastEntry, { mode: 'remove' }),
+      confirmLabel: needsRevoke ? 'Revoke Sessions & Remove' : 'Remove Device',
+      confirmClass: needsRevoke ? 'btn btn-danger-solid' : 'btn btn-danger',
       busyLabel: 'Removing…',
       requireCheckboxLabel: hasProtected ? 'Also unprotect and revoke protected sessions' : undefined,
       onConfirm: async (unprotectConfirmed) => {
         if (!state.auth.authenticated) {
           throw new Error('Unlock with your WebAuthn passkey first.');
         }
+        const body = { revokeSessions: needsRevoke };
         if (hasProtected && unprotectConfirmed) {
-          for (const envRow of envs) {
-            for (const sid of envRow.protectedSessionIds || []) {
-              await api(
-                `/hub/api/v1/protected-sessions/${encodeURIComponent(envRow.envId)}/${encodeURIComponent(sid)}`,
-                { method: 'DELETE' },
-              );
-            }
-          }
+          body.unprotectProtectedSessions = true;
         }
         const res = await api(`/hub/api/v1/devices/${encodeURIComponent(deviceId)}`, {
           method: 'DELETE',
-          body: { revokeSessions: hasActiveSessions || hasProtected },
+          body,
         });
         const revokedCount = Array.isArray(res.revokedOnline) ? res.revokedOnline.length : 0;
         const queuedCount = Array.isArray(res.queuedOfflineHosts) ? res.queuedOfflineHosts.length : 0;
@@ -2437,7 +2645,7 @@
             : `Removed ${label} from hub inventory.`;
         showToast(summary);
         closeDrawer();
-        await loadDevices();
+        await refreshActiveTabAfterMutation('devices');
       },
     });
   }
@@ -2555,55 +2763,71 @@
         type: 'button',
         class: 'btn btn-danger',
         text: 'Revoke This Device Everywhere',
-        onclick: () => {
+        onclick: async () => {
           if (!state.auth.authenticated) {
             showToast('Unlock with passkey first.', true);
             return;
           }
+          const lookupKey = entry.deviceId || entry.label || entry.deviceKey;
+          const freshEntry = (await fetchFreshDeviceBlastEntry(lookupKey, entry)) || entry;
+          const freshEnvs = Array.isArray(freshEntry.environments) ? freshEntry.environments : [];
           openConfirmModal({
-            title: `Revoke Everywhere · ${entry.label}`,
+            title: `Revoke Everywhere · ${freshEntry.label}`,
             confirmLabel: 'Revoke Sessions',
             confirmClass: 'btn btn-danger-solid',
-            bodyNode: el('div', {}, [
-              el('p', {
-                text: `Revoke "${entry.label}" across all ${entry.hostCount} host(s)?${entry.protected ? ' Protected sessions will be skipped unless checked below.' : ''}`,
-              }),
-            ]),
-            requireCheckboxLabel: entry.protected
+            bodyNode: buildDeviceBlastSummaryNodes(
+              freshEntry.label,
+              freshEntry.deviceId || freshEntry.deviceKey,
+              freshEntry,
+              { mode: 'revoke', allowUnprotectToggle: Boolean(freshEntry.protected) },
+            ),
+            requireCheckboxLabel: freshEntry.protected
               ? 'Also unprotect and revoke protected sessions'
               : undefined,
             onConfirm: async (includeProtected) => {
-              if (includeProtected) {
-                for (const envRow of envs) {
-                  for (const sid of envRow.protectedSessionIds || []) {
-                    await api(
-                      `/hub/api/v1/protected-sessions/${encodeURIComponent(envRow.envId)}/${encodeURIComponent(sid)}`,
-                      { method: 'DELETE' },
-                    );
+              if (!state.auth.authenticated) {
+                throw new Error('Unlock with your WebAuthn passkey first.');
+              }
+              let unprotectedAny = false;
+              try {
+                if (includeProtected) {
+                  for (const envRow of freshEnvs) {
+                    for (const sid of envRow.protectedSessionIds || []) {
+                      await api(
+                        `/hub/api/v1/protected-sessions/${encodeURIComponent(envRow.envId)}/${encodeURIComponent(sid)}`,
+                        { method: 'DELETE' },
+                      );
+                      unprotectedAny = true;
+                    }
                   }
                 }
-              }
-              const targets = entry.deviceId
-                ? [entry.deviceId]
-                : entry.label
-                  ? [entry.label]
-                  : entry.sessionIds || [];
+                const targets = freshEntry.deviceId
+                  ? [freshEntry.deviceId]
+                  : freshEntry.label
+                    ? [freshEntry.label]
+                    : freshEntry.sessionIds || [];
 
-              let totalRevoked = 0;
-              let totalQueued = 0;
-              for (const target of targets) {
-                const res = await api(`/hub/api/v1/devices/${encodeURIComponent(target)}/revoke`, {
-                  method: 'POST',
-                  body: {},
-                });
-                totalRevoked += (res.revokedOnline || []).length;
-                totalQueued += (res.queuedOfflineHosts || []).length;
+                let totalRevoked = 0;
+                let totalQueued = 0;
+                for (const target of targets) {
+                  const res = await api(`/hub/api/v1/devices/${encodeURIComponent(target)}/revoke`, {
+                    method: 'POST',
+                    body: {},
+                  });
+                  totalRevoked += (res.revokedOnline || []).length;
+                  totalQueued += (res.queuedOfflineHosts || []).length;
+                }
+                showToast(
+                  `Revoked ${totalRevoked} live session(s) for ${freshEntry.label}; queued ${totalQueued} offline host(s).`,
+                );
+                closeDrawer();
+                await refreshActiveTabAfterMutation('devices');
+              } catch (err) {
+                if (unprotectedAny) {
+                  await refreshActiveTabAfterMutation('devices').catch(() => {});
+                }
+                throw err;
               }
-              showToast(
-                `Revoked ${totalRevoked} live session(s) for ${entry.label}; queued ${totalQueued} offline host(s).`,
-              );
-              closeDrawer();
-              await loadDevices();
             },
           });
         },
@@ -2612,22 +2836,23 @@
 
     const lifecycleCards = [revokeBox];
     if (isRegistered && registeredRec) {
+      const hasSessionsOrPending =
+        (entry.sessionIds || []).length > 0 || (entry.offlinePendingCount || 0) > 0;
       lifecycleCards.push(
         el('div', { class: 'device-lifecycle-box' }, [
           el('div', {}, [
             el('h5', { text: 'Remove from Hub Inventory' }),
             el('p', {
-              text:
-                (entry.sessionIds || []).length > 0
-                  ? 'Revokes remaining sessions and permanently deletes this device record from t3-hub.'
-                  : '0 active sessions detected. Revokes any unredeemed pairing links and deletes this retired device record.',
+              text: hasSessionsOrPending
+                ? 'Revokes remaining sessions (or preserves queued offline revocations) and permanently deletes this device record from t3-hub.'
+                : '0 active sessions detected. Revokes any unredeemed pairing links and deletes this retired device record.',
             }),
           ]),
           el('button', {
             type: 'button',
-            class: (entry.sessionIds || []).length > 0 ? 'btn btn-danger-solid' : 'btn btn-secondary',
+            class: hasSessionsOrPending ? 'btn btn-danger-solid' : 'btn btn-secondary',
             text: 'Remove Device from Hub',
-            onclick: () => openRemoveDeviceModal(registeredRec, entry),
+            onclick: () => void openRemoveDeviceModal(registeredRec, entry),
           }),
         ]),
       );
@@ -2771,14 +2996,14 @@
                       type: 'button',
                       class: 'btn btn-ghost btn-sm',
                       text: 'Revoke',
-                      onclick: () => panicRevokeDevice(row.deviceId, row.deviceLabel),
+                      onclick: () => void panicRevokeDevice(row.deviceId, row.deviceLabel, blastEntry),
                     })
                   : null,
                 el('button', {
                   type: 'button',
                   class: 'btn btn-danger btn-sm',
                   text: 'Remove',
-                  onclick: () => openRemoveDeviceModal(regRec, blastEntry),
+                  onclick: () => void openRemoveDeviceModal(regRec, blastEntry),
                 }),
               ]),
             ),
@@ -2857,7 +3082,8 @@
                             type: 'button',
                             class: 'btn btn-ghost btn-sm',
                             text: 'Revoke',
-                            onclick: () => panicRevokeDevice(entry.deviceId || entry.label, entry.label),
+                            onclick: () =>
+                              void panicRevokeDevice(entry.deviceId || entry.label, entry.label, entry),
                           })
                         : null,
                       regRec
@@ -2865,7 +3091,7 @@
                             type: 'button',
                             class: 'btn btn-danger btn-sm',
                             text: 'Remove',
-                            onclick: () => openRemoveDeviceModal(regRec, entry),
+                            onclick: () => void openRemoveDeviceModal(regRec, entry),
                           })
                         : null,
                     ]),
@@ -3163,15 +3389,17 @@
     }
   }
 
-  function panicRevokeDevice(deviceId, label) {
+  async function panicRevokeDevice(deviceId, label, cachedBlastEntry) {
+    const blastEntry = await fetchFreshDeviceBlastEntry(deviceId, cachedBlastEntry);
     openConfirmModal({
       title: `Revoke Device · ${label}`,
       confirmLabel: 'Revoke Everywhere',
       confirmClass: 'btn btn-danger-solid',
-      bodyNode: el('p', {
-        text: `Panic Revoke "${label}" across all fleet hosts? Online sessions are killed immediately and offline hosts are queued. The device record remains registered for future re-pairing.`,
-      }),
+      bodyNode: buildDeviceBlastSummaryNodes(label, deviceId, blastEntry, { mode: 'revoke' }),
       onConfirm: async () => {
+        if (!state.auth.authenticated) {
+          throw new Error('Unlock with your WebAuthn passkey first.');
+        }
         const res = await api(`/hub/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
           method: 'POST',
           body: {},
@@ -3179,7 +3407,7 @@
         showToast(
           `Panic Revoke complete: ${res.revokedOnline.length} revoked online, ${res.queuedOfflineHosts.length} offline queued.`,
         );
-        await loadDevices();
+        await refreshActiveTabAfterMutation('devices');
       },
     });
   }
@@ -3221,7 +3449,7 @@
                 });
                 showToast(`Safe Lockdown complete: ${res.revoked.length} revoked, ${res.preserved.length} preserved.`);
                 closeDrawer();
-                await loadDevices();
+                await refreshActiveTabAfterMutation('devices');
               } catch (err) {
                 showToast(err.message, true);
               }
@@ -3484,7 +3712,7 @@
             });
             showToast(`Updated pool "${pool.name}".`);
             closeDrawer();
-            await loadWorkers();
+            await refreshActiveTabAfterMutation('workers');
           } catch (err) {
             showToast(err.message, true);
           }
@@ -3532,9 +3760,22 @@
 
     const envById = new Map((state.environments || []).map((e) => [e.id, e]));
 
-    // 1. Joined Workers (clickable to open Env drawer!)
+    // 1. Joined Workers (keyboard-accessible button + Inspect action)
     const wrkWrap = $('workers-list-wrap');
     const workers = data.workers || [];
+    const openWorkerEnvDrawer = async (w) => {
+      const cached = envById.get(w.id);
+      if (cached) {
+        openEnvDrawer(cached);
+        return;
+      }
+      try {
+        const res = await api(`/hub/api/v1/environments/${encodeURIComponent(w.id)}`);
+        if (res && res.environment) openEnvDrawer(res.environment);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
     if (workers.length === 0) {
       wrkWrap.replaceChildren(el('p', { class: 'hint', text: 'No workers currently joined.' }));
     } else {
@@ -3549,6 +3790,7 @@
               el('th', { text: 'Status' }),
               el('th', { text: 'URL' }),
               el('th', { text: 'Stable ID' }),
+              el('th', { text: 'Actions' }),
             ]),
           ),
           el(
@@ -3559,26 +3801,39 @@
                 'tr',
                 {
                   class: 'row-clickable',
-                  onclick: async () => {
-                    const cached = envById.get(w.id);
-                    if (cached) {
-                      openEnvDrawer(cached);
-                      return;
-                    }
-                    try {
-                      const res = await api(`/hub/api/v1/environments/${encodeURIComponent(w.id)}`);
-                      if (res && res.environment) openEnvDrawer(res.environment);
-                    } catch (err) {
-                      showToast(err.message, true);
-                    }
-                  },
+                  onclick: () => void openWorkerEnvDrawer(w),
                 },
                 [
-                  el('td', {}, el('strong', { text: w.label })),
+                  el(
+                    'td',
+                    {},
+                    el('button', {
+                      type: 'button',
+                      class: 'blast-device-btn',
+                      text: w.label,
+                      onclick: (ev) => {
+                        ev.stopPropagation();
+                        void openWorkerEnvDrawer(w);
+                      },
+                    }),
+                  ),
                   el('td', { text: `${w.lifecycle} (reap ${w.reapAfterMinutes ?? 15}m)` }),
                   el('td', {}, statusBadge(w.status, w.online)),
                   el('td', {}, el('code', { text: w.primaryUrl })),
                   el('td', {}, el('code', { text: w.tailscaleStableId || '—' })),
+                  el(
+                    'td',
+                    {},
+                    el('button', {
+                      type: 'button',
+                      class: 'btn btn-ghost btn-sm',
+                      text: 'Inspect',
+                      onclick: (ev) => {
+                        ev.stopPropagation();
+                        void openWorkerEnvDrawer(w);
+                      },
+                    }),
+                  ),
                 ],
               ),
             ),
@@ -4486,8 +4741,20 @@
     }
   }
 
+  function syncNavAriaOrientation() {
+    const nav = document.querySelector('.sidebar-nav[role="tablist"]');
+    if (!nav) return;
+    nav.setAttribute('aria-orientation', window.innerWidth < 960 ? 'horizontal' : 'vertical');
+  }
+
   // ---- Event Wiring ----
   function wireEvents() {
+    attachDialogFocusTrap($('confirm-modal'));
+    attachDialogFocusTrap($('drawer'));
+    attachDialogFocusTrap($('bootstrap-modal'));
+    attachDialogFocusTrap($('add-passkey-modal'));
+    window.addEventListener('resize', syncNavAriaOrientation);
+
     const tabButtons = [...document.querySelectorAll('.tab')];
     for (const btn of tabButtons) {
       btn.addEventListener('click', () => void switchTab(btn.getAttribute('data-tab')));
@@ -4525,9 +4792,9 @@
       if (!$('confirm-modal').classList.contains('hidden')) {
         closeConfirmModal();
       } else if (!$('add-passkey-modal').classList.contains('hidden')) {
-        $('add-passkey-modal').classList.add('hidden');
+        closeAddPasskeyModal();
       } else if (!$('bootstrap-modal').classList.contains('hidden')) {
-        $('bootstrap-modal').classList.add('hidden');
+        closeBootstrapModal();
       } else if (!$('drawer').classList.contains('hidden')) {
         closeDrawer();
       }
@@ -4545,11 +4812,10 @@
 
     // Auth controls
     $('btn-unlock').addEventListener('click', () => void unlockWithPasskey());
-    $('btn-bootstrap-passkey').addEventListener('click', () => {
-      $('bootstrap-modal').classList.remove('hidden');
-    });
-    $('btn-bootstrap-cancel').addEventListener('click', () => {
-      $('bootstrap-modal').classList.add('hidden');
+    $('btn-bootstrap-passkey').addEventListener('click', openBootstrapModal);
+    $('btn-bootstrap-cancel').addEventListener('click', closeBootstrapModal);
+    $('bootstrap-modal').addEventListener('click', (ev) => {
+      if (ev.target === $('bootstrap-modal')) closeBootstrapModal();
     });
     $('form-bootstrap-passkey').addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -4580,16 +4846,12 @@
           showToast('Unlock with your current passkey first to add a backup passkey.', true);
           return;
         }
-        $('add-passkey-label-input').value = '';
-        $('add-passkey-modal').classList.remove('hidden');
-        $('add-passkey-label-input').focus();
+        openAddPasskeyModal();
       });
     }
-    $('btn-add-passkey-cancel').addEventListener('click', () => {
-      $('add-passkey-modal').classList.add('hidden');
-    });
+    $('btn-add-passkey-cancel').addEventListener('click', closeAddPasskeyModal);
     $('add-passkey-modal').addEventListener('click', (ev) => {
-      if (ev.target === $('add-passkey-modal')) $('add-passkey-modal').classList.add('hidden');
+      if (ev.target === $('add-passkey-modal')) closeAddPasskeyModal();
     });
     $('form-add-passkey').addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -5049,6 +5311,7 @@
 
   async function init() {
     initTheme();
+    syncNavAriaOrientation();
     wireEvents();
     try {
       await refreshAuthStatus();

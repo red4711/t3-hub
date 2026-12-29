@@ -970,12 +970,20 @@ export class HubCore {
       handler: (actor, input) => {
         const id = typeof input['id'] === 'string' ? input['id'] : '';
         const revokeSessions = input['revokeSessions'] === true;
-        return this.onboardRoutes.handleDeleteDevice(actor.id, id, { revokeSessions });
+        const unprotectProtectedSessions = input['unprotectProtectedSessions'] === true;
+        return this.onboardRoutes.handleDeleteDevice(actor.id, id, {
+          revokeSessions,
+          unprotectProtectedSessions,
+        });
       },
       dryRunHandler: async (_actor, input) => {
         const id = typeof input['id'] === 'string' ? input['id'] : '';
         const revokeSessions = input['revokeSessions'] === true;
-        const plan = await this.onboardRoutes.planDeleteDevice(id, { revokeSessions });
+        const unprotectProtectedSessions = input['unprotectProtectedSessions'] === true;
+        const plan = await this.onboardRoutes.planDeleteDevice(id, {
+          revokeSessions,
+          unprotectProtectedSessions,
+        });
         const affectedHosts = (plan.blastEntry?.environments ?? []).map((e) => ({
           envId: e.envId,
           envLabel: e.envLabel,
@@ -985,27 +993,38 @@ export class HubCore {
           protected: e.protected,
         }));
         const warnings: string[] = [];
-        if (plan.blastEntry?.protected) {
+        if (plan.blockedReason === 'device_has_protected_sessions') {
           warnings.push(
-            'Blocked: device holds protected session(s); unprotect them before removing this device.',
+            'Blocked: device holds protected session(s); unprotect them or pass unprotectProtectedSessions: true with revokeSessions: true.',
           );
-        } else if (plan.hasActiveSessions && !revokeSessions) {
+        } else if (plan.blockedReason === 'device_host_unreachable') {
+          warnings.push(
+            `Blocked: cannot verify 0 active sessions while online host(s) are unreachable (${plan.unreachableOnlineEnvIds.join(', ')}); retry when reachable or pass revokeSessions: true.`,
+          );
+        } else if (plan.blockedReason === 'device_has_active_sessions') {
           warnings.push(
             'Blocked unless revokeSessions is true: device still has active session(s) on fleet hosts.',
           );
-        } else if (plan.hasActiveSessions && revokeSessions) {
+        } else if (revokeSessions) {
           warnings.push(
-            `Destructive operation: will revoke ${plan.activeSessionCount} active session(s) across ${affectedHosts.length} host(s) and remove device from inventory.`,
+            plan.hasActiveSessions
+              ? `Destructive operation: will revoke ${plan.activeSessionCount} active session(s) across ${affectedHosts.length} host(s) and remove device from inventory.`
+              : 'Destructive operation: will run fleet-wide session revocation sweep (including offline/unreachable hosts) and remove device from inventory.',
           );
         } else {
           warnings.push(
             'Removes device from hub inventory and revokes any unredeemed pairing links (0 active sessions).',
           );
         }
+        if (plan.hasOpenRevokeSessionPending) {
+          warnings.push(
+            'Offline revocation action(s) are already queued for this device and will be preserved for drain when offline host(s) reconnect.',
+          );
+        }
         return {
           dryRun: true,
           operationId: 'device.delete',
-          valid: true,
+          valid: plan.blockedReason === null,
           target: plan.device.id,
           plan: {
             summary: `Remove device ${plan.device.label} (${plan.device.id}) from hub inventory`,
@@ -1016,6 +1035,10 @@ export class HubCore {
               affectedHosts,
               protected: Boolean(plan.blastEntry?.protected),
               revokeSessions,
+              unprotectProtectedSessions,
+              blockedReason: plan.blockedReason,
+              unreachableOnlineEnvIds: plan.unreachableOnlineEnvIds,
+              hasOpenRevokeSessionPending: plan.hasOpenRevokeSessionPending,
             },
             warnings,
           },

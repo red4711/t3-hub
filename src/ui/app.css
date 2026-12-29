@@ -13,7 +13,7 @@
   --border-strong: #363f4d;
   --text: #eceef2;
   --text-secondary: #9aa3b2;
-  --muted: #768091;
+  --muted: #848f9f;
 
   --accent: #f59e0b;
   --accent-strong: #d97706;
@@ -33,6 +33,8 @@
 
   --danger: #ef4444;
   --danger-strong: #dc2626;
+  --danger-fill: #dc2626;
+  --danger-fill-hover: #b91c1c;
   --danger-soft: rgba(239, 68, 68, 0.14);
   --danger-border: rgba(239, 68, 68, 0.48);
   --danger-text: #fca5a5;
@@ -89,6 +91,8 @@
 
     --danger: #b91c1c;
     --danger-strong: #991b1b;
+    --danger-fill: #b91c1c;
+    --danger-fill-hover: #991b1b;
     --danger-soft: rgba(185, 28, 28, 0.09);
     --danger-border: rgba(185, 28, 28, 0.38);
     --danger-text: #991b1b;
@@ -139,6 +143,8 @@
 
   --danger: #b91c1c;
   --danger-strong: #991b1b;
+  --danger-fill: #b91c1c;
+  --danger-fill-hover: #991b1b;
   --danger-soft: rgba(185, 28, 28, 0.09);
   --danger-border: rgba(185, 28, 28, 0.38);
   --danger-text: #991b1b;
@@ -926,20 +932,20 @@ pre {
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-fill);
+  border-color: var(--danger-fill);
   color: #ffffff;
 }
 
 .btn-danger-solid {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-fill);
+  border-color: var(--danger-fill);
   color: #ffffff;
 }
 
 .btn-danger-solid:hover:not(:disabled) {
-  background: var(--danger-strong);
-  border-color: var(--danger-strong);
+  background: var(--danger-fill-hover);
+  border-color: var(--danger-fill-hover);
 }
 
 .btn-ghost {
@@ -1320,6 +1326,11 @@ input::placeholder {
   gap: 0.45rem 0.75rem;
   font-size: 0.84rem;
   margin-bottom: 1rem;
+}
+
+.kv-list > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .kv-key {

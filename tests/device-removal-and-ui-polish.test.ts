@@ -613,6 +613,9 @@ describe('device.delete backend op, CLI/MCP parity, auth guards, and UI polish +
       // UI Polish & IA markers in HTML
       for (const marker of [
         'class="sidebar"',
+        'role="none"',
+        'tabindex="0"',
+        'tabindex="-1"',
         'id="overview-verdict"',
         'id="overview-snapshots"',
         'id="confirm-modal"',
@@ -631,15 +634,29 @@ describe('device.delete backend op, CLI/MCP parity, auth guards, and UI polish +
         assert.ok(htmlRes.text.includes(marker), `Expected index.html to include ${marker}`);
       }
 
-      // Theme & layout markers in CSS
+      // Theme, WCAG AA contrast (P1-6), & layout markers in CSS
       assert.ok(cssRes.text.includes('prefers-color-scheme: light'));
       assert.ok(cssRes.text.includes('[data-theme="light"]'));
       assert.ok(cssRes.text.includes('tabular-nums'));
       assert.ok(cssRes.text.includes(':focus-visible'));
+      assert.ok(cssRes.text.includes('--muted: #848f9f;'), 'Dark theme --muted must meet WCAG AA (#848f9f)');
+      assert.ok(cssRes.text.includes('--danger-fill: #dc2626;'), 'Dark theme --danger-fill must meet WCAG AA (#dc2626)');
+      assert.ok(cssRes.text.includes('--danger-fill-hover: #b91c1c;'));
+      assert.ok(cssRes.text.includes('.kv-list > *'), 'Narrow drawer .kv-list children must wrap cleanly');
 
-      // Device removal, DPoP renew, tier matrix, pool scale, backup passkey & audit pagination in JS
+      // Device removal, DPoP renew, tier matrix, pool scale, backup passkey, DTO parity & focus safety in JS
       for (const marker of [
         'openRemoveDeviceModal',
+        'buildDeviceBlastSummaryNodes',
+        'fetchFreshDeviceBlastEntry',
+        'unprotectProtectedSessions',
+        'refreshActiveTabAfterMutation',
+        'attachDialogFocusTrap',
+        'syncNavAriaOrientation',
+        'rec.cyclesTotal',
+        'rec.lastDurationMs',
+        'cancelBtn.focus()',
+        'Registered Devices',
         'Remove Device from Hub',
         'Revoke Sessions & Remove',
         'Renew DPoP Token',
@@ -650,6 +667,424 @@ describe('device.delete backend op, CLI/MCP parity, auth guards, and UI polish +
       ]) {
         assert.ok(jsRes.text.includes(marker), `Expected app.js to include ${marker}`);
       }
+
+      // P1-1 & P1-2 negative assertions: zero stale DTO names and zero acceptBtn auto-focus
+      assert.equal(jsRes.text.includes('rec.cycleCount'), false, 'app.js must not read stale rec.cycleCount');
+      assert.equal(jsRes.text.includes('rec.lastResult'), false, 'app.js must not read stale rec.lastResult');
+      assert.equal(jsRes.text.includes('acceptBtn.focus()'), false, 'Confirm modal must never auto-focus destructive acceptBtn');
+
+      // DTO parity check against real GET /hub/api/v1/mesh payload
+      const meshRes = await unixRequest(sock, {
+        path: '/hub/api/v1/mesh',
+        headers: { 'x-forwarded-for': ownerIp },
+      });
+      assert.equal(meshRes.status, 200);
+      const recStatus = meshRes.json?.['reconcilerStatus'] as Record<string, unknown>;
+      assert.equal(typeof recStatus?.['cyclesTotal'], 'number');
+      assert.equal(typeof recStatus?.['lastDurationMs'], 'number');
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces fail-closed unreachable host guard, unconditional revokeSessions, deduplicated offline pending revokes without deadlock or ghost blast-radius rows, atomic server-side unprotect, and dryRun blockedReason', async () => {
+    const tmpDir = makeTempDir('t3-hub-dev-hardening-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const config = makeTestConfig(tmpDir, {
+      adminSocketPath: adminSock,
+      allowLoopbackForTests: false,
+    });
+
+    const ownerIp = '100.64.73.10';
+    const whois = makeMockWhoIs({
+      [ownerIp]: {
+        peerIp: ownerIp,
+        nodeStableId: 'owner-hardening-1',
+        nodeName: 'owner.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+    });
+
+    let coreReachable = true;
+    const liveCoreSessions = new Map<string, Record<string, unknown>>([
+      [
+        'hub-sid-env-core',
+        {
+          sessionId: 'hub-sid-env-core',
+          subject: 'owner',
+          current: true,
+          method: 'dpop',
+          client: { label: 't3-hub' },
+          connected: true,
+        },
+      ],
+    ]);
+    const revokedCoreSessions: string[] = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (!coreReachable || !url.startsWith('https://core-primary.example.ts.net:7443/')) {
+        return new Response('unreachable', { status: 503 });
+      }
+      if (url.endsWith('/api/auth/clients/revoke') && method === 'POST') {
+        const rawBody = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        const sid = String(rawBody['sessionId'] ?? '');
+        liveCoreSessions.delete(sid);
+        revokedCoreSessions.push(sid);
+        return new Response(JSON.stringify({ revoked: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const server = new HubServer({
+      config,
+      whois,
+      fetchFn: mockFetch,
+      dnsLookup: async (host) => {
+        if (host === 'core-primary.example.ts.net') return [{ address: '100.64.73.50', family: 4 }];
+        if (host === 'ws-offline.example.ts.net') return [{ address: '100.64.73.51', family: 4 }];
+        throw new Error(`ENOTFOUND ${host}`);
+      },
+    });
+
+    server.t3Client.getAuthAccessSnapshot = async (baseUrl) => {
+      if (!coreReachable || !baseUrl.startsWith('https://core-primary.example.ts.net:7443')) {
+        throw new Error('host_unreachable');
+      }
+      return {
+        clientSessions: [...liveCoreSessions.values()],
+        pairingLinks: [],
+        connectDevices: [],
+      };
+    };
+
+    try {
+      await server.listenAdminUnix(adminSock);
+      await seedMockEnv(server, {
+        id: 'env-core',
+        label: 'core-primary',
+        primaryUrl: 'https://core-primary.example.ts.net:7443',
+        trustTier: 'core',
+        online: true,
+      });
+      await seedMockEnv(server, {
+        id: 'env-ws-off',
+        label: 'ws-offline',
+        primaryUrl: 'https://ws-offline.example.ts.net:7443',
+        trustTier: 'workstation',
+        online: false,
+      });
+
+      // ---- P0-1a + P1-5: Unreachable online host + revokeSessions=false -> 409 device_host_unreachable ----
+      const devUnreach = server.db.upsertDevice({
+        id: '11aa',
+        label: 'Field Laptop-11aa',
+        surface: 'desktop',
+        defaultProfile: 'operate',
+      });
+      coreReachable = false;
+
+      const dryUnreach = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devUnreach.id}`,
+        body: { dryRun: true },
+      });
+      assert.equal(dryUnreach.status, 200);
+      assert.equal(dryUnreach.json?.['valid'], false);
+      const dryUnreachChanges = (dryUnreach.json?.['plan'] as { changes: Record<string, unknown> }).changes;
+      assert.equal(dryUnreachChanges['blockedReason'], 'device_host_unreachable');
+      assert.deepEqual(dryUnreachChanges['unreachableOnlineEnvIds'], ['env-core']);
+
+      const delUnreachBlocked = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devUnreach.id}`,
+        body: { revokeSessions: false },
+      });
+      assert.equal(delUnreachBlocked.status, 409);
+      assert.equal(delUnreachBlocked.json?.['error'], 'device_host_unreachable');
+      assert.ok(server.db.getDeviceById(devUnreach.id), 'device must NOT be deleted when online host is unreachable');
+
+      // With revokeSessions: true, dryRun reports valid: true + blockedReason: null
+      const dryUnreachForce = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devUnreach.id}`,
+        body: { dryRun: true, revokeSessions: true },
+      });
+      assert.equal(dryUnreachForce.status, 200);
+      assert.equal(dryUnreachForce.json?.['valid'], true);
+      assert.equal(
+        (dryUnreachForce.json?.['plan'] as { changes: Record<string, unknown> }).changes['blockedReason'],
+        null,
+      );
+
+      coreReachable = true;
+
+      // ---- P0-1b: Offline host with unscraped session + revokeSessions=true -> queues revoke_session & deletes ----
+      const devUnscraped = server.db.upsertDevice({
+        id: '22bb',
+        label: 'Unscraped Phone-22bb',
+        surface: 'mobile',
+        defaultProfile: 'operate',
+      });
+      // Notice: never listed via device.list and zero issued_sessions rows!
+      const delUnscraped = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devUnscraped.id}`,
+        body: { revokeSessions: true },
+      });
+      assert.equal(delUnscraped.status, 200, delUnscraped.text);
+      assert.equal(delUnscraped.json?.['deleted'], true);
+      assert.deepEqual(delUnscraped.json?.['queuedOfflineHosts'], ['env-ws-off']);
+      assert.equal(server.db.getDeviceById(devUnscraped.id), null);
+
+      const pendingForUnscraped = server.db
+        .listPendingActions(true, 'env-ws-off')
+        .filter((a) => a.action_type === 'revoke_session' && a.payload_json.includes(devUnscraped.id));
+      assert.equal(pendingForUnscraped.length, 1);
+
+      // Blast radius must NOT synthesize a raw-hex ghost entry for speculative 0-session offline sweep
+      const blastAfterUnscraped = await unixRequest(adminSock, { path: '/hub/api/v1/devices/blast-radius' });
+      const blastDevs1 = (blastAfterUnscraped.json?.['devices'] as Array<Record<string, unknown>>) ?? [];
+      assert.equal(
+        blastDevs1.some((d) => d['deviceId'] === devUnscraped.id || d['deviceKey'] === devUnscraped.id),
+        false,
+        'Speculative offline sweep on deleted device must not synthesize ghost blast-radius row',
+      );
+
+      // ---- P0-2a + P0-2b: panic_revoke with offline host -> device.delete without 409 deadlock or duplicates or ghosts ----
+      const devPanic = server.db.upsertDevice({
+        id: '33cc',
+        label: 'Travel Tablet-33cc',
+        surface: 'mobile',
+        defaultProfile: 'operate',
+      });
+      liveCoreSessions.set('sess-33cc-core', {
+        sessionId: 'sess-33cc-core',
+        subject: 'client',
+        method: 'pairing',
+        client: { label: devPanic.label },
+        connected: true,
+      });
+      server.db.upsertIssuedSession({
+        envId: 'env-core',
+        sessionId: 'sess-33cc-core',
+        kind: 'human',
+        deviceId: devPanic.id,
+      });
+      // Also enqueue an open revoke_pairing_link on the offline host for this device
+      server.db.enqueuePendingAction({
+        envId: 'env-ws-off',
+        actionType: 'revoke_pairing_link',
+        payload: { pairingLinkId: 'pl-off-33cc', deviceId: devPanic.id },
+        createdBy: 'auto-revoke:owner',
+      });
+
+      const panicRes = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${devPanic.id}/revoke`,
+        body: {},
+      });
+      assert.equal(panicRes.status, 200, panicRes.text);
+      assert.deepEqual(panicRes.json?.['revokedOnline'], [{ envId: 'env-core', sessionId: 'sess-33cc-core' }]);
+      assert.deepEqual(panicRes.json?.['queuedOfflineHosts'], ['env-ws-off']);
+
+      // dryRun after panic_revoke reports valid: true, blockedReason: null, hasOpenRevokeSessionPending: true
+      const dryAfterPanic = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devPanic.id}`,
+        body: { dryRun: true },
+      });
+      assert.equal(dryAfterPanic.status, 200);
+      assert.equal(dryAfterPanic.json?.['valid'], true);
+      const dryAfterPanicChanges = (dryAfterPanic.json?.['plan'] as { changes: Record<string, unknown> }).changes;
+      assert.equal(dryAfterPanicChanges['blockedReason'], null);
+      assert.equal(dryAfterPanicChanges['hasOpenRevokeSessionPending'], true);
+
+      // Now delete WITHOUT revokeSessions -> must succeed cleanly (no 409 deadlock!)
+      const delAfterPanic = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devPanic.id}`,
+        body: {},
+      });
+      assert.equal(delAfterPanic.status, 200, delAfterPanic.text);
+      assert.equal(delAfterPanic.json?.['deleted'], true);
+      assert.equal(server.db.getDeviceById(devPanic.id), null);
+
+      // Exactly 1 revoke_session pending action for 33cc on env-ws-off (zero duplicates), annotated with deletedDevice
+      const pending33cc = server.db
+        .listPendingActions(true, 'env-ws-off')
+        .filter((a) => a.action_type === 'revoke_session' && a.payload_json.includes(devPanic.id));
+      assert.equal(pending33cc.length, 1);
+      const p33 = JSON.parse(pending33cc[0]!.payload_json) as Record<string, unknown>;
+      assert.equal(p33['deletedDevice'], true);
+      assert.equal(p33['deviceLabel'], devPanic.label);
+
+      // Blast radius must NOT re-synthesize 33cc from either revoke_session or revoke_pairing_link
+      const blastAfterPanicDel = await unixRequest(adminSock, { path: '/hub/api/v1/devices/blast-radius' });
+      const blastDevs2 = (blastAfterPanicDel.json?.['devices'] as Array<Record<string, unknown>>) ?? [];
+      assert.equal(
+        blastDevs2.some((d) => d['deviceId'] === devPanic.id || d['deviceKey'] === devPanic.id),
+        false,
+        'Deleted device with offline revoke_pairing_link and empty revoke_session must not reappear in blast-radius',
+      );
+
+      // ---- P0-2b tracked offline session + deduplication when panic_revoke followed by delete(revokeSessions: true) ----
+      const devOffTracked = server.db.upsertDevice({
+        id: '44dd',
+        label: 'Lab Workstation-44dd',
+        surface: 'desktop',
+        defaultProfile: 'operate',
+      });
+      server.db.upsertIssuedSession({
+        envId: 'env-ws-off',
+        sessionId: 'sess-44dd-ws',
+        kind: 'human',
+        deviceId: devOffTracked.id,
+      });
+
+      const panicOffTracked = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${devOffTracked.id}/revoke`,
+        body: {},
+      });
+      assert.equal(panicOffTracked.status, 200);
+
+      // Delete with revokeSessions: true -> must MERGE into existing pending revoke_session (still 1 row!)
+      const delOffTracked = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devOffTracked.id}`,
+        body: { revokeSessions: true },
+      });
+      assert.equal(delOffTracked.status, 200, delOffTracked.text);
+      assert.equal(server.db.getDeviceById(devOffTracked.id), null);
+
+      const pending44dd = server.db
+        .listPendingActions(true, 'env-ws-off')
+        .filter((a) => a.action_type === 'revoke_session' && a.payload_json.includes(devOffTracked.id));
+      assert.equal(pending44dd.length, 1, 'revoke_session pending actions must deduplicate/merge on offline host');
+
+      // Blast radius renders ONE removed:44dd entry with deviceId: null and ZERO standalone session:sess-44dd-ws orphan
+      const blastAfterTrackedDel = await unixRequest(adminSock, { path: '/hub/api/v1/devices/blast-radius' });
+      const blastDevs3 = (blastAfterTrackedDel.json?.['devices'] as Array<Record<string, unknown>>) ?? [];
+      assert.equal(
+        blastDevs3.some((d) => d['deviceKey'] === 'session:sess-44dd-ws'),
+        false,
+        'Must not create duplicate standalone session:<sid> orphan row',
+      );
+      assert.equal(
+        blastDevs3.some((d) => d['deviceId'] === devOffTracked.id),
+        false,
+        'Must never materialize raw-hex deviceId for deleted device',
+      );
+      const removedEntry = blastDevs3.find((d) => d['deviceKey'] === `removed:${devOffTracked.id}`);
+      assert.ok(removedEntry, 'Tracked offline session pending revoke should appear under removed:<id>');
+      assert.equal(removedEntry['deviceId'], null);
+      assert.equal(
+        removedEntry['label'],
+        `${devOffTracked.label} (removed · pending offline revoke)`,
+      );
+
+      // ---- P1-3 + P1-5: dryRun blockedReason for active & protected + atomic server-side unprotectProtectedSessions ----
+      const devProt = server.db.upsertDevice({
+        id: '55ee',
+        label: 'Admin Console-55ee',
+        surface: 'desktop',
+        defaultProfile: 'full',
+      });
+      liveCoreSessions.set('sess-55ee-core', {
+        sessionId: 'sess-55ee-core',
+        subject: 'client',
+        method: 'pairing',
+        client: { label: devProt.label },
+        connected: true,
+      });
+      server.db.upsertIssuedSession({
+        envId: 'env-core',
+        sessionId: 'sess-55ee-core',
+        kind: 'human',
+        deviceId: devProt.id,
+      });
+
+      // Active session without revokeSessions -> dryRun valid: false, blockedReason: device_has_active_sessions
+      const dryActiveBlocked = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devProt.id}`,
+        body: { dryRun: true },
+      });
+      assert.equal(dryActiveBlocked.status, 200);
+      assert.equal(dryActiveBlocked.json?.['valid'], false);
+      assert.equal(
+        (dryActiveBlocked.json?.['plan'] as { changes: Record<string, unknown> }).changes['blockedReason'],
+        'device_has_active_sessions',
+      );
+
+      // Protect the session -> dryRun valid: false, blockedReason: device_has_protected_sessions
+      server.db.addProtectedSession({
+        envId: 'env-core',
+        sessionId: 'sess-55ee-core',
+        reason: 'Critical ops terminal',
+        createdBy: config.ownerLogin,
+      });
+
+      const dryProtBlocked = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devProt.id}`,
+        body: { dryRun: true, revokeSessions: true },
+      });
+      assert.equal(dryProtBlocked.status, 200);
+      assert.equal(dryProtBlocked.json?.['valid'], false);
+      assert.equal(
+        (dryProtBlocked.json?.['plan'] as { changes: Record<string, unknown> }).changes['blockedReason'],
+        'device_has_protected_sessions',
+      );
+
+      // unprotectProtectedSessions: true WITHOUT revokeSessions -> still blocked (device_has_active_sessions)
+      const dryProtNoRevoke = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devProt.id}`,
+        body: { dryRun: true, unprotectProtectedSessions: true, revokeSessions: false },
+      });
+      assert.equal(dryProtNoRevoke.status, 200);
+      assert.equal(dryProtNoRevoke.json?.['valid'], false);
+      assert.equal(
+        (dryProtNoRevoke.json?.['plan'] as { changes: Record<string, unknown> }).changes['blockedReason'],
+        'device_has_active_sessions',
+      );
+
+      // unprotectProtectedSessions: true + revokeSessions: true -> dryRun valid: true, blockedReason: null
+      const dryProtAllowed = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devProt.id}`,
+        body: { dryRun: true, unprotectProtectedSessions: true, revokeSessions: true },
+      });
+      assert.equal(dryProtAllowed.status, 200);
+      assert.equal(dryProtAllowed.json?.['valid'], true);
+      assert.equal(
+        (dryProtAllowed.json?.['plan'] as { changes: Record<string, unknown> }).changes['blockedReason'],
+        null,
+      );
+
+      // Execute atomic server-side unprotect + revoke + delete in one request!
+      const delAtomicProt = await unixRequest(adminSock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${devProt.id}`,
+        body: { unprotectProtectedSessions: true, revokeSessions: true },
+      });
+      assert.equal(delAtomicProt.status, 200, delAtomicProt.text);
+      assert.equal(delAtomicProt.json?.['deleted'], true);
+      assert.deepEqual(delAtomicProt.json?.['revokedOnline'], [
+        { envId: 'env-core', sessionId: 'sess-55ee-core' },
+      ]);
+      assert.ok(revokedCoreSessions.includes('sess-55ee-core'));
+      assert.equal(server.db.isProtectedSession('env-core', 'sess-55ee-core'), false);
+      assert.equal(server.db.getDeviceById(devProt.id), null);
     } finally {
       await server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

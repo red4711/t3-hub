@@ -778,6 +778,7 @@ export class OnboardRoutes {
   public async handlePanicRevoke(
     actor: string,
     deviceId: string,
+    meta?: { deviceLabel?: string; deletedDevice?: boolean },
   ): Promise<{
     deviceId: string;
     revokedOnline: Array<{ envId: string; sessionId: string }>;
@@ -789,6 +790,13 @@ export class OnboardRoutes {
     }
     const matchedByLabel = this.db.getDeviceByLabel(rawId);
     const cleanId = (matchedByLabel?.id ?? rawId).toLowerCase();
+    const deviceRecord = matchedByLabel ?? this.db.getDeviceById(cleanId);
+    const effectiveMeta: { deviceLabel?: string; deletedDevice?: boolean } = {
+      ...(meta?.deviceLabel || deviceRecord?.label
+        ? { deviceLabel: meta?.deviceLabel ?? deviceRecord?.label }
+        : {}),
+      ...(meta?.deletedDevice ? { deletedDevice: true } : {}),
+    };
 
     const envs = this.db.listEnvironments();
     const revokedOnline: Array<{ envId: string; sessionId: string }> = [];
@@ -801,12 +809,7 @@ export class OnboardRoutes {
 
       if (env.online !== 1) {
         this.db.expeditePendingPairingLinkRevokesForDevice(env.id, cleanId);
-        this.db.enqueuePendingAction({
-          envId: env.id,
-          actionType: 'revoke_session',
-          payload: { deviceId: cleanId, trackedSessionIds: [...trackedIds] },
-          createdBy: actor,
-        });
+        this.enqueueOrMergeRevokeSession(env.id, cleanId, trackedIds, actor, effectiveMeta);
         queuedOfflineHosts.push(env.id);
         continue;
       }
@@ -866,12 +869,7 @@ export class OnboardRoutes {
             revokedOnline.push({ envId: env.id, sessionId: sid });
           } catch {
             // Queue failed individual revoke instead of aborting remaining sessions
-            this.db.enqueuePendingAction({
-              envId: env.id,
-              actionType: 'revoke_session',
-              payload: { sessionId: sid, deviceId: cleanId },
-              createdBy: actor,
-            });
+            this.enqueueOrMergeRevokeSession(env.id, cleanId, [sid], actor, effectiveMeta);
             if (!queuedOfflineHosts.includes(env.id)) {
               queuedOfflineHosts.push(env.id);
             }
@@ -879,13 +877,10 @@ export class OnboardRoutes {
         }
       } catch {
         // Host went offline mid-revoke: queue durably
-        this.db.enqueuePendingAction({
-          envId: env.id,
-          actionType: 'revoke_session',
-          payload: { deviceId: cleanId, trackedSessionIds: [...trackedIds] },
-          createdBy: actor,
-        });
-        queuedOfflineHosts.push(env.id);
+        this.enqueueOrMergeRevokeSession(env.id, cleanId, trackedIds, actor, effectiveMeta);
+        if (!queuedOfflineHosts.includes(env.id)) {
+          queuedOfflineHosts.push(env.id);
+        }
       }
     }
 
@@ -905,13 +900,22 @@ export class OnboardRoutes {
 
   public async planDeleteDevice(
     rawDeviceId: string,
-    opts?: { revokeSessions?: boolean },
+    opts?: { revokeSessions?: boolean; unprotectProtectedSessions?: boolean },
   ): Promise<{
     device: DeviceRecord;
     blastEntry: DeviceBlastRadiusEntry | null;
     activeSessionCount: number;
     hasActiveSessions: boolean;
+    hasOpenRevokeSessionPending: boolean;
+    unreachableOnlineEnvIds: string[];
+    offlineEnvIds: string[];
     revokeSessions: boolean;
+    unprotectProtectedSessions: boolean;
+    blockedReason:
+      | 'device_has_protected_sessions'
+      | 'device_host_unreachable'
+      | 'device_has_active_sessions'
+      | null;
   }> {
     const raw = rawDeviceId.trim();
     if (!raw) {
@@ -922,17 +926,19 @@ export class OnboardRoutes {
       throw new CoreError('NOT_FOUND', 'device_not_found', `Device "${raw}" not found`, 404);
     }
 
+    const envs = this.db.listEnvironments();
+    const { snapshots, unreachableOnlineEnvIds } = await this.fetchLiveSnapshotsWithErrors(envs);
     const report = await computeDeviceBlastRadius(
       {
         db: this.db,
-        fetchLiveSnapshots: (envs) => this.fetchLiveSnapshots(envs),
+        fetchLiveSnapshots: async () => snapshots,
       },
       device.id,
     );
     const blastEntry = report.devices.find((d) => d.deviceId === device.id) ?? null;
 
-    // Count active sessions (live/cached) and open non-pairing-link revoke_session actions.
-    // Ignore revoke_pairing_link auto-revoke timers so an unpaired 0-session device can be removed cleanly.
+    const activeSessionCount = blastEntry?.sessionIds.length ?? 0;
+    const hasActiveSessions = activeSessionCount > 0;
     const hasOpenRevokeSessionPending = this.db.listPendingActions(true).some((action) => {
       if (action.action_type !== 'revoke_session') return false;
       try {
@@ -942,21 +948,45 @@ export class OnboardRoutes {
         return false;
       }
     });
-    const activeSessionCount = blastEntry?.sessionIds.length ?? 0;
+    const offlineEnvIds = envs
+      .filter((e) => e.status !== 'decommissioning' && e.online !== 1)
+      .map((e) => e.id);
+    const revokeSessions = Boolean(opts?.revokeSessions);
+    const unprotectProtectedSessions = Boolean(opts?.unprotectProtectedSessions);
+
+    let blockedReason:
+      | 'device_has_protected_sessions'
+      | 'device_host_unreachable'
+      | 'device_has_active_sessions'
+      | null = null;
+    if (blastEntry?.protected && !unprotectProtectedSessions) {
+      blockedReason = 'device_has_protected_sessions';
+    } else if (blastEntry?.protected && unprotectProtectedSessions && !revokeSessions) {
+      blockedReason = 'device_has_active_sessions';
+    } else if (!revokeSessions && unreachableOnlineEnvIds.length > 0) {
+      blockedReason = 'device_host_unreachable';
+    } else if (!revokeSessions && hasActiveSessions) {
+      blockedReason = 'device_has_active_sessions';
+    }
 
     return {
       device,
       blastEntry,
       activeSessionCount,
-      hasActiveSessions: activeSessionCount > 0 || hasOpenRevokeSessionPending,
-      revokeSessions: Boolean(opts?.revokeSessions),
+      hasActiveSessions,
+      hasOpenRevokeSessionPending,
+      unreachableOnlineEnvIds,
+      offlineEnvIds,
+      revokeSessions,
+      unprotectProtectedSessions,
+      blockedReason,
     };
   }
 
   public async handleDeleteDevice(
     actor: string,
     rawDeviceId: string,
-    opts?: { revokeSessions?: boolean },
+    opts?: { revokeSessions?: boolean; unprotectProtectedSessions?: boolean },
   ): Promise<{
     deleted: true;
     device: {
@@ -971,7 +1001,7 @@ export class OnboardRoutes {
     const plan = await this.planDeleteDevice(rawDeviceId, opts);
     const { device, blastEntry } = plan;
 
-    if (blastEntry?.protected) {
+    if (plan.blockedReason === 'device_has_protected_sessions') {
       throw new CoreError(
         'CONFLICT',
         'device_has_protected_sessions',
@@ -980,7 +1010,16 @@ export class OnboardRoutes {
       );
     }
 
-    if (plan.hasActiveSessions && !plan.revokeSessions) {
+    if (plan.blockedReason === 'device_host_unreachable') {
+      throw new CoreError(
+        'CONFLICT',
+        'device_host_unreachable',
+        'Cannot verify 0 active sessions while online host(s) are unreachable; retry when reachable or pass revokeSessions: true',
+        409,
+      );
+    }
+
+    if (plan.blockedReason === 'device_has_active_sessions') {
       throw new CoreError(
         'CONFLICT',
         'device_has_active_sessions',
@@ -989,11 +1028,22 @@ export class OnboardRoutes {
       );
     }
 
+    if (blastEntry?.protected && plan.unprotectProtectedSessions && plan.revokeSessions) {
+      for (const envRow of blastEntry.environments) {
+        for (const sid of envRow.protectedSessionIds) {
+          this.handleRemoveProtectedSession(actor, envRow.envId, sid);
+        }
+      }
+    }
+
     let revokedOnline: Array<{ envId: string; sessionId: string }> = [];
     let queuedOfflineHosts: string[] = [];
 
-    if (plan.revokeSessions && plan.hasActiveSessions) {
-      const panicRes = await this.handlePanicRevoke(actor, device.id);
+    if (plan.revokeSessions && this.db.listEnvironments().length > 0) {
+      const panicRes = await this.handlePanicRevoke(actor, device.id, {
+        deviceLabel: device.label,
+        deletedDevice: true,
+      });
       revokedOnline = panicRes.revokedOnline;
       queuedOfflineHosts = panicRes.queuedOfflineHosts;
     }
@@ -1040,6 +1090,45 @@ export class OnboardRoutes {
       }
     }
 
+    // Annotate any remaining open revoke_session or revoke_pairing_link actions for this device
+    // before deleting the devices row so Blast Radius never synthesizes raw-hex ghost rows.
+    for (const openAction of this.db.listPendingActions(true)) {
+      if (
+        openAction.action_type !== 'revoke_session' &&
+        openAction.action_type !== 'revoke_pairing_link'
+      ) {
+        continue;
+      }
+      let existingPayload: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(openAction.payload_json) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existingPayload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        existingPayload = null;
+      }
+      if (!existingPayload) continue;
+      const payloadDeviceId =
+        typeof existingPayload['deviceId'] === 'string'
+          ? existingPayload['deviceId'].trim().toLowerCase()
+          : '';
+      if (payloadDeviceId !== device.id) continue;
+
+      if (openAction.action_type === 'revoke_session') {
+        this.db.updatePendingActionPayload(openAction.id, {
+          ...existingPayload,
+          deviceLabel: device.label,
+          deletedDevice: true,
+        });
+      } else {
+        this.db.updatePendingActionPayload(openAction.id, {
+          ...existingPayload,
+          deletedDevice: true,
+        });
+      }
+    }
+
     this.db.deleteDevice(device.id);
 
     this.audit.record({
@@ -1051,6 +1140,7 @@ export class OnboardRoutes {
         label: device.label,
         surface: device.surface,
         revokeSessions: plan.revokeSessions,
+        unprotectProtectedSessions: plan.unprotectProtectedSessions,
         revokedOnlineCount: revokedOnline.length,
         queuedOfflineHosts,
       },
@@ -1616,10 +1706,88 @@ export class OnboardRoutes {
     };
   }
 
-  private async fetchLiveSnapshots(
+  private enqueueOrMergeRevokeSession(
+    envId: string,
+    cleanId: string,
+    trackedIds: Iterable<string>,
+    actor: string,
+    meta?: { deviceLabel?: string; deletedDevice?: boolean },
+  ): void {
+    const incomingTracked = new Set<string>();
+    for (const sid of trackedIds) {
+      if (typeof sid === 'string' && sid.trim() !== '') {
+        incomingTracked.add(sid.trim());
+      }
+    }
+
+    const openForEnv = this.db.listPendingActions(true, envId);
+    const existing = openForEnv.find((action) => {
+      if (action.action_type !== 'revoke_session') return false;
+      try {
+        const p = JSON.parse(action.payload_json) as Record<string, unknown>;
+        return typeof p['deviceId'] === 'string' && p['deviceId'].trim().toLowerCase() === cleanId;
+      } catch {
+        return false;
+      }
+    });
+
+    if (existing) {
+      let existingPayload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(existing.payload_json) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existingPayload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        existingPayload = {};
+      }
+      const mergedSet = new Set<string>();
+      if (Array.isArray(existingPayload['trackedSessionIds'])) {
+        for (const s of existingPayload['trackedSessionIds']) {
+          if (typeof s === 'string' && s.trim() !== '') mergedSet.add(s.trim());
+        }
+      }
+      if (
+        typeof existingPayload['sessionId'] === 'string' &&
+        existingPayload['sessionId'].trim() !== ''
+      ) {
+        mergedSet.add(existingPayload['sessionId'].trim());
+      }
+      for (const s of incomingTracked) {
+        mergedSet.add(s);
+      }
+
+      const merged: Record<string, unknown> = {
+        ...existingPayload,
+        deviceId: cleanId,
+        trackedSessionIds: [...mergedSet].sort(),
+      };
+      delete merged['sessionId'];
+      if (meta?.deviceLabel) merged['deviceLabel'] = meta.deviceLabel;
+      if (meta?.deletedDevice) merged['deletedDevice'] = true;
+      this.db.updatePendingActionPayload(existing.id, merged);
+      return;
+    }
+
+    const payload: Record<string, unknown> = {
+      deviceId: cleanId,
+      trackedSessionIds: [...incomingTracked].sort(),
+      ...(meta?.deviceLabel ? { deviceLabel: meta.deviceLabel } : {}),
+      ...(meta?.deletedDevice ? { deletedDevice: true } : {}),
+    };
+    this.db.enqueuePendingAction({
+      envId,
+      actionType: 'revoke_session',
+      payload,
+      createdBy: actor,
+    });
+  }
+
+  private async fetchLiveSnapshotsWithErrors(
     envs: EnvironmentRecord[],
-  ): Promise<Map<string, AuthAccessSnapshot>> {
-    const out = new Map<string, AuthAccessSnapshot>();
+  ): Promise<{ snapshots: Map<string, AuthAccessSnapshot>; unreachableOnlineEnvIds: string[] }> {
+    const snapshots = new Map<string, AuthAccessSnapshot>();
+    const unreachableOnlineEnvIds: string[] = [];
     await Promise.all(
       envs
         .filter((e) => e.online === 1)
@@ -1627,13 +1795,20 @@ export class OnboardRoutes {
           try {
             const { auth } = await this.reconciler.getValidAuthContext(env);
             const snap = await this.t3Client.getAuthAccessSnapshot(env.primary_url, auth);
-            out.set(env.id, snap);
+            snapshots.set(env.id, snap);
           } catch {
-            // Best-effort live inventory; offline/unreachable hosts still appear in matrix
+            unreachableOnlineEnvIds.push(env.id);
           }
         }),
     );
-    return out;
+    unreachableOnlineEnvIds.sort();
+    return { snapshots, unreachableOnlineEnvIds };
+  }
+
+  private async fetchLiveSnapshots(
+    envs: EnvironmentRecord[],
+  ): Promise<Map<string, AuthAccessSnapshot>> {
+    return (await this.fetchLiveSnapshotsWithErrors(envs)).snapshots;
   }
 
   private scheduleAutoRevoke(

@@ -839,6 +839,7 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
       properties: {
         id: { type: 'string', minLength: 1 },
         revokeSessions: { type: 'boolean' },
+        unprotectProtectedSessions: { type: 'boolean' },
         dryRun: { type: 'boolean' },
       },
     },
