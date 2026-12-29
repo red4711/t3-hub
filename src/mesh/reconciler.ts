@@ -23,19 +23,23 @@ import type {
   T3Client,
 } from '../t3/client.ts';
 import { importDpopKeyPair } from '../t3/dpop.ts';
+import { planAndApplyDeviceEnvPolicyLinks } from '../routes/onboard-scope.ts';
+import {
+  compileEdgeAccess,
+  getEdgeOverrideSource,
+  isEdgeOverrideUnexpired,
+} from './policy-compiler.ts';
 import {
   classifyAccessDrift,
   classifyEndpointHealth,
   computeEffectiveEdgeExpiryMs,
   DEFAULT_ROUTE_VERIFY_TTL_MS,
-  getEffectiveTierMatrix,
   isEdgeDueForProactiveRenewal,
   isEnvironmentVersionAllowed,
   isRouteAuthVerificationFresh,
   isTrustTierAllowedForTransport,
   isValidPeerAccessLevel,
   parseEnvironmentEgressZones,
-  resolveDesiredAccess,
   selectControlEndpoint,
   selectPeerEndpoints,
   TRANSPORT_PRIORITY,
@@ -52,6 +56,7 @@ export interface ReconcileOptions {
   envId?: string;
   forceRelink?: boolean;
   forceEdges?: Array<{ sourceEnvId: string; targetEnvId: string }>;
+  approveUpgrades?: boolean;
   actor?: string;
 }
 
@@ -60,6 +65,7 @@ interface MergedReconcileOptions {
   envIds: Set<string>;
   forceRelink: boolean;
   forceEdges: Map<string, { sourceEnvId: string; targetEnvId: string }>;
+  approveUpgrades: boolean;
   actor: string;
 }
 
@@ -257,6 +263,7 @@ function toMergedOptions(opts: ReconcileOptions): MergedReconcileOptions {
     envIds,
     forceRelink: opts.forceRelink === true,
     forceEdges,
+    approveUpgrades: opts.approveUpgrades === true,
     actor: opts.actor ?? 'reconciler',
   };
 }
@@ -269,6 +276,9 @@ function mergeReconcileOptions(target: MergedReconcileOptions, incoming: Reconci
   }
   if (incoming.forceRelink) {
     target.forceRelink = true;
+  }
+  if (incoming.approveUpgrades) {
+    target.approveUpgrades = true;
   }
   for (const e of incoming.forceEdges ?? []) {
     target.forceEdges.set(`${e.sourceEnvId}:${e.targetEnvId}`, e);
@@ -1650,10 +1660,24 @@ export class MeshReconciler {
     }
 
     // =========================================================================
-    // PRIORITY 4: Desired vs Observed N x N Directed Edge Convergence
+    // PRIORITY 4: Desired vs Observed N x N Directed Edge Convergence + Axis 2 Device Links
     // =========================================================================
     envs = this.db.listEnvironments();
-    const tierMatrix = getEffectiveTierMatrix(this.db);
+    const loadedPolicy = this.db.loadActiveCompiledPolicy();
+    const activePolicy = loadedPolicy.ok ? loadedPolicy.policy : null;
+    const tagsByEnvId = this.db.getEnvironmentTagsMap();
+    if (!loadedPolicy.ok) {
+      this.audit.record({
+        actor,
+        action: 'mesh.policy_compile_error',
+        outcome: 'error',
+        detail: {
+          revision: loadedPolicy.revision?.revision ?? null,
+          error: sanitizeErrorMessage(loadedPolicy.error),
+          failClosed: true,
+        },
+      });
+    }
     const edgePolicies = new Map<string, ReturnType<HubDatabase['listMeshEdgePolicies']>[number]>();
     const expireIfDue = (
       policy: ReturnType<HubDatabase['listMeshEdgePolicies']>[number] | null,
@@ -1772,8 +1796,10 @@ export class MeshReconciler {
     // R-3: Cache verified peer endpoints per target across all sources in this cycle
     const verifiedEndpointsByTarget = new Map<string, EnvironmentEndpointRecord[]>();
 
-    // Iterate over every ordered pair (A, B) with per-pair try/catch (P2-2) and deadline check (P2-6)
+    // Iterate over every ordered pair (A, B) with per-pair try/catch (P2-2) and deadline check (P2-6).
+    // Fail-closed: if active policy failed to compile, skip minting/convergence entirely!
     outerPairLoop: for (const source of envs) {
+      if (!activePolicy) break outerPairLoop;
       for (const target of envs) {
         if (source.id === target.id) continue;
         if (filterEnvIds && !filterEnvIds.has(source.id) && !filterEnvIds.has(target.id)) continue;
@@ -1794,9 +1820,16 @@ export class MeshReconciler {
         if (edgePolicy) {
           edgePolicies.set(policyKey, edgePolicy);
         }
-        const desired = peerLinksFrozen
-          ? 'none'
-          : resolveDesiredAccess(source, target, tierMatrix, edgePolicy);
+        const compiledEdge = compileEdgeAccess({
+          policy: activePolicy,
+          source,
+          target,
+          tagsByEnvId,
+          edgePolicy,
+          peerLinksFrozen,
+          nowMs: this.nowFn(),
+        });
+        const desired = compiledEdge.desiredAccess;
         const existingState = this.db.getMeshEdgeState(source.id, target.id);
         const observedLink = observedLinksBySource.get(source.id)?.get(target.environment_id) ?? null;
         const observedAccess: PeerAccessLevel | null =
@@ -1830,7 +1863,8 @@ export class MeshReconciler {
             continue;
           }
 
-          // Case 1: Desired access is 'none' -> ALWAYS revoke on target B directly (P1-2)
+          // Case 1: Desired access is 'none' -> ALWAYS revoke on target B directly (P1-2),
+          // even while peerLinksFrozen === true!
           if (desired === 'none') {
             const activeTrackedTargetSids = this.db.listIssuedSessions({
               envId: target.id,
@@ -1864,23 +1898,26 @@ export class MeshReconciler {
                 lastReconciledAt: nowIso,
                 lastError: null,
               });
-            } else {
-              this.db.upsertMeshEdgeState({
-                sourceEnvId: source.id,
-                targetEnvId: target.id,
-                desiredAccess: 'none',
-                observedAccess: null,
-                targetSessionId: null,
-                state:
-                  source.status === 'quarantined' || target.status === 'quarantined'
-                    ? 'QUARANTINED'
-                    : 'NONE',
-                observedExpiresAt: null,
-                lastLinkedUrl: null,
-                lastReconciledAt: nowIso,
-                lastError: null,
-              });
+            } else if (existingState) {
+              // Sparse optimization (P2-2): prune steady-state NONE rows instead of bloating mesh_edge_state
+              if (source.status === 'quarantined' || target.status === 'quarantined') {
+                this.db.upsertMeshEdgeState({
+                  sourceEnvId: source.id,
+                  targetEnvId: target.id,
+                  desiredAccess: 'none',
+                  observedAccess: null,
+                  targetSessionId: null,
+                  state: 'QUARANTINED',
+                  observedExpiresAt: null,
+                  lastLinkedUrl: null,
+                  lastReconciledAt: nowIso,
+                  lastError: null,
+                });
+              } else {
+                this.db.deleteMeshEdgeState(source.id, target.id);
+              }
             }
+            // P2-2: If desired === 'none' && !existingState && !observedLink -> skip DB write completely!
             continue;
           }
 
@@ -1985,14 +2022,22 @@ export class MeshReconciler {
 
           const isForced = opts.forceRelink === true || opts.forceEdges.has(policyKey);
           const explicitOverrideApproved =
-            edgePolicy !== null &&
-            edgePolicy.access_override === desired &&
-            edgePolicy.approved_by !== null;
+            opts.approveUpgrades === true ||
+            (isEdgeOverrideUnexpired(edgePolicy, this.nowFn()) &&
+              getEdgeOverrideSource(edgePolicy) === 'owner' &&
+              edgePolicy!.access_override === desired &&
+              edgePolicy!.approved_by !== null);
 
           const drift = classifyAccessDrift(desired, observedAccess, {
             explicitOverrideApproved,
             forceRelink: isForced,
           });
+
+          // peerLinksFrozen blocks new links, upgrades, renewals, and failovers ONLY;
+          // downgrades (and desired === 'none' unlinks handled in Case 1) continue executing!
+          if (peerLinksFrozen && drift !== 'downgrade') {
+            continue;
+          }
 
           if (drift === 'upgrade_wait') {
             this.db.upsertMeshEdgeState({
@@ -2054,6 +2099,7 @@ export class MeshReconciler {
               selectedEndpoint.primary.url,
               // H-17: Cap alternateUrls passed to peerLinks.link at 4
               selectedEndpoint.alternates.slice(0, 4).map((ep) => ep.url),
+              drift === 'downgrade',
             );
             if (!res.aborted) {
               if (isRelink) relinkedEdges += 1;
@@ -2133,6 +2179,22 @@ export class MeshReconciler {
         },
       });
     } else if (!this.stopping) {
+      // Axis 2: Reconcile device_env_links against active compiled policy (downgrades/removals/offline recovery)
+      if (activePolicy) {
+        const axis2Plan = planAndApplyDeviceEnvPolicyLinks(this.db, {
+          policy: activePolicy,
+          approveUpgrades: opts.approveUpgrades,
+          nowIso: new Date(this.nowFn()).toISOString(),
+        });
+        for (const rev of axis2Plan.revocationsNeeded) {
+          await this.revokeDeviceEnvSessionsForPolicyDrift(
+            rev.deviceId,
+            rev.envId,
+            actor,
+            rev.reason,
+          );
+        }
+      }
       // P2-3 + Bug 5: Safe orphan GC per online active target B with live peerLinks verification & 120s grace window
       revokedOrphans += await this.sweepAttributedOrphans(
         envs,
@@ -2562,10 +2624,11 @@ export class MeshReconciler {
     actor: string,
     selectedTargetUrl = target.primary_url,
     alternateUrls: string[] = [],
+    allowWhileFrozen = false,
   ): Promise<{ targetSessionId: string | null; revokedOrphan: boolean; aborted?: boolean }> {
     return this.withTargetLock(target.id, async () => {
       // P1-3: Re-check peerLinks freeze inside target mutex before minting or linking
-      if (this.db.getReconcileFrozen().peerLinks) {
+      if (this.db.getReconcileFrozen().peerLinks && !allowWhileFrozen) {
         return { targetSessionId: null, revokedOrphan: false, aborted: true };
       }
 
@@ -2669,7 +2732,7 @@ export class MeshReconciler {
 
       // P1-3: Post-mint freeze & target/source eligibility re-check before calling peerLinks.link!
       // If lockdown froze peerLinks while createPairingToken was in flight, revoke the orphan link and abort.
-      const postFreeze = this.db.getReconcileFrozen().peerLinks;
+      const postFreeze = this.db.getReconcileFrozen().peerLinks && !allowWhileFrozen;
       const postSource = this.db.getEnvironmentById(freshSource.id);
       const postTarget = this.db.getEnvironmentById(freshTarget.id);
       if (
@@ -3039,6 +3102,76 @@ export class MeshReconciler {
     return sourceRemoved || revokedOnTarget.length > 0 || queuedOnTarget.length > 0;
   }
 
+  /**
+   * Axis 2 policy scope-drift revocation helper:
+   * Immediately revokes all active `issued_sessions` for `(deviceId, envId)` on online hosts
+   * and durably enqueues `pending_revocations` (`revoke_session`) for offline/unreachable hosts.
+   */
+  public async revokeDeviceEnvSessionsForPolicyDrift(
+    deviceId: string,
+    envId: string,
+    actor: string,
+    reason: 'removed' | 'downgrade',
+  ): Promise<{ revokedOnline: number; queuedOffline: number }> {
+    const env = this.db.getEnvironmentById(envId);
+    if (!env) return { revokedOnline: 0, queuedOffline: 0 };
+    const activeSessions = this.db.listIssuedSessions({
+      envId,
+      deviceId,
+      kind: 'human',
+      onlyActive: true,
+    });
+    if (activeSessions.length === 0) {
+      return { revokedOnline: 0, queuedOffline: 0 };
+    }
+
+    let revokedOnline = 0;
+    let queuedOffline = 0;
+    let auth: DpopAuthContext | null = null;
+    const controlUrl = this.resolveControlUrl(env);
+    if (env.online === 1 && env.status !== 'needs_reauth') {
+      try {
+        auth = (await this.getValidAuthContext(env)).auth;
+      } catch {
+        auth = null;
+      }
+    }
+
+    for (const sess of activeSessions) {
+      if (sess.session_id === env.dpop_session_id || this.db.isProtectedSession(env.id, sess.session_id)) {
+        continue;
+      }
+      if (auth) {
+        try {
+          await this.t3Client.revokeClientSession(controlUrl, auth, sess.session_id);
+          this.db.markIssuedSessionRevoked(env.id, sess.session_id);
+          revokedOnline += 1;
+          continue;
+        } catch {
+          // Fall through to durable offline pending queue
+        }
+      }
+      this.db.enqueuePendingAction({
+        envId: env.id,
+        actionType: 'revoke_session',
+        payload: { sessionId: sess.session_id, deviceId, reason: `policy_${reason}` },
+        createdBy: actor,
+      });
+      queuedOffline += 1;
+    }
+
+    if (revokedOnline > 0 || queuedOffline > 0) {
+      this.audit.record({
+        actor,
+        action: 'device.policy_drift_revoke',
+        target: `${deviceId}:${envId}`,
+        outcome: 'ok',
+        detail: { reason, revokedOnline, queuedOffline },
+      });
+    }
+    return { revokedOnline, queuedOffline };
+  }
+
   private evaluateDriftReasons(
     envs: EnvironmentRecord[],
     edges: ReturnType<HubDatabase['listMeshEdgeState']>,
@@ -3046,6 +3179,11 @@ export class MeshReconciler {
   ): string[] {
     const nowMs = this.nowFn();
     const reasons: string[] = [];
+
+    const policyCheck = this.db.loadActiveCompiledPolicy();
+    if (!policyCheck.ok) {
+      reasons.push('policy_corrupted');
+    }
 
     for (const env of envs) {
       // Sleeping laptops (always_on === 0) NEVER trigger drift /fail alerts!

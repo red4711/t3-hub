@@ -2710,10 +2710,27 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
       const sock = await server.listenUnix(config.socketPath);
       await server.listenAdminUnix(adminSock);
 
-      // Update policy so desktop matches core + workstation + worker for testing persistent worker join!
-      const pol = server.db.getOnboardDefaultPolicy();
-      pol.surfaces.desktop.tiers = ['core', 'workstation', 'worker'];
-      server.db.setOnboardDefaultPolicy(pol);
+      // Update policy so desktop matches core + workstation + worker AND workers consent to clients
+      // for testing persistent worker join continuous fan-out hook!
+      const initPolRes = await unixRequest(adminSock, { path: '/hub/api/v1/mesh/policy' });
+      const initPolDoc = initPolRes.json?.['canonical'] as Record<string, unknown>;
+      const defs = initPolDoc['defaults'] as Record<string, Record<string, unknown>>;
+      defs['environment']!['clientConsent'] = { allowClients: true, defaultMaxProfile: 'operate' };
+      const surfs = defs['clientDevice']!['surfaces'] as Record<string, Record<string, unknown>>;
+      surfs['desktop']!['targets'] = {
+        match: ['tier:core', 'tier:workstation', 'tier:worker'],
+        exclude: ['kind:ephemeral'],
+      };
+      const applyP8 = await unixRequest(adminSock, {
+        method: 'PUT',
+        path: '/hub/api/v1/mesh/policy',
+        body: {
+          rawSource: JSON.stringify(initPolDoc, null, 2),
+          expectedEtag: String(initPolRes.json?.['etag']),
+          summary: 'allow worker client consent for probe 8',
+        },
+      });
+      assert.equal(applyP8.status, 200);
 
       const dev = server.db.upsertDevice({
         id: 'f888',
@@ -2754,8 +2771,8 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
       );
       assert.equal(server.db.getDeviceEnvLink(dev.id, twoStep.id)?.state, 'PENDING_SYNC');
 
-      // 2. Active trust_tier upgrade (sandbox -> workstation) by agent-token MUST gate behind PENDING_APPROVAL for dev,
-      //    and owner upgrade (workstation -> core) triggers PENDING_SYNC for coreOnlyDev!
+      // 2. Policy v1A P0-1: Agent-token upward trust_tier promotion (sandbox -> workstation) is strictly BLOCKED (403);
+      //    owner upgrade (sandbox -> workstation -> core) triggers PENDING_SYNC for matching continuous devices!
       const tierUpgrade = await seedEnv(server.db, {
         id: 'env-p8-tier',
         label: 'sb-upgrade',
@@ -2765,16 +2782,27 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
       });
       assert.equal(server.db.getDeviceEnvLink(dev.id, tierUpgrade.id), null);
       assert.equal(server.db.getDeviceEnvLink(coreOnlyDev.id, tierUpgrade.id), null);
+      await assert.rejects(
+        () =>
+          server.core.execute(
+            'env.update',
+            { kind: 'agent-token', id: 'token:bot', scopes: ['env:write'] },
+            { id: tierUpgrade.id, trustTier: 'workstation' },
+          ),
+        (err: unknown) =>
+          Boolean(
+            err &&
+              typeof err === 'object' &&
+              (err as { code?: string }).code === 'trust_tier_promotion_requires_owner_auth',
+          ),
+      );
+      assert.equal(server.db.getDeviceEnvLink(dev.id, tierUpgrade.id), null);
       await server.core.execute(
         'env.update',
-        { kind: 'agent-token', id: 'token:bot', scopes: ['env:write'] },
+        { kind: 'local-admin', id: 'local-admin' },
         { id: tierUpgrade.id, trustTier: 'workstation' },
       );
-      assert.equal(
-        server.db.getDeviceEnvLink(dev.id, tierUpgrade.id)?.state,
-        'PENDING_APPROVAL',
-        'Agent-initiated trust_tier upgrade must require owner approval',
-      );
+      assert.equal(server.db.getDeviceEnvLink(dev.id, tierUpgrade.id)?.state, 'PENDING_SYNC');
       await server.core.execute(
         'env.update',
         { kind: 'local-admin', id: 'local-admin' },

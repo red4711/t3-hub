@@ -232,6 +232,18 @@ export async function runCli(argv: string[]): Promise<number> {
       // Mesh flags
       'tier-matrix-file': { type: 'string' },
       'tier-matrix-stdin': { type: 'boolean' },
+      file: { type: 'string' },
+      stdin: { type: 'boolean' },
+      'if-match': { type: 'string' },
+      summary: { type: 'string' },
+      'approve-upgrades': { type: 'boolean' },
+      'no-approve-upgrades': { type: 'boolean' },
+      reconcile: { type: 'boolean' },
+      tags: { type: 'string' },
+      targets: { type: 'string' },
+      clear: { type: 'boolean' },
+      'include-none': { type: 'boolean' },
+      'no-include-none': { type: 'boolean' },
       edge: { type: 'string', multiple: true },
       access: { type: 'string' },
       for: { type: 'string' },
@@ -1463,6 +1475,70 @@ export async function runCli(argv: string[]): Promise<number> {
       );
     }
 
+    if (sub === 'tags' && pos[2] === 'set') {
+      const envId = pos[3];
+      if (!envId) {
+        throw new HubClientError(
+          'missing_argument',
+          'Usage: t3-hub env tags set <env-id-or-label> <tag:a> [tag:b...] | --tags tag:a,tag:b | --clear [--dry-run]',
+          2,
+        );
+      }
+      let tags: string[] = [];
+      if (v['clear'] !== true) {
+        const fromFlag = asString(v['tags']);
+        if (fromFlag) {
+          tags = fromFlag
+            .split(',')
+            .map((t) => t.trim())
+            .filter(Boolean);
+        } else {
+          tags = pos.slice(4).filter(Boolean);
+        }
+      }
+      const res = await client.request<Record<string, unknown>>({
+        method: 'PUT',
+        path: `/hub/api/v1/environments/${encodeURIComponent(envId)}/tags`,
+        body: { tags, ...(dryRun ? { dryRun: true } : {}) },
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
+    if (sub === 'policy' && pos[2] === 'set') {
+      const envId = pos[3];
+      if (!envId) {
+        throw new HubClientError(
+          'missing_argument',
+          'Usage: t3-hub env policy set <env-id-or-label> [--preset <p>] [--file <json>] [--clear] [--approve-upgrades] [--dry-run]',
+          2,
+        );
+      }
+      const body: Record<string, unknown> = {};
+      const filePath = asString(v['file']) ?? asString(v['policy-file']);
+      if (filePath || v['stdin'] === true || v['policy-stdin'] === true) {
+        const raw = filePath ? fs.readFileSync(filePath, 'utf8') : await readStdinAll();
+        try {
+          Object.assign(body, JSON.parse(raw) as Record<string, unknown>);
+        } catch {
+          throw new HubClientError('invalid_json', 'Environment policy payload must be valid JSON', 2);
+        }
+      }
+      if (asString(v['preset'])) body['preset'] = asString(v['preset']);
+      if (v['clear'] === true) body['clear'] = true;
+      if (asString(v['if-match'])) body['expectedEtag'] = asString(v['if-match']);
+      if (v['approve-upgrades'] === true) body['approveUpgrades'] = true;
+      if (dryRun) body['dryRun'] = true;
+
+      const res = await client.request<Record<string, unknown>>({
+        method: 'PUT',
+        path: `/hub/api/v1/environments/${encodeURIComponent(envId)}/policy`,
+        body,
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
     throw new HubClientError('unknown_subcommand', `Unknown env subcommand "${sub ?? ''}"`, 2);
   }
 
@@ -1536,6 +1612,142 @@ export async function runCli(argv: string[]): Promise<number> {
           ...(expiresAt ? { expiresAt } : {}),
           ...(dryRun ? { dryRun: true } : {}),
         },
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
+    if (sub === 'policy' && pos[2] && pos[2] !== 'set') {
+      const polSub = pos[2];
+      if (polSub === 'get') {
+        const res = await client.request<Record<string, unknown>>({
+          method: 'GET',
+          path: '/hub/api/v1/mesh/policy',
+        });
+        outputResult(res, outOpts);
+        return 0;
+      }
+      if (polSub === 'history') {
+        const limitNum = asInt(v['limit'], 'limit');
+        const res = await client.request<{
+          activeRevision?: number | null;
+          revisions?: Array<Record<string, unknown>>;
+        }>({
+          method: 'GET',
+          path: '/hub/api/v1/mesh/policy/history',
+          query: limitNum ? { limit: String(limitNum) } : undefined,
+        });
+        const revs = Array.isArray(res.revisions) ? res.revisions : [];
+        outputResult(res, {
+          ...outOpts,
+          tableLines: formatTable(
+            ['REV', 'ACTIVE', 'ETAG', 'CREATED BY', 'ROLLBACK', 'SUMMARY'],
+            revs.map((r) => [
+              String(r['revision']),
+              r['active'] ? '*' : '',
+              String(r['etag']),
+              String(r['createdBy'] ?? '—'),
+              r['rolledBackFrom'] ? `from #${String(r['rolledBackFrom'])}` : '—',
+              String(r['summary'] ?? ''),
+            ]),
+          ),
+        });
+        return 0;
+      }
+      if (polSub === 'preview') {
+        const filePath = asString(v['file']) ?? asString(v['policy-file']) ?? pos[3];
+        if (!filePath && v['stdin'] !== true && v['policy-stdin'] !== true) {
+          throw new HubClientError(
+            'missing_argument',
+            'Usage: t3-hub mesh policy preview (--file <hujson-path> | --stdin)',
+            2,
+          );
+        }
+        const rawSource = filePath ? fs.readFileSync(filePath, 'utf8') : await readStdinAll();
+        const res = await client.request<Record<string, unknown>>({
+          method: 'POST',
+          path: '/hub/api/v1/mesh/policy/preview',
+          body: { rawSource },
+        });
+        outputResult(res, outOpts);
+        return 0;
+      }
+      if (polSub === 'apply') {
+        const filePath = asString(v['file']) ?? asString(v['policy-file']) ?? pos[3];
+        if (!filePath && v['stdin'] !== true && v['policy-stdin'] !== true) {
+          throw new HubClientError(
+            'missing_argument',
+            'Usage: t3-hub mesh policy apply (--file <hujson-path> | --stdin) [--if-match <etag>] [--summary <text>] [--approve-upgrades] [--reconcile] [--dry-run]',
+            2,
+          );
+        }
+        const rawSource = filePath ? fs.readFileSync(filePath, 'utf8') : await readStdinAll();
+        let expectedEtag = asString(v['if-match']);
+        if (!expectedEtag && !dryRun) {
+          const cur = await client.request<{ etag?: string | null }>({
+            method: 'GET',
+            path: '/hub/api/v1/mesh/policy',
+          });
+          if (typeof cur.etag === 'string' && cur.etag.length > 0) {
+            expectedEtag = cur.etag;
+          }
+        }
+        const res = await client.request<Record<string, unknown>>({
+          method: 'PUT',
+          path: '/hub/api/v1/mesh/policy',
+          body: {
+            rawSource,
+            ...(expectedEtag ? { expectedEtag } : {}),
+            ...(asString(v['summary']) ? { summary: asString(v['summary']) } : {}),
+            ...(v['approve-upgrades'] === true ? { approveUpgrades: true } : {}),
+            ...(v['reconcile'] === true ? { reconcileNow: true } : {}),
+            ...(dryRun ? { dryRun: true } : {}),
+          },
+        });
+        outputResult(res, outOpts);
+        return 0;
+      }
+      if (polSub === 'rollback') {
+        const revRaw = pos[3];
+        const targetRevision = revRaw ? Number.parseInt(revRaw, 10) : Number.NaN;
+        if (!Number.isInteger(targetRevision) || targetRevision < 1) {
+          throw new HubClientError(
+            'missing_argument',
+            'Usage: t3-hub mesh policy rollback <revision> [--if-match <etag>] [--no-approve-upgrades] [--dry-run]',
+            2,
+          );
+        }
+        const body: Record<string, unknown> = { targetRevision };
+        if (asString(v['if-match'])) body['expectedEtag'] = asString(v['if-match']);
+        if (v['no-approve-upgrades'] === true) body['approveUpgrades'] = false;
+        else if (v['approve-upgrades'] === true) body['approveUpgrades'] = true;
+        if (asString(v['summary'])) body['summary'] = asString(v['summary']);
+        if (dryRun) body['dryRun'] = true;
+        const res = await client.request<Record<string, unknown>>({
+          method: 'POST',
+          path: '/hub/api/v1/mesh/policy/rollback',
+          body,
+        });
+        outputResult(res, outOpts);
+        return 0;
+      }
+      throw new HubClientError(
+        'unknown_subcommand',
+        `Unknown mesh policy subcommand "${polSub}" (expected get|preview|apply|history|rollback|set)`,
+        2,
+      );
+    }
+
+    if (sub === 'explain') {
+      const src = pos[2];
+      const dst = pos[3];
+      if (!src || !dst) {
+        throw new HubClientError('missing_argument', 'Usage: t3-hub mesh explain <src> <dst>', 2);
+      }
+      const res = await client.request<Record<string, unknown>>({
+        method: 'GET',
+        path: '/hub/api/v1/mesh/explain',
+        query: { sourceEnvId: src, targetEnvId: dst },
       });
       outputResult(res, outOpts);
       return 0;
@@ -2102,6 +2314,59 @@ export async function runCli(argv: string[]): Promise<number> {
       const res = await client.request<Record<string, unknown>>({
         method: 'DELETE',
         path: `/hub/api/v1/devices/${encodeURIComponent(deviceId)}`,
+        body,
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
+    if (sub === 'explain') {
+      const deviceId = pos[2];
+      const envId = pos[3];
+      if (!deviceId || !envId) {
+        throw new HubClientError(
+          'missing_argument',
+          'Usage: t3-hub device explain <device-id-or-label> <env-id-or-label>',
+          2,
+        );
+      }
+      const res = await client.request<Record<string, unknown>>({
+        method: 'GET',
+        path: `/hub/api/v1/devices/${encodeURIComponent(deviceId)}/explain`,
+        query: { envId },
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
+    if (sub === 'policy' && pos[2] === 'set') {
+      const deviceId = pos[3];
+      if (!deviceId) {
+        throw new HubClientError(
+          'missing_argument',
+          'Usage: t3-hub device policy set <device-id-or-label> [--preset <p>] [--profile <p>] [--fanout <m>] [--targets <json>] [--clear] [--approve-upgrades] [--dry-run]',
+          2,
+        );
+      }
+      const body: Record<string, unknown> = {};
+      if (asString(v['preset'])) body['preset'] = asString(v['preset']);
+      if (asString(v['profile'])) body['scopeProfile'] = asString(v['profile']);
+      if (asString(v['fanout'])) body['fanoutMode'] = asString(v['fanout']);
+      if (asString(v['targets'])) {
+        try {
+          body['targets'] = JSON.parse(asString(v['targets'])!);
+        } catch {
+          throw new HubClientError('invalid_json', '--targets must be valid JSON selector', 2);
+        }
+      }
+      if (v['clear'] === true) body['clear'] = true;
+      if (asString(v['if-match'])) body['expectedEtag'] = asString(v['if-match']);
+      if (v['approve-upgrades'] === true) body['approveUpgrades'] = true;
+      if (dryRun) body['dryRun'] = true;
+
+      const res = await client.request<Record<string, unknown>>({
+        method: 'PUT',
+        path: `/hub/api/v1/devices/${encodeURIComponent(deviceId)}/policy`,
         body,
       });
       outputResult(res, outOpts);

@@ -13,6 +13,14 @@ import {
   type ScopeProfile,
   type TrustTier,
 } from '../db.ts';
+import {
+  CLIENT_PROFILE_RANK,
+  compileDeviceEnvAccess,
+  DEVICE_POLICY_PRESETS,
+  synthesizeInitialPolicyDocument,
+  type MeshPolicyDocument,
+} from '../mesh/policy-compiler.ts';
+import { cloneDefaultTierMatrix } from '../mesh/policy.ts';
 import { CoreError, type ActorKind } from '../ops/types.ts';
 
 export {
@@ -64,7 +72,7 @@ const TRUST_TIER_RANK: Readonly<Record<TrustTier, number>> = {
   sandbox: 1,
 };
 
-const VALID_PRESETS = new Set<DevicePolicyPreset>(['all-enrolled', 'core-only', 'manual']);
+const VALID_PRESETS = new Set<DevicePolicyPreset>(DEVICE_POLICY_PRESETS);
 const VALID_FANOUT_MODES = new Set<FanoutMode>(['continuous', 'snapshot', 'manual']);
 const VALID_TIERS = new Set<TrustTier>(['core', 'workstation', 'worker', 'sandbox']);
 const VALID_PROFILES = new Set<ScopeProfile>(['read-only', 'operate', 'full']);
@@ -109,7 +117,7 @@ export function validateOnboardDefaultPolicy(raw: unknown): OnboardDefaultPolicy
       throw new CoreError(
         'VALIDATION',
         'invalid_policy_preset',
-        `surfaces.${surface}.preset must be one of: all-enrolled, core-only, manual`,
+        `surfaces.${surface}.preset must be one of: ${DEVICE_POLICY_PRESETS.join(', ')}`,
         400,
       );
     }
@@ -182,16 +190,20 @@ export interface ResolveDeviceFanoutInput {
     | 'revoked_at'
   >;
   explicitEnvIds?: readonly string[] | null;
+  existingLinkedEnvIds?: ReadonlySet<string> | null;
   scopeProfileOverride?: ScopeProfile;
   activatedByActorKind?: ActorKind;
   policyOverride?: OnboardDefaultPolicy;
+  compiledPolicyOverride?: MeshPolicyDocument;
+  tagsByEnvId?: ReadonlyMap<string, readonly string[]>;
   envs?: readonly EnvironmentRecord[];
   isContinuousFanout?: boolean;
 }
 
 /**
  * Layer 1 pure policy resolver for Enroll-Once device -> environment fan-out.
- * Enforces hard safety gates before evaluating presets and approval requirements.
+ * Powered by the unified Policy v1A compiler (`compileDeviceEnvAccess`).
+ * Fails closed (`desiredProfile = 'none'`) if the active policy revision is corrupted.
  */
 export function resolveDeviceFanoutTargets(
   db: HubDatabase,
@@ -199,166 +211,61 @@ export function resolveDeviceFanoutTargets(
 ): DeviceFanoutDecision[] {
   const { device } = input;
   const envs = input.envs ?? db.listEnvironments();
-  const policy = input.policyOverride ?? db.getOnboardDefaultPolicy();
   const frozen = db.getReconcileFrozen();
-  const surfacePolicy = policy.surfaces[device.surface] ?? DEFAULT_ONBOARD_POLICY.surfaces.desktop;
+  const tagsByEnvId = input.tagsByEnvId ?? db.getEnvironmentTagsMap();
+
+  let activePolicy: MeshPolicyDocument | null = null;
+  let compileError: string | null = null;
+
+  if (input.compiledPolicyOverride) {
+    activePolicy = input.compiledPolicyOverride;
+  } else if (input.policyOverride) {
+    activePolicy = synthesizeInitialPolicyDocument(cloneDefaultTierMatrix(), input.policyOverride);
+  } else {
+    const loaded = db.loadActiveCompiledPolicy();
+    if (loaded.ok) {
+      activePolicy = loaded.policy;
+    } else {
+      compileError = loaded.error;
+    }
+  }
+
+  // Fail closed when active policy JSON fails to parse/compile (zero new links/syncs minted!)
+  if (!activePolicy) {
+    return envs.map((env) => ({
+      envId: env.id,
+      desiredProfile: 'none',
+      requiresApproval: false,
+      skippedReason: 'policy_compile_error',
+      explain: `Active policy failed to compile (fail-closed): ${compileError ?? 'unknown error'}`,
+    }));
+  }
 
   const explicitSet =
     input.explicitEnvIds && input.explicitEnvIds.length > 0
       ? new Set(input.explicitEnvIds)
       : null;
 
-  const requestedProfile: ScopeProfile = input.scopeProfileOverride ?? device.default_profile;
-  const effectiveProfile: ScopeProfile =
-    device.enrolled_by_kind === 'agent-token' ? 'read-only' : requestedProfile;
-
   const decisions: DeviceFanoutDecision[] = [];
-
   for (const env of envs) {
-    // Hard Safety Gate 1: Permanent revocation tombstone on device
-    if (device.revoked_at !== null) {
-      decisions.push({
-        envId: env.id,
-        desiredProfile: 'none',
-        requiresApproval: false,
-        skippedReason: 'device_revoked',
-        explain: 'Device is permanently revoked (revoked_at tombstone set)',
-      });
-      continue;
-    }
-
-    // Hard Safety Gate 2: Fleet deviceFanout reconciliation freeze
-    if (frozen.deviceFanout) {
-      decisions.push({
-        envId: env.id,
-        desiredProfile: 'none',
-        requiresApproval: false,
-        skippedReason: 'device_fanout_frozen',
-        explain: 'Device fan-out is frozen by incident containment (reconcile_frozen.deviceFanout)',
-      });
-      continue;
-    }
-
-    // Hard Safety Gate 3: Environment status gate
-    if (
-      env.status === 'quarantined' ||
-      env.status === 'decommissioning' ||
-      env.status === 'needs_reauth' ||
-      (env.status === 'observe_only' && !surfacePolicy.includeObserveOnly)
-    ) {
-      decisions.push({
-        envId: env.id,
-        desiredProfile: 'none',
-        requiresApproval: false,
-        skippedReason: `env_status_${env.status}`,
-        explain: `Environment "${env.label}" status "${env.status}" is excluded from device fan-out`,
-      });
-      continue;
-    }
-
-    // Hard Safety Gate 4 (H-16): Agent-enrolled device caps
-    if (device.enrolled_by_kind === 'agent-token') {
-      if (env.trust_tier === 'core') {
-        decisions.push({
-          envId: env.id,
-          desiredProfile: 'none',
-          requiresApproval: false,
-          skippedReason: 'agent_enrolled_core_forbidden',
-          explain: 'H-16: Agent-enrolled devices cannot target core trust-tier environments',
-        });
-        continue;
-      }
-      if (device.fanout_mode === 'continuous' || input.isContinuousFanout) {
-        decisions.push({
-          envId: env.id,
-          desiredProfile: 'none',
-          requiresApproval: false,
-          skippedReason: 'agent_enrolled_continuous_forbidden',
-          explain: 'H-16: Agent-enrolled devices cannot use continuous fan-out',
-        });
-        continue;
-      }
-    }
-
-    // Preset matching
-    const preset: DevicePolicyPreset = device.policy_preset;
-    let matched = false;
-    let skippedReason: string | null = null;
-    let explain = '';
-
-    if (preset === 'manual') {
-      if (explicitSet && explicitSet.has(env.id)) {
-        matched = true;
-        explain = `Matched explicit manual host selection (${env.label})`;
-      } else {
-        skippedReason = 'manual_preset_unselected';
-        explain = 'Device preset is manual and environment was not explicitly selected';
-      }
-    } else if (preset === 'core-only') {
-      if (env.lifecycle === 'ephemeral') {
-        skippedReason = 'ephemeral_excluded';
-        explain = 'Ephemeral environments are excluded from core-only preset';
-      } else if (env.trust_tier !== 'core') {
-        skippedReason = 'tier_excluded';
-        explain = `Environment tier "${env.trust_tier}" does not match core-only preset`;
-      } else if (explicitSet && !explicitSet.has(env.id)) {
-        skippedReason = 'explicit_filter_excluded';
-        explain = 'Environment excluded by explicit host filter';
-      } else {
-        matched = true;
-        explain = `Matched core-only preset (${env.label})`;
-      }
-    } else {
-      // 'all-enrolled'
-      if (env.lifecycle === 'ephemeral') {
-        skippedReason = 'ephemeral_excluded';
-        explain = 'Ephemeral environments are excluded from all-enrolled preset';
-      } else if (!surfacePolicy.tiers.includes(env.trust_tier)) {
-        skippedReason = 'tier_excluded';
-        explain = `Environment tier "${env.trust_tier}" is not in surface tiers [${surfacePolicy.tiers.join(', ')}]`;
-      } else if (explicitSet && !explicitSet.has(env.id)) {
-        skippedReason = 'explicit_filter_excluded';
-        explain = 'Environment excluded by explicit host filter';
-      } else {
-        matched = true;
-        explain = `Matched all-enrolled preset for ${device.surface} (${env.trust_tier})`;
-      }
-    }
-
-    if (!matched) {
-      decisions.push({
-        envId: env.id,
-        desiredProfile: 'none',
-        requiresApproval: false,
-        skippedReason,
-        explain,
-      });
-      continue;
-    }
-
-    // Approval gating:
-    // - Agent-token activation of a lane1_pending host ALWAYS requires owner approval before fan-out!
-    // - Policy requireApprovalForCore gates core hosts behind PENDING_APPROVAL.
-    let requiresApproval = false;
-    const approvalReasons: string[] = [];
-    if (input.activatedByActorKind === 'agent-token') {
-      requiresApproval = true;
-      approvalReasons.push('agent_activated_host');
-    }
-    if (policy.requireApprovalForCore && env.trust_tier === 'core') {
-      requiresApproval = true;
-      approvalReasons.push('policy_require_approval_for_core');
-    }
-
+    const trace = compileDeviceEnvAccess({
+      policy: activePolicy,
+      device,
+      env,
+      tagsByEnvId,
+      frozen,
+      explicitEnvIds: explicitSet,
+      existingLinkedEnvIds: input.existingLinkedEnvIds ?? null,
+      scopeProfileOverride: input.scopeProfileOverride,
+      activatedByActorKind: input.activatedByActorKind,
+      isContinuousFanout: input.isContinuousFanout,
+    });
     decisions.push({
       envId: env.id,
-      desiredProfile: effectiveProfile,
-      requiresApproval,
-      skippedReason: null,
-      explain:
-        approvalReasons.length > 0
-          ? `${explain}; requires owner approval (${approvalReasons.join(', ')})`
-          : explain,
+      desiredProfile: trace.desiredProfile,
+      requiresApproval: trace.requiresApproval,
+      skippedReason: trace.skippedReason,
+      explain: trace.summary,
     });
   }
 
@@ -367,7 +274,7 @@ export function resolveDeviceFanoutTargets(
 
 /**
  * Reconciles `device_env_links` for a single newly activated environment across all
- * non-revoked `continuous` devices matching the scope resolver.
+ * non-revoked `continuous` devices matching the policy compiler.
  */
 export function reconcileDeviceFanoutForEnv(
   db: HubDatabase,
@@ -391,6 +298,18 @@ export function reconcileDeviceFanoutForEnv(
     };
   }
 
+  const loaded = db.loadActiveCompiledPolicy();
+  if (!loaded.ok) {
+    return {
+      createdOrUpdated: 0,
+      pendingSyncCount: 0,
+      pendingApprovalCount: 0,
+      offlineWaitCount: 0,
+      skippedFrozen: false,
+    };
+  }
+
+  const tagsByEnvId = db.getEnvironmentTagsMap();
   const devices = db.listDevices();
   let createdOrUpdated = 0;
   let pendingSyncCount = 0;
@@ -399,19 +318,30 @@ export function reconcileDeviceFanoutForEnv(
 
   for (const device of devices) {
     if (device.revoked_at !== null) continue;
-    if (device.fanout_mode !== 'continuous') continue;
     if (device.enrolled_by_kind === 'agent-token') continue;
+    const devCfg = loaded.policy.devices[device.id.toLowerCase()];
+    const effectiveFanoutMode =
+      devCfg?.fanoutMode ?? device.fanout_mode ?? loaded.policy.defaults.clientDevice.fanoutMode;
+    if (effectiveFanoutMode !== 'continuous') continue;
 
     const [decision] = resolveDeviceFanoutTargets(db, {
       device,
       envs: [env],
+      compiledPolicyOverride: loaded.policy,
+      tagsByEnvId,
       activatedByActorKind,
       isContinuousFanout: true,
     });
     if (!decision || decision.desiredProfile === 'none') continue;
 
     const existing = db.getDeviceEnvLink(device.id, env.id);
-    if (existing && (existing.state === 'LINKED' || existing.state === 'DENIED' || existing.state === 'REMOVED')) {
+    if (
+      existing &&
+      (existing.state === 'LINKED' ||
+        existing.state === 'DENIED' ||
+        existing.state === 'REMOVED' ||
+        existing.state === 'REVOKED')
+    ) {
       continue;
     }
 
@@ -430,10 +360,10 @@ export function reconcileDeviceFanoutForEnv(
       approvalStatus,
       approvedBy: decision.requiresApproval ? null : 'policy:continuous',
       matchedRuleJson: JSON.stringify({
-        preset: device.policy_preset,
-        fanoutMode: device.fanout_mode,
+        preset: devCfg?.preset ?? device.policy_preset,
+        fanoutMode: effectiveFanoutMode,
         explain: decision.explain,
-        activatedByActorKind: activatedByActorKind ?? 'unknown',
+        activatedByActorKind: activatedByActorKind ?? env.activated_by_kind ?? 'unknown',
       }),
     });
     createdOrUpdated += 1;
@@ -449,6 +379,305 @@ export function reconcileDeviceFanoutForEnv(
     offlineWaitCount,
     skippedFrozen: false,
   };
+}
+
+export interface DevicePolicyDriftAction {
+  deviceId: string;
+  envId: string;
+  action: 'revoke_removed' | 'revoke_downgrade' | 'upgrade_pending_approval' | 'upgrade_approved' | 'new_queued' | 'offline_promoted';
+  desiredProfile: ScopeProfile | 'none';
+  previousLinkedProfile: ScopeProfile | null;
+  newState: string;
+}
+
+/**
+ * Reconciles `device_env_links` across all devices and environments against the active compiled policy.
+ * - Never resurrects permanently revoked devices (`revoked_at !== null`) or `REVOKED`/`DENIED` rows.
+ * - Honors `reconcile_frozen.deviceFanout` (blocks new links/upgrades; revocations & downgrades still execute!).
+ * - Returns drift actions including `revoke_removed` / `revoke_downgrade` pairs whose active `issued_sessions`
+ *   must be revoked online or queued via `pending_revocations`.
+ */
+export function planAndApplyDeviceEnvPolicyLinks(
+  db: HubDatabase,
+  opts: {
+    policy?: MeshPolicyDocument;
+    approveUpgrades?: boolean;
+    nowIso?: string;
+  } = {},
+): {
+  actions: DevicePolicyDriftAction[];
+  revocationsNeeded: Array<{ deviceId: string; envId: string; reason: 'removed' | 'downgrade' }>;
+  compileError: string | null;
+} {
+  let policy = opts.policy ?? null;
+  if (!policy) {
+    const loaded = db.loadActiveCompiledPolicy();
+    if (!loaded.ok) {
+      return { actions: [], revocationsNeeded: [], compileError: loaded.error };
+    }
+    policy = loaded.policy;
+  }
+
+  const nowIso = opts.nowIso ?? new Date().toISOString();
+  const frozen = db.getReconcileFrozen();
+  const tagsByEnvId = db.getEnvironmentTagsMap();
+  const envs = db.listEnvironments();
+  const devices = db.listDevices();
+  const allLinks = db.listDeviceEnvLinks();
+  const linkByKey = new Map(allLinks.map((l) => [`${l.device_id}:${l.env_id}`, l]));
+  const existingLinkedByDevice = new Map<string, Set<string>>();
+  for (const l of allLinks) {
+    if (l.state === 'LINKED' || l.state === 'PENDING_SYNC' || l.state === 'OFFLINE_WAIT') {
+      let s = existingLinkedByDevice.get(l.device_id);
+      if (!s) {
+        s = new Set<string>();
+        existingLinkedByDevice.set(l.device_id, s);
+      }
+      s.add(l.env_id);
+    }
+  }
+
+  const actions: DevicePolicyDriftAction[] = [];
+  const revocationsNeeded: Array<{ deviceId: string; envId: string; reason: 'removed' | 'downgrade' }> = [];
+
+  for (const device of devices) {
+    // Hard invariant: NEVER resurrect permanently revoked devices
+    if (device.revoked_at !== null) continue;
+
+    const devCfg = policy.devices[device.id.toLowerCase()];
+    const effectiveFanoutMode =
+      devCfg?.fanoutMode ?? device.fanout_mode ?? policy.defaults.clientDevice.fanoutMode;
+    const linkedSet = existingLinkedByDevice.get(device.id) ?? null;
+
+    for (const env of envs) {
+      const existing = linkByKey.get(`${device.id}:${env.id}`) ?? null;
+      // Never resurrect REVOKED or DENIED links via policy edits
+      if (existing && (existing.state === 'REVOKED' || existing.state === 'DENIED')) {
+        continue;
+      }
+
+      const trace = compileDeviceEnvAccess({
+        policy,
+        device,
+        env,
+        tagsByEnvId,
+        // Evaluate desired profile independent of deviceFanout freeze so revocations/downgrades STILL drain!
+        frozen: { ...frozen, deviceFanout: false },
+        existingLinkedEnvIds: linkedSet,
+        isContinuousFanout: !existing && effectiveFanoutMode === 'continuous',
+      });
+
+      const desired = trace.desiredProfile;
+
+      // Case A: Existing LINKED row — check scope-drift (removal, downgrade, or upgrade)
+      if (existing && existing.state === 'LINKED' && existing.linked_profile !== null) {
+        if (desired === 'none') {
+          db.upsertDeviceEnvLink({
+            deviceId: device.id,
+            envId: env.id,
+            desiredProfile: 'none',
+            linkedProfile: null,
+            state: 'REMOVED',
+            approvalStatus: existing.approval_status,
+            approvedBy: existing.approved_by,
+            matchedRuleJson: JSON.stringify({ explain: trace.summary }),
+            updatedAt: nowIso,
+          });
+          revocationsNeeded.push({ deviceId: device.id, envId: env.id, reason: 'removed' });
+          actions.push({
+            deviceId: device.id,
+            envId: env.id,
+            action: 'revoke_removed',
+            desiredProfile: 'none',
+            previousLinkedProfile: existing.linked_profile,
+            newState: 'REMOVED',
+          });
+          continue;
+        }
+
+        if (CLIENT_PROFILE_RANK[existing.linked_profile] > CLIENT_PROFILE_RANK[desired]) {
+          const nextState = frozen.deviceFanout
+            ? 'OFFLINE_WAIT'
+            : env.online === 1
+              ? 'PENDING_SYNC'
+              : 'OFFLINE_WAIT';
+          db.upsertDeviceEnvLink({
+            deviceId: device.id,
+            envId: env.id,
+            desiredProfile: desired,
+            linkedProfile: null,
+            state: nextState,
+            approvalStatus: 'approved',
+            approvedBy: existing.approved_by ?? 'policy:downgrade',
+            matchedRuleJson: JSON.stringify({ explain: trace.summary }),
+            updatedAt: nowIso,
+          });
+          revocationsNeeded.push({ deviceId: device.id, envId: env.id, reason: 'downgrade' });
+          actions.push({
+            deviceId: device.id,
+            envId: env.id,
+            action: 'revoke_downgrade',
+            desiredProfile: desired,
+            previousLinkedProfile: existing.linked_profile,
+            newState: nextState,
+          });
+          continue;
+        }
+
+        if (CLIENT_PROFILE_RANK[existing.linked_profile] < CLIENT_PROFILE_RANK[desired]) {
+          if (frozen.deviceFanout) continue;
+          if (opts.approveUpgrades === true && !trace.requiresApproval) {
+            const nextState = env.online === 1 ? 'PENDING_SYNC' : 'OFFLINE_WAIT';
+            db.upsertDeviceEnvLink({
+              deviceId: device.id,
+              envId: env.id,
+              desiredProfile: desired,
+              state: nextState,
+              approvalStatus: 'approved',
+              approvedBy: 'policy:upgrade_approved',
+              matchedRuleJson: JSON.stringify({ explain: trace.summary }),
+              updatedAt: nowIso,
+            });
+            actions.push({
+              deviceId: device.id,
+              envId: env.id,
+              action: 'upgrade_approved',
+              desiredProfile: desired,
+              previousLinkedProfile: existing.linked_profile,
+              newState: nextState,
+            });
+          } else {
+            db.upsertDeviceEnvLink({
+              deviceId: device.id,
+              envId: env.id,
+              desiredProfile: desired,
+              state: 'PENDING_APPROVAL',
+              approvalStatus: 'pending',
+              approvedBy: null,
+              matchedRuleJson: JSON.stringify({ explain: trace.summary, upgradeWait: true }),
+              updatedAt: nowIso,
+            });
+            actions.push({
+              deviceId: device.id,
+              envId: env.id,
+              action: 'upgrade_pending_approval',
+              desiredProfile: desired,
+              previousLinkedProfile: existing.linked_profile,
+              newState: 'PENDING_APPROVAL',
+            });
+          }
+          continue;
+        }
+        continue;
+      }
+
+      // Case B: Existing PENDING_SYNC / OFFLINE_WAIT / PENDING_APPROVAL row
+      if (existing && existing.state !== 'REMOVED') {
+        if (desired === 'none') {
+          db.upsertDeviceEnvLink({
+            deviceId: device.id,
+            envId: env.id,
+            desiredProfile: 'none',
+            linkedProfile: null,
+            state: 'REMOVED',
+            approvalStatus: existing.approval_status,
+            approvedBy: existing.approved_by,
+            matchedRuleJson: JSON.stringify({ explain: trace.summary }),
+            updatedAt: nowIso,
+          });
+          revocationsNeeded.push({ deviceId: device.id, envId: env.id, reason: 'removed' });
+          actions.push({
+            deviceId: device.id,
+            envId: env.id,
+            action: 'revoke_removed',
+            desiredProfile: 'none',
+            previousLinkedProfile: existing.linked_profile,
+            newState: 'REMOVED',
+          });
+          continue;
+        }
+
+        // Promote OFFLINE_WAIT -> PENDING_SYNC when host comes back online (unless frozen)
+        if (!frozen.deviceFanout && existing.state === 'OFFLINE_WAIT' && env.online === 1) {
+          const nextState = trace.requiresApproval && existing.approval_status !== 'approved'
+            ? 'PENDING_APPROVAL'
+            : 'PENDING_SYNC';
+          db.upsertDeviceEnvLink({
+            deviceId: device.id,
+            envId: env.id,
+            desiredProfile: desired,
+            state: nextState,
+            approvalStatus: nextState === 'PENDING_APPROVAL' ? 'pending' : existing.approval_status,
+            approvedBy: existing.approved_by,
+            matchedRuleJson: JSON.stringify({ explain: trace.summary }),
+            updatedAt: nowIso,
+          });
+          actions.push({
+            deviceId: device.id,
+            envId: env.id,
+            action: 'offline_promoted',
+            desiredProfile: desired,
+            previousLinkedProfile: existing.linked_profile,
+            newState: nextState,
+          });
+          continue;
+        }
+
+        // Keep desiredProfile aligned on queued rows
+        if (existing.desired_profile !== desired && !frozen.deviceFanout) {
+          db.upsertDeviceEnvLink({
+            deviceId: device.id,
+            envId: env.id,
+            desiredProfile: desired,
+            state: existing.state,
+            approvalStatus: existing.approval_status,
+            approvedBy: existing.approved_by,
+            matchedRuleJson: JSON.stringify({ explain: trace.summary }),
+            updatedAt: nowIso,
+          });
+        }
+        continue;
+      }
+
+      // Case C: No active link yet — only continuous non-agent-enrolled devices auto-queue new hosts
+      if (frozen.deviceFanout) continue;
+      if (effectiveFanoutMode !== 'continuous') continue;
+      if (device.enrolled_by_kind === 'agent-token') continue;
+      if (desired === 'none') continue;
+      // Do not auto-resurrect a link that was REMOVED unless continuous policy re-matched a newly eligible host
+      if (existing?.state === 'REMOVED') continue;
+
+      const nextState = trace.requiresApproval
+        ? 'PENDING_APPROVAL'
+        : env.online === 1
+          ? 'PENDING_SYNC'
+          : 'OFFLINE_WAIT';
+      db.upsertDeviceEnvLink({
+        deviceId: device.id,
+        envId: env.id,
+        desiredProfile: desired,
+        state: nextState,
+        approvalStatus: trace.requiresApproval ? 'pending' : 'approved',
+        approvedBy: trace.requiresApproval ? null : 'policy:continuous',
+        matchedRuleJson: JSON.stringify({
+          preset: devCfg?.preset ?? device.policy_preset,
+          fanoutMode: effectiveFanoutMode,
+          explain: trace.summary,
+        }),
+        updatedAt: nowIso,
+      });
+      actions.push({
+        deviceId: device.id,
+        envId: env.id,
+        action: 'new_queued',
+        desiredProfile: desired,
+        previousLinkedProfile: null,
+        newState: nextState,
+      });
+    }
+  }
+
+  return { actions, revocationsNeeded, compileError: null };
 }
 
 /**

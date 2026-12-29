@@ -32,6 +32,14 @@ import type {
   ScopeProfile,
 } from '../db.ts';
 import {
+  applyLegacyOnboardPolicyToPolicy,
+  canonicalizePolicyJson,
+  DEVICE_POLICY_PRESETS,
+  extractLegacyOnboardPolicy,
+  synthesizeInitialPolicyDocument,
+} from '../mesh/policy-compiler.ts';
+import { cloneDefaultTierMatrix } from '../mesh/policy.ts';
+import {
   getAttributedLivePeerSessionIds,
   type MeshReconciler,
 } from '../mesh/reconciler.ts';
@@ -86,7 +94,7 @@ export const SCOPE_PROFILES: Readonly<Record<ScopeProfile, readonly string[]>> =
 
 const VALID_SURFACES = new Set<DeviceSurface>(['desktop', 'mobile', 'browser']);
 const VALID_PROFILES = new Set<ScopeProfile>(['full', 'operate', 'read-only']);
-const VALID_POLICY_PRESETS = new Set<DevicePolicyPreset>(['all-enrolled', 'core-only', 'manual']);
+const VALID_POLICY_PRESETS = new Set<DevicePolicyPreset>(DEVICE_POLICY_PRESETS);
 const VALID_FANOUT_MODES = new Set<FanoutMode>(['continuous', 'snapshot', 'manual']);
 const VALID_SESSION_MODES = new Set<OnboardSessionMode>(['jit', 'bundle']);
 const DEFAULT_AUTO_REVOKE_MS = 120_000; // Hard SPEC §3.2: 2-minute auto-revoke
@@ -2464,7 +2472,7 @@ export class OnboardRoutes {
       throw new CoreError(
         'VALIDATION',
         'invalid_policy_preset',
-        'policyPreset must be one of: all-enrolled, core-only, manual',
+        `policyPreset must be one of: ${DEVICE_POLICY_PRESETS.join(', ')}`,
         400,
       );
     }
@@ -3675,10 +3683,16 @@ export class OnboardRoutes {
   public handleGetOnboardPolicy(): {
     policy: OnboardDefaultPolicy;
     frozen: ReconcileFrozenState;
+    activePolicyRevision?: number | null;
   } {
+    const loaded = this.db.loadActiveCompiledPolicy();
+    const policy = loaded.ok
+      ? extractLegacyOnboardPolicy(loaded.policy)
+      : this.db.getOnboardDefaultPolicy();
     return {
-      policy: this.db.getOnboardDefaultPolicy(),
+      policy,
       frozen: this.db.getReconcileFrozen(),
+      activePolicyRevision: loaded.revision?.revision ?? null,
     };
   }
 
@@ -3687,17 +3701,35 @@ export class OnboardRoutes {
     const candidate =
       body['policy'] && typeof body['policy'] === 'object' ? body['policy'] : body;
     const validated = validateOnboardDefaultPolicy(candidate);
-    this.db.setOnboardDefaultPolicy(validated);
+    const rev = this.db.transaction(() => {
+      this.db.setOnboardDefaultPolicy(validated);
+      const loaded = this.db.loadActiveCompiledPolicy();
+      const baseDoc = loaded.ok
+        ? loaded.policy
+        : synthesizeInitialPolicyDocument(cloneDefaultTierMatrix(), validated);
+      const nextDoc = applyLegacyOnboardPolicyToPolicy(baseDoc, validated);
+      const canonicalJson = canonicalizePolicyJson(nextDoc);
+      const rawSource = `${JSON.stringify(nextDoc, null, 2)}\n`;
+      return this.db.commitPolicyRevision({
+        rawSource,
+        canonicalJson,
+        summary: `Legacy onboard.policy.set (fanoutMode=${validated.fanoutMode})`,
+        createdBy: actor.id,
+      });
+    });
     this.audit.record({
       actor: actor.id,
       action: 'onboard.policy.set',
+      target: `rev:${rev.revision}`,
       outcome: 'ok',
       detail: {
+        revision: rev.revision,
+        etag: rev.etag,
         fanoutMode: validated.fanoutMode,
         requireApprovalForCore: validated.requireApprovalForCore,
       },
     });
-    return { policy: validated };
+    return { policy: validated, revision: rev.revision, etag: rev.etag };
   }
 
   public handleListDeviceLinks(rawDeviceId: string) {

@@ -183,8 +183,8 @@ describe('Launchpad Multi-Route + Already-Paired Probe & Guidance', () => {
       raw.close();
 
       const db = new HubDatabase(dbPath, masterKey);
-      assert.equal(CURRENT_SCHEMA_VERSION, 23);
-      assert.equal(db.getSchemaVersion(), 23);
+      assert.ok(CURRENT_SCHEMA_VERSION >= 23);
+      assert.equal(db.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
       assert.equal(db.getDeviceById('aa22')?.policy_preset, 'all-enrolled');
 
       // Verify new tables & column exist
@@ -203,7 +203,7 @@ describe('Launchpad Multi-Route + Already-Paired Probe & Guidance', () => {
 
       // Reopen idempotently
       const db2 = new HubDatabase(dbPath, masterKey);
-      assert.equal(db2.getSchemaVersion(), 23);
+      assert.equal(db2.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
       db2.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

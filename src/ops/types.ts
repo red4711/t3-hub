@@ -62,6 +62,7 @@ const CORE_ERROR_HTTP_STATUS: Readonly<Record<CoreErrorCode, number>> = {
 export class CoreError extends RedactedError {
   public readonly coreCode: CoreErrorCode;
   public readonly retryAfterSeconds?: number;
+  public readonly details?: Record<string, unknown>;
 
   constructor(
     coreCode: CoreErrorCode,
@@ -70,12 +71,16 @@ export class CoreError extends RedactedError {
     statusCode?: number,
     upstreamStatus?: number,
     retryAfterSeconds?: number,
+    details?: Record<string, unknown>,
   ) {
     super(code, message, statusCode ?? CORE_ERROR_HTTP_STATUS[coreCode], upstreamStatus);
     this.name = 'CoreError';
     this.coreCode = coreCode;
     if (retryAfterSeconds !== undefined) {
       this.retryAfterSeconds = retryAfterSeconds;
+    }
+    if (details !== undefined) {
+      this.details = details;
     }
   }
 }

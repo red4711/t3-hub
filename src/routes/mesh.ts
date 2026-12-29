@@ -2,14 +2,33 @@ import type { AuditLogger } from '../audit.ts';
 import type {
   EnvironmentRecord,
   HubDatabase,
+  MeshEdgeOverrideSource,
   PeerAccessLevel,
 } from '../db.ts';
 import {
+  applyLegacyTierMatrixToPolicy,
+  canonicalizePolicyJson,
+  compileDeviceEnvAccess,
+  compileEdgeAccess,
+  DEVICE_PRESET_DEFINITIONS,
+  ENV_PRESET_DEFINITIONS,
+  extractLegacyOnboardPolicy,
+  getEdgeOverrideSource,
+  isEdgeOverrideUnexpired,
+  parseAndValidatePolicySource,
+  PolicyValidationError,
+  previewPolicyDocument,
+  synthesizeInitialPolicyDocument,
+  validateAndNormalizePolicyObject,
+  validateEnvTagsList,
+  type MeshPolicyDocument,
+} from '../mesh/policy-compiler.ts';
+import {
   ACCESS_RANK,
-  TIER_MATRIX_SETTING_KEY,
+  cloneDefaultTierMatrix,
   getEffectiveTierMatrix,
   isValidPeerAccessLevel,
-  resolveDesiredAccess,
+  TIER_MATRIX_SETTING_KEY,
   validateAndNormalizeTierMatrix,
   type TierAccessMatrix,
 } from '../mesh/policy.ts';
@@ -17,6 +36,7 @@ import type { MeshReconciler } from '../mesh/reconciler.ts';
 import { CoreError, type Actor } from '../ops/types.ts';
 import { validateOverrideExpiryInput } from '../ops/validate.ts';
 import { RedactedError } from '../redact.ts';
+import { planAndApplyDeviceEnvPolicyLinks } from './onboard-scope.ts';
 
 function normalizeActor(actor: Actor | string): Actor {
   return typeof actor === 'string' ? { kind: 'local-admin', id: actor } : actor;
@@ -24,6 +44,32 @@ function normalizeActor(actor: Actor | string): Actor {
 
 function isOwnerActor(actor: Actor): boolean {
   return actor.kind === 'passkey' || actor.kind === 'local-admin';
+}
+
+function assertOwnerActor(actor: Actor, opId: string): void {
+  if (!isOwnerActor(actor)) {
+    throw new CoreError(
+      'FORBIDDEN',
+      'owner_auth_required',
+      `Operation "${opId}" requires owner passkey or local-admin authentication`,
+      403,
+    );
+  }
+}
+
+function toValidationCoreError(err: unknown): CoreError {
+  if (err instanceof CoreError) return err;
+  if (err instanceof PolicyValidationError) {
+    return new CoreError('VALIDATION', err.code, err.message, 400, undefined, undefined, {
+      issues: err.issues,
+    });
+  }
+  return new CoreError(
+    'VALIDATION',
+    'invalid_policy',
+    err instanceof Error ? err.message : 'Invalid policy document',
+    400,
+  );
 }
 
 export function sanitizeMeshRouteUrl(raw: unknown): string | null {
@@ -71,6 +117,7 @@ export interface PlannedEdgeOverride {
   accessOverride: PeerAccessLevel | null;
   overrideExpiresAt: string | null;
   approvedBy: string | null;
+  overrideSource: MeshEdgeOverrideSource;
 }
 
 export interface PlannedMeshPolicy {
@@ -99,14 +146,97 @@ export class MeshRoutes {
     this.nowFn = deps.nowFn ?? (() => Date.now());
   }
 
-  public handleGetMesh(actor?: Actor) {
+  private resolveEnv(idOrLabel: string): EnvironmentRecord | null {
+    const clean = idOrLabel.trim();
+    if (!clean) return null;
+    return (
+      this.db.getEnvironmentById(clean) ??
+      this.db.getEnvironmentByLabel(clean) ??
+      this.db.getEnvironmentByT3Id(clean)
+    );
+  }
+
+  private resolveDevice(idOrLabel: string) {
+    const clean = idOrLabel.trim();
+    if (!clean) return null;
+    return this.db.getDeviceById(clean.toLowerCase()) ?? this.db.getDeviceByLabel(clean);
+  }
+
+  private extractCandidateSource(body: Record<string, unknown>): string {
+    if (typeof body['rawSource'] === 'string') {
+      return body['rawSource'];
+    }
+    if (typeof body['source'] === 'string') {
+      return body['source'];
+    }
+    if (body['policy'] && typeof body['policy'] === 'object' && !Array.isArray(body['policy'])) {
+      return `${JSON.stringify(body['policy'], null, 2)}\n`;
+    }
+    if (body['document'] && typeof body['document'] === 'object' && !Array.isArray(body['document'])) {
+      return `${JSON.stringify(body['document'], null, 2)}\n`;
+    }
+    throw new CoreError(
+      'VALIDATION',
+      'missing_policy_source',
+      'Request must provide rawSource (HuJSON/JSON string) or policy (JSON object)',
+      400,
+    );
+  }
+
+  private syncLegacySettingsFromPolicy(policy: MeshPolicyDocument): void {
+    this.db.setSetting(TIER_MATRIX_SETTING_KEY, policy.defaults.environment.tierMatrix);
+    this.db.setOnboardDefaultPolicy(extractLegacyOnboardPolicy(policy));
+  }
+
+  private async applyPolicyEffects(
+    policy: MeshPolicyDocument,
+    actorId: string,
+    approveUpgrades: boolean,
+  ): Promise<{
+    deviceDriftActions: number;
+    deviceRevocationsOnline: number;
+    deviceRevocationsQueued: number;
+  }> {
+    const nowIso = new Date(this.nowFn()).toISOString();
+    const axis2 = planAndApplyDeviceEnvPolicyLinks(this.db, {
+      policy,
+      approveUpgrades,
+      nowIso,
+    });
+    let deviceRevocationsOnline = 0;
+    let deviceRevocationsQueued = 0;
+    for (const rev of axis2.revocationsNeeded) {
+      const res = await this.reconciler.revokeDeviceEnvSessionsForPolicyDrift(
+        rev.deviceId,
+        rev.envId,
+        actorId,
+        rev.reason,
+      );
+      deviceRevocationsOnline += res.revokedOnline;
+      deviceRevocationsQueued += res.queuedOffline;
+    }
+    return {
+      deviceDriftActions: axis2.actions.length,
+      deviceRevocationsOnline,
+      deviceRevocationsQueued,
+    };
+  }
+
+  public handleGetMesh(actor?: Actor, opts: { includeNone?: boolean } = {}) {
     const isOwner = !actor || actor.kind !== 'agent-token';
+    const includeNone = opts.includeNone !== false;
     const envs = this.db.listEnvironments();
-    const tierMatrix = getEffectiveTierMatrix(this.db);
+    const tagsByEnvId = this.db.getEnvironmentTagsMap();
+    const loadedPolicy = this.db.loadActiveCompiledPolicy();
+    const activePolicy = loadedPolicy.ok ? loadedPolicy.policy : null;
+    const tierMatrix = activePolicy
+      ? activePolicy.defaults.environment.tierMatrix
+      : getEffectiveTierMatrix(this.db);
     const policies = this.db.listMeshEdgePolicies();
     const policyByKey = new Map(policies.map((p) => [`${p.source_env_id}:${p.target_env_id}`, p]));
     const states = this.db.listMeshEdgeState();
     const stateByKey = new Map(states.map((s) => [`${s.source_env_id}:${s.target_env_id}`, s]));
+    const nowMs = this.nowFn();
 
     // P1-1: For non-owner callers (e.g. agent-token), build per-target allowlists of visible
     // sanitized URLs matching toSanitizedEnvironmentDto (exclude human-only and unapproved routes).
@@ -148,6 +278,7 @@ export class MeshRoutes {
       accessOverride: PeerAccessLevel | null;
       overrideExpiresAt: string | null;
       approvedBy: string | null;
+      overrideSource: MeshEdgeOverrideSource | null;
       state: string;
       targetSessionId: string | null;
       observedExpiresAt: string | null;
@@ -165,7 +296,33 @@ export class MeshRoutes {
         const key = `${source.id}:${target.id}`;
         const policy = policyByKey.get(key) ?? null;
         const st = stateByKey.get(key) ?? null;
-        const desiredAccess = resolveDesiredAccess(source, target, tierMatrix, policy);
+        const desiredAccess: PeerAccessLevel = activePolicy
+          ? compileEdgeAccess({
+              policy: activePolicy,
+              source,
+              target,
+              tagsByEnvId,
+              edgePolicy: policy,
+              nowMs,
+            }).desiredAccess
+          : 'none';
+        const stateStr =
+          st?.state ??
+          (desiredAccess === 'none'
+            ? source.status === 'quarantined' || target.status === 'quarantined'
+              ? 'QUARANTINED'
+              : 'NONE'
+            : 'PENDING');
+
+        if (
+          !includeNone &&
+          desiredAccess === 'none' &&
+          !st?.observed_access &&
+          (stateStr === 'NONE' || stateStr === 'REMOVED' || stateStr === 'UNLINKED')
+        ) {
+          continue;
+        }
+
         let lastLinkedUrl = sanitizeMeshRouteUrl(st?.last_linked_url);
         let observedUrls = parseObservedUrls(st?.observed_urls_json);
         if (!isOwner) {
@@ -188,13 +345,8 @@ export class MeshRoutes {
           accessOverride: policy?.access_override ?? null,
           overrideExpiresAt: policy?.override_expires_at ?? null,
           approvedBy: policy?.approved_by ?? null,
-          state:
-            st?.state ??
-            (desiredAccess === 'none'
-              ? source.status === 'quarantined' || target.status === 'quarantined'
-                ? 'QUARANTINED'
-                : 'NONE'
-              : 'PENDING'),
+          overrideSource: policy ? getEdgeOverrideSource(policy) : null,
+          state: stateStr,
           targetSessionId: st?.target_session_id ?? null,
           observedExpiresAt: st?.observed_expires_at ?? null,
           lastLinkedUrl,
@@ -212,18 +364,770 @@ export class MeshRoutes {
         this.db.toEnvironmentDto(e, { includeHumanUrls: isOwner, isOwner }),
       ),
       tierMatrix,
+      policyMeta: {
+        revision: loadedPolicy.revision?.revision ?? null,
+        etag: loadedPolicy.revision?.etag ?? null,
+        compileError: loadedPolicy.ok ? null : loadedPolicy.error,
+        defaultEnvPreset: activePolicy?.defaults.environment.preset ?? null,
+      },
       overrides: policies.map((p) => ({
         sourceEnvId: p.source_env_id,
         targetEnvId: p.target_env_id,
         accessOverride: p.access_override,
         overrideExpiresAt: p.override_expires_at ?? null,
         approvedBy: p.approved_by,
+        overrideSource: getEdgeOverrideSource(p),
         updatedAt: p.updated_at,
       })),
       edges,
       reconcilerStatus: this.reconciler.getStatus(),
     };
   }
+
+  // ---- Policy v1A Canonical Operations ----
+
+  public handleGetPolicy() {
+    const loaded = this.db.loadActiveCompiledPolicy();
+    const lkg = loaded.ok
+      ? null
+      : this.db.findLastKnownGoodPolicyRevision(loaded.revision?.revision);
+
+    return {
+      revision: loaded.revision?.revision ?? null,
+      etag: loaded.revision?.etag ?? null,
+      schemaVersion: loaded.revision?.schema_version ?? 1,
+      rawSource: loaded.revision?.raw_source ?? '',
+      canonical: loaded.ok ? loaded.policy : null,
+      compileError: loaded.ok ? null : loaded.error,
+      lastKnownGoodRevision: lkg
+        ? {
+            revision: lkg.revision,
+            etag: lkg.etag,
+            summary: lkg.summary,
+            createdBy: lkg.created_by,
+            createdAt: lkg.created_at,
+          }
+        : null,
+      summary: loaded.revision?.summary ?? null,
+      createdBy: loaded.revision?.created_by ?? null,
+      createdAt: loaded.revision?.created_at ?? null,
+      rolledBackFrom: loaded.revision?.rolled_back_from ?? null,
+      presets: {
+        environment: Object.values(ENV_PRESET_DEFINITIONS),
+        device: Object.values(DEVICE_PRESET_DEFINITIONS),
+      },
+    };
+  }
+
+  public handlePreviewPolicy(body: Record<string, unknown>) {
+    const rawSource = this.extractCandidateSource(body);
+    let parsed: ReturnType<typeof parseAndValidatePolicySource>;
+    try {
+      parsed = parseAndValidatePolicySource(rawSource);
+    } catch (err) {
+      throw toValidationCoreError(err);
+    }
+
+    const loaded = this.db.loadActiveCompiledPolicy();
+    const preview = previewPolicyDocument({
+      candidate: parsed.canonical,
+      currentPolicy: loaded.ok ? loaded.policy : null,
+      ruleCount: parsed.ruleCount,
+      baseWarnings: parsed.warnings,
+      envs: this.db.listEnvironments(),
+      tagsByEnvId: this.db.getEnvironmentTagsMap(),
+      edgePolicies: this.db.listMeshEdgePolicies(),
+      edgeStates: this.db.listMeshEdgeState(),
+      devices: this.db.listDevices(),
+      deviceLinks: this.db.listDeviceEnvLinks(),
+      frozen: this.db.getReconcileFrozen(),
+      nowMs: this.nowFn(),
+    });
+
+    return {
+      activeRevision: loaded.revision?.revision ?? null,
+      activeEtag: loaded.revision?.etag ?? null,
+      ...preview,
+    };
+  }
+
+  public async handleApplyPolicy(rawActor: Actor | string, body: Record<string, unknown>) {
+    const actor = normalizeActor(rawActor);
+    assertOwnerActor(actor, 'mesh.policy.apply');
+
+    const rawSource = this.extractCandidateSource(body);
+    let parsed: ReturnType<typeof parseAndValidatePolicySource>;
+    try {
+      parsed = parseAndValidatePolicySource(rawSource);
+    } catch (err) {
+      throw toValidationCoreError(err);
+    }
+
+    const expectedEtag =
+      typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim().length > 0
+        ? body['expectedEtag'].trim()
+        : typeof body['ifMatch'] === 'string' && body['ifMatch'].trim().length > 0
+          ? body['ifMatch'].trim()
+          : null;
+
+    if (!expectedEtag) {
+      throw new CoreError(
+        'VALIDATION',
+        'expected_etag_required',
+        'mesh.policy.apply requires expectedEtag (or If-Match header) for optimistic concurrency control',
+        400,
+      );
+    }
+
+    const summary =
+      typeof body['summary'] === 'string' && body['summary'].trim().length > 0
+        ? body['summary'].trim().slice(0, 280)
+        : 'Policy updated';
+    const approveUpgrades = body['approveUpgrades'] === true;
+
+    const loadedBefore = this.db.loadActiveCompiledPolicy();
+    const preview = previewPolicyDocument({
+      candidate: parsed.canonical,
+      currentPolicy: loadedBefore.ok ? loadedBefore.policy : null,
+      ruleCount: parsed.ruleCount,
+      baseWarnings: parsed.warnings,
+      envs: this.db.listEnvironments(),
+      tagsByEnvId: this.db.getEnvironmentTagsMap(),
+      edgePolicies: this.db.listMeshEdgePolicies(),
+      edgeStates: this.db.listMeshEdgeState(),
+      devices: this.db.listDevices(),
+      deviceLinks: this.db.listDeviceEnvLinks(),
+      frozen: this.db.getReconcileFrozen(),
+      nowMs: this.nowFn(),
+    });
+
+    const rev = this.db.transaction(() => {
+      const created = this.db.commitPolicyRevision({
+        rawSource: parsed.rawSource,
+        canonicalJson: parsed.canonicalJson,
+        schemaVersion: 1,
+        summary,
+        createdBy: actor.id,
+        expectedEtag,
+        nowIso: new Date(this.nowFn()).toISOString(),
+      });
+      this.syncLegacySettingsFromPolicy(parsed.canonical);
+      return created;
+    });
+
+    const effects = await this.applyPolicyEffects(parsed.canonical, actor.id, approveUpgrades);
+
+    this.audit.record({
+      actor: actor.id,
+      action: 'mesh.policy.apply',
+      target: `rev:${rev.revision}`,
+      outcome: 'ok',
+      detail: {
+        revision: rev.revision,
+        etag: rev.etag,
+        summary,
+        approveUpgrades,
+        axis1Summary: preview.axis1.summary,
+        axis2Summary: preview.axis2.summary,
+        effects,
+      },
+    });
+
+    if (body['reconcileNow'] === true) {
+      void this.reconciler
+        .reconcileNow({ actor: actor.id, approveUpgrades })
+        .catch(() => {});
+    }
+
+    return {
+      revision: rev.revision,
+      etag: rev.etag,
+      summary: rev.summary,
+      createdBy: rev.created_by,
+      createdAt: rev.created_at,
+      approveUpgrades,
+      canonical: parsed.canonical,
+      warnings: preview.warnings,
+      axis1: preview.axis1.summary,
+      axis2: preview.axis2.summary,
+      effects,
+    };
+  }
+
+  public handlePolicyHistory(limit?: number) {
+    const activeRev = this.db.getActivePolicyRevisionNumber();
+    const revisions = this.db.listPolicyRevisions(limit ?? 50).map((r) => ({
+      revision: r.revision,
+      etag: r.etag,
+      schemaVersion: r.schema_version,
+      summary: r.summary,
+      createdBy: r.created_by,
+      createdAt: r.created_at,
+      rolledBackFrom: r.rolled_back_from,
+      active: r.revision === activeRev,
+    }));
+    return { activeRevision: activeRev, revisions };
+  }
+
+  public async handleRollbackPolicy(rawActor: Actor | string, body: Record<string, unknown>) {
+    const actor = normalizeActor(rawActor);
+    assertOwnerActor(actor, 'mesh.policy.rollback');
+
+    const targetRevNum =
+      typeof body['targetRevision'] === 'number'
+        ? Math.floor(body['targetRevision'])
+        : typeof body['revision'] === 'number'
+          ? Math.floor(body['revision'])
+          : Number.NaN;
+    if (!Number.isInteger(targetRevNum) || targetRevNum < 1) {
+      throw new CoreError(
+        'VALIDATION',
+        'invalid_target_revision',
+        'targetRevision must be a positive integer',
+        400,
+      );
+    }
+
+    const targetRev = this.db.getPolicyRevision(targetRevNum);
+    if (!targetRev) {
+      throw new CoreError(
+        'NOT_FOUND',
+        'policy_revision_not_found',
+        `Policy revision #${targetRevNum} not found`,
+        404,
+      );
+    }
+
+    let parsed: ReturnType<typeof parseAndValidatePolicySource>;
+    try {
+      parsed = parseAndValidatePolicySource(targetRev.raw_source);
+    } catch (err) {
+      throw toValidationCoreError(err);
+    }
+
+    const expectedEtag =
+      typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim().length > 0
+        ? body['expectedEtag'].trim()
+        : typeof body['ifMatch'] === 'string' && body['ifMatch'].trim().length > 0
+          ? body['ifMatch'].trim()
+          : null;
+
+    // Rollback defaults approveUpgrades to true on explicit owner rollback
+    const approveUpgrades = body['approveUpgrades'] === undefined ? true : body['approveUpgrades'] === true;
+
+    const loadedBefore = this.db.loadActiveCompiledPolicy();
+    const preview = previewPolicyDocument({
+      candidate: parsed.canonical,
+      currentPolicy: loadedBefore.ok ? loadedBefore.policy : null,
+      ruleCount: parsed.ruleCount,
+      baseWarnings: parsed.warnings,
+      envs: this.db.listEnvironments(),
+      tagsByEnvId: this.db.getEnvironmentTagsMap(),
+      edgePolicies: this.db.listMeshEdgePolicies(),
+      edgeStates: this.db.listMeshEdgeState(),
+      devices: this.db.listDevices(),
+      deviceLinks: this.db.listDeviceEnvLinks(),
+      frozen: this.db.getReconcileFrozen(),
+      nowMs: this.nowFn(),
+    });
+
+    if (body['dryRun'] === true) {
+      return {
+        dryRun: true,
+        operationId: 'mesh.policy.rollback',
+        valid: true,
+        target: `rev:${targetRevNum}`,
+        targetRevision: targetRevNum,
+        approveUpgrades,
+        warnings: preview.warnings,
+        axis1: preview.axis1,
+        axis2: preview.axis2,
+        graph: preview.graph,
+        plan: {
+          summary: `Rollback policy to Rev #${targetRevNum} (${preview.axis1.summary.added}+/${preview.axis1.summary.removed}- edges)`,
+          warnings: preview.warnings,
+        },
+      };
+    }
+
+    const summary =
+      typeof body['summary'] === 'string' && body['summary'].trim().length > 0
+        ? body['summary'].trim().slice(0, 280)
+        : `Rollback to revision #${targetRevNum}`;
+
+    const rev = this.db.transaction(() => {
+      const created = this.db.commitPolicyRevision({
+        rawSource: targetRev.raw_source,
+        canonicalJson: parsed.canonicalJson,
+        schemaVersion: 1,
+        summary,
+        createdBy: actor.id,
+        rolledBackFrom: targetRevNum,
+        expectedEtag,
+        nowIso: new Date(this.nowFn()).toISOString(),
+      });
+      this.syncLegacySettingsFromPolicy(parsed.canonical);
+      return created;
+    });
+
+    const effects = await this.applyPolicyEffects(parsed.canonical, actor.id, approveUpgrades);
+
+    this.audit.record({
+      actor: actor.id,
+      action: 'mesh.policy.rollback',
+      target: `rev:${rev.revision}`,
+      outcome: 'ok',
+      detail: {
+        revision: rev.revision,
+        etag: rev.etag,
+        rolledBackFrom: targetRevNum,
+        approveUpgrades,
+        warnings: preview.warnings,
+        effects,
+      },
+    });
+
+    return {
+      revision: rev.revision,
+      etag: rev.etag,
+      rolledBackFrom: targetRevNum,
+      summary: rev.summary,
+      createdBy: rev.created_by,
+      createdAt: rev.created_at,
+      approveUpgrades,
+      canonical: parsed.canonical,
+      warnings: preview.warnings,
+      axis1: preview.axis1.summary,
+      axis2: preview.axis2.summary,
+      effects,
+    };
+  }
+
+  public handleExplainEdge(sourceEnvIdOrLabel: string, targetEnvIdOrLabel: string) {
+    const source = this.resolveEnv(sourceEnvIdOrLabel);
+    const target = this.resolveEnv(targetEnvIdOrLabel);
+    if (!source || !target) {
+      throw new CoreError('NOT_FOUND', 'env_not_found', 'Source or target environment not found', 404);
+    }
+
+    const loaded = this.db.loadActiveCompiledPolicy();
+    const edgePolicy = this.db.getMeshEdgePolicy(source.id, target.id);
+    const edgeState = this.db.getMeshEdgeState(source.id, target.id);
+
+    if (!loaded.ok) {
+      return {
+        revision: loaded.revision?.revision ?? null,
+        compileError: loaded.error,
+        sourceEnvId: source.id,
+        sourceLabel: source.label,
+        targetEnvId: target.id,
+        targetLabel: target.label,
+        desiredAccess: 'none' as PeerAccessLevel,
+        actual: {
+          observedAccess: edgeState?.observed_access ?? null,
+          state: edgeState?.state ?? 'NONE',
+          targetSessionId: edgeState?.target_session_id ?? null,
+        },
+        summary: `Active policy failed to compile (fail-closed): ${loaded.error}`,
+      };
+    }
+
+    const trace = compileEdgeAccess({
+      policy: loaded.policy,
+      source,
+      target,
+      tagsByEnvId: this.db.getEnvironmentTagsMap(),
+      edgePolicy,
+      peerLinksFrozen: this.db.getReconcileFrozen().peerLinks,
+      nowMs: this.nowFn(),
+    });
+
+    return {
+      revision: loaded.revision.revision,
+      etag: loaded.revision.etag,
+      ...trace,
+      actual: {
+        observedAccess: edgeState?.observed_access ?? null,
+        state: edgeState?.state ?? (trace.desiredAccess === 'none' ? 'NONE' : 'PENDING'),
+        targetSessionId: edgeState?.target_session_id ?? null,
+        lastLinkedUrl: sanitizeMeshRouteUrl(edgeState?.last_linked_url),
+        lastReconciledAt: edgeState?.last_reconciled_at ?? null,
+      },
+    };
+  }
+
+  public handleExplainDevice(deviceIdOrLabel: string, envIdOrLabel: string) {
+    const device = this.resolveDevice(deviceIdOrLabel);
+    if (!device) {
+      throw new CoreError('NOT_FOUND', 'device_not_found', `Device "${deviceIdOrLabel}" not found`, 404);
+    }
+    const env = this.resolveEnv(envIdOrLabel);
+    if (!env) {
+      throw new CoreError('NOT_FOUND', 'env_not_found', `Environment "${envIdOrLabel}" not found`, 404);
+    }
+
+    const loaded = this.db.loadActiveCompiledPolicy();
+    const existingLink = this.db.getDeviceEnvLink(device.id, env.id);
+    const existingLinkedSet = new Set(
+      this.db
+        .listDeviceEnvLinks({ deviceId: device.id })
+        .filter((l) => l.state === 'LINKED' || l.state === 'PENDING_SYNC' || l.state === 'OFFLINE_WAIT')
+        .map((l) => l.env_id),
+    );
+
+    if (!loaded.ok) {
+      return {
+        revision: loaded.revision?.revision ?? null,
+        compileError: loaded.error,
+        deviceId: device.id,
+        deviceLabel: device.label,
+        envId: env.id,
+        envLabel: env.label,
+        desiredProfile: 'none',
+        actual: existingLink
+          ? {
+              state: existingLink.state,
+              linkedProfile: existingLink.linked_profile,
+              desiredProfile: existingLink.desired_profile,
+              approvalStatus: existingLink.approval_status,
+            }
+          : null,
+        summary: `Active policy failed to compile (fail-closed): ${loaded.error}`,
+      };
+    }
+
+    const trace = compileDeviceEnvAccess({
+      policy: loaded.policy,
+      device,
+      env,
+      tagsByEnvId: this.db.getEnvironmentTagsMap(),
+      frozen: this.db.getReconcileFrozen(),
+      existingLinkedEnvIds: existingLinkedSet,
+    });
+
+    return {
+      revision: loaded.revision.revision,
+      etag: loaded.revision.etag,
+      ...trace,
+      actual: existingLink
+        ? {
+            state: existingLink.state,
+            linkedProfile: existingLink.linked_profile,
+            desiredProfile: existingLink.desired_profile,
+            approvalStatus: existingLink.approval_status,
+            approvedBy: existingLink.approved_by,
+            lastSyncedAt: existingLink.last_synced_at,
+          }
+        : null,
+    };
+  }
+
+  public handleSetEnvTags(
+    rawActor: Actor | string,
+    envIdOrLabel: string,
+    body: Record<string, unknown>,
+  ) {
+    const actor = normalizeActor(rawActor);
+    assertOwnerActor(actor, 'env.tags.set');
+    const env = this.resolveEnv(envIdOrLabel);
+    if (!env) {
+      throw new CoreError('NOT_FOUND', 'env_not_found', `Environment "${envIdOrLabel}" not found`, 404);
+    }
+
+    let tags: string[];
+    try {
+      tags = validateEnvTagsList(body['tags']);
+    } catch (err) {
+      throw toValidationCoreError(err);
+    }
+
+    const previousTags = this.db.listEnvironmentTagNames(env.id);
+    if (body['dryRun'] === true) {
+      return {
+        dryRun: true,
+        operationId: 'env.tags.set',
+        valid: true,
+        target: env.id,
+        plan: {
+          summary: `Set tags on "${env.label}" to [${tags.join(', ')}]`,
+          changes: { previousTags, tags },
+          warnings: [],
+        },
+      };
+    }
+
+    const records = this.db.setEnvironmentTags(
+      env.id,
+      tags,
+      actor.id,
+      'owner',
+      new Date(this.nowFn()).toISOString(),
+    );
+    this.audit.record({
+      actor: actor.id,
+      action: 'env.tags.set',
+      target: env.id,
+      outcome: 'ok',
+      detail: { label: env.label, previousTags, tags },
+    });
+
+    const freshEnv = this.db.getEnvironmentById(env.id) ?? env;
+    return {
+      envId: env.id,
+      label: env.label,
+      tags: records.map((r) => r.tag),
+      records,
+      environment: this.db.toEnvironmentDto(freshEnv, { includeHumanUrls: true, isOwner: true }),
+    };
+  }
+
+  public async handleSetEnvPolicy(
+    rawActor: Actor | string,
+    envIdOrLabel: string,
+    body: Record<string, unknown>,
+  ) {
+    const actor = normalizeActor(rawActor);
+    assertOwnerActor(actor, 'env.policy.set');
+    const env = this.resolveEnv(envIdOrLabel);
+    if (!env) {
+      throw new CoreError('NOT_FOUND', 'env_not_found', `Environment "${envIdOrLabel}" not found`, 404);
+    }
+
+    const loaded = this.db.loadActiveCompiledPolicy();
+    if (!loaded.ok) {
+      throw new CoreError(
+        'CONFLICT',
+        'policy_corrupted',
+        `Cannot update node policy while active policy is corrupted: ${loaded.error}`,
+        409,
+      );
+    }
+
+    const nextDoc: MeshPolicyDocument = JSON.parse(loaded.revision.canonical_json) as MeshPolicyDocument;
+    if (body['clear'] === true) {
+      delete nextDoc.nodes[env.id];
+    } else {
+      const nodePatch: Record<string, unknown> = {};
+      for (const k of [
+        'preset',
+        'allowGlobalGrants',
+        'outbound',
+        'inbound',
+        'extraOutbound',
+        'extraInbound',
+        'clientConsent',
+      ]) {
+        if (body[k] !== undefined) nodePatch[k] = body[k];
+      }
+      if (Object.keys(nodePatch).length === 0) {
+        throw new CoreError(
+          'VALIDATION',
+          'empty_node_policy',
+          'Provide at least one node policy field (preset, outbound, inbound, extraOutbound, extraInbound, clientConsent, allowGlobalGrants) or clear: true',
+          400,
+        );
+      }
+      nextDoc.nodes[env.id] = nodePatch as MeshPolicyDocument['nodes'][string];
+    }
+
+    let validated: ReturnType<typeof validateAndNormalizePolicyObject>;
+    try {
+      validated = validateAndNormalizePolicyObject(nextDoc);
+    } catch (err) {
+      throw toValidationCoreError(err);
+    }
+
+    if (body['dryRun'] === true) {
+      return {
+        dryRun: true,
+        operationId: 'env.policy.set',
+        valid: true,
+        target: env.id,
+        plan: {
+          summary: `Update node policy for "${env.label}"`,
+          changes: { nodePolicy: validated.canonical.nodes[env.id] ?? null },
+          warnings: validated.warnings,
+        },
+      };
+    }
+
+    const rawSource = `${JSON.stringify(validated.canonical, null, 2)}\n`;
+    const approveUpgrades = body['approveUpgrades'] === true;
+    const expectedEtag =
+      typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim()
+        ? body['expectedEtag'].trim()
+        : null;
+
+    const rev = this.db.transaction(() => {
+      const created = this.db.commitPolicyRevision({
+        rawSource,
+        canonicalJson: validated.canonicalJson,
+        schemaVersion: 1,
+        summary: `Update node policy for ${env.label}`,
+        createdBy: actor.id,
+        expectedEtag,
+        nowIso: new Date(this.nowFn()).toISOString(),
+      });
+      this.syncLegacySettingsFromPolicy(validated.canonical);
+      return created;
+    });
+
+    const effects = await this.applyPolicyEffects(validated.canonical, actor.id, approveUpgrades);
+
+    this.audit.record({
+      actor: actor.id,
+      action: 'env.policy.set',
+      target: env.id,
+      outcome: 'ok',
+      detail: {
+        label: env.label,
+        revision: rev.revision,
+        etag: rev.etag,
+        nodePolicy: validated.canonical.nodes[env.id] ?? null,
+        effects,
+      },
+    });
+
+    return {
+      envId: env.id,
+      label: env.label,
+      nodePolicy: validated.canonical.nodes[env.id] ?? null,
+      revision: rev.revision,
+      etag: rev.etag,
+      effects,
+    };
+  }
+
+  public async handleSetDevicePolicy(
+    rawActor: Actor | string,
+    deviceIdOrLabel: string,
+    body: Record<string, unknown>,
+  ) {
+    const actor = normalizeActor(rawActor);
+    assertOwnerActor(actor, 'device.policy.set');
+    const device = this.resolveDevice(deviceIdOrLabel);
+    if (!device) {
+      throw new CoreError('NOT_FOUND', 'device_not_found', `Device "${deviceIdOrLabel}" not found`, 404);
+    }
+
+    const loaded = this.db.loadActiveCompiledPolicy();
+    if (!loaded.ok) {
+      throw new CoreError(
+        'CONFLICT',
+        'policy_corrupted',
+        `Cannot update device policy while active policy is corrupted: ${loaded.error}`,
+        409,
+      );
+    }
+
+    const nextDoc: MeshPolicyDocument = JSON.parse(loaded.revision.canonical_json) as MeshPolicyDocument;
+    const devKey = device.id.toLowerCase();
+    if (body['clear'] === true) {
+      delete nextDoc.devices[devKey];
+    } else {
+      const devPatch: Record<string, unknown> = { ...(nextDoc.devices[devKey] ?? {}) };
+      for (const k of [
+        'preset',
+        'targets',
+        'scopeProfile',
+        'fanoutMode',
+        'requireApproval',
+        'requireApprovalForFull',
+      ]) {
+        if (body[k] !== undefined) devPatch[k] = body[k];
+      }
+      if (Object.keys(devPatch).length === 0) {
+        throw new CoreError(
+          'VALIDATION',
+          'empty_device_policy',
+          'Provide at least one device policy field (preset, targets, scopeProfile, fanoutMode, requireApproval, requireApprovalForFull) or clear: true',
+          400,
+        );
+      }
+      nextDoc.devices[devKey] = devPatch as MeshPolicyDocument['devices'][string];
+    }
+
+    let validated: ReturnType<typeof validateAndNormalizePolicyObject>;
+    try {
+      validated = validateAndNormalizePolicyObject(nextDoc);
+    } catch (err) {
+      throw toValidationCoreError(err);
+    }
+
+    if (body['dryRun'] === true) {
+      return {
+        dryRun: true,
+        operationId: 'device.policy.set',
+        valid: true,
+        target: device.id,
+        plan: {
+          summary: `Update device policy for "${device.label}"`,
+          changes: { devicePolicy: validated.canonical.devices[devKey] ?? null },
+          warnings: validated.warnings,
+        },
+      };
+    }
+
+    const rawSource = `${JSON.stringify(validated.canonical, null, 2)}\n`;
+    const approveUpgrades = body['approveUpgrades'] === true;
+    const expectedEtag =
+      typeof body['expectedEtag'] === 'string' && body['expectedEtag'].trim()
+        ? body['expectedEtag'].trim()
+        : null;
+
+    const devPolicy = validated.canonical.devices[devKey];
+    const rev = this.db.transaction(() => {
+      const created = this.db.commitPolicyRevision({
+        rawSource,
+        canonicalJson: validated.canonicalJson,
+        schemaVersion: 1,
+        summary: `Update device policy for ${device.label}`,
+        createdBy: actor.id,
+        expectedEtag,
+        nowIso: new Date(this.nowFn()).toISOString(),
+      });
+      this.syncLegacySettingsFromPolicy(validated.canonical);
+      // Mirror preset/fanout/profile on devices row when explicitly updated (never touching revoked_at!)
+      if (devPolicy && device.revoked_at === null) {
+        this.db.upsertDevice({
+          id: device.id,
+          label: device.label,
+          surface: device.surface,
+          defaultProfile: devPolicy.scopeProfile ?? device.default_profile,
+          policyPreset: devPolicy.preset ?? device.policy_preset,
+          fanoutMode: devPolicy.fanoutMode ?? device.fanout_mode,
+        });
+      }
+      return created;
+    });
+
+    const effects = await this.applyPolicyEffects(validated.canonical, actor.id, approveUpgrades);
+
+    this.audit.record({
+      actor: actor.id,
+      action: 'device.policy.set',
+      target: device.id,
+      outcome: 'ok',
+      detail: {
+        label: device.label,
+        revision: rev.revision,
+        etag: rev.etag,
+        devicePolicy: devPolicy ?? null,
+        effects,
+      },
+    });
+
+    return {
+      deviceId: device.id,
+      label: device.label,
+      devicePolicy: devPolicy ?? null,
+      revision: rev.revision,
+      etag: rev.etag,
+      effects,
+    };
+  }
+
+  // ---- Per-Edge Override & Legacy Mesh Policy Compatibility ----
 
   public planEdgeOverride(
     rawActor: Actor | string,
@@ -242,8 +1146,20 @@ export class MeshRoutes {
     }
 
     const rawOverride = body['accessOverride'] ?? body['access'];
-    const tierMatrix = getEffectiveTierMatrix(this.db);
-    const tierDefault = tierMatrix[source.trust_tier][target.trust_tier];
+    // Compare agent-token overrides against COMPILED policy (not raw tierMatrix[src][dst]!)
+    const loadedPolicy = this.db.loadActiveCompiledPolicy();
+    const compiledBaseline: PeerAccessLevel = loadedPolicy.ok
+      ? compileEdgeAccess({
+          policy: loadedPolicy.policy,
+          source,
+          target,
+          tagsByEnvId: this.db.getEnvironmentTagsMap(),
+          edgePolicy: null,
+          nowMs: this.nowFn(),
+        }).compiledAccess
+      : 'none';
+
+    const overrideSource: MeshEdgeOverrideSource = isOwnerActor(actor) ? 'owner' : 'agent';
 
     if (rawOverride === null || rawOverride === undefined || rawOverride === '') {
       const expiryCheck = validateOverrideExpiryInput({
@@ -259,10 +1175,15 @@ export class MeshRoutes {
         const isSourceNonTailnet =
           source.transport_class !== 'tailnet' && source.transport_class !== 'loopback-test';
         const existingPolicy = this.db.getMeshEdgePolicy(sourceEnvId, targetEnvId);
-        const wouldUpgrade =
-          existingPolicy !== null &&
-          existingPolicy.access_override !== null &&
-          ACCESS_RANK[tierDefault] > ACCESS_RANK[existingPolicy.access_override];
+        const existingActive = isEdgeOverrideUnexpired(existingPolicy, this.nowFn());
+        const existingEffective: PeerAccessLevel = existingActive
+          ? getEdgeOverrideSource(existingPolicy) === 'owner'
+            ? existingPolicy!.access_override!
+            : ACCESS_RANK[compiledBaseline] <= ACCESS_RANK[existingPolicy!.access_override!]
+              ? compiledBaseline
+              : existingPolicy!.access_override!
+          : compiledBaseline;
+        const wouldUpgrade = ACCESS_RANK[compiledBaseline] > ACCESS_RANK[existingEffective];
         if (isSourceNonTailnet || target.trust_tier === 'core' || wouldUpgrade) {
           this.audit.record({
             actor: actor.id,
@@ -293,6 +1214,7 @@ export class MeshRoutes {
         accessOverride: null,
         overrideExpiresAt: null,
         approvedBy: null,
+        overrideSource,
       };
     }
 
@@ -314,9 +1236,9 @@ export class MeshRoutes {
       throw new CoreError('VALIDATION', expiryCheck.code, expiryCheck.message, 400);
     }
 
-    // P1-2: Agent tokens may ONLY apply downgrades (rank <= tierDefault),
+    // P1-2 + P0-2: Agent tokens may ONLY apply downgrades (rank <= compiledBaseline),
     // NEVER override edges from a non-tailnet source or into a core target,
-    // and NEVER self-approve (`approved_by` is ONLY set for passkey/local-admin!).
+    // and NEVER self-approve (`approved_by` is ONLY set for passkey/local-admin; overrideSource = 'agent'!).
     if (actor.kind === 'agent-token') {
       const isSourceNonTailnet =
         source.transport_class !== 'tailnet' && source.transport_class !== 'loopback-test';
@@ -360,7 +1282,7 @@ export class MeshRoutes {
         );
       }
 
-      if (ACCESS_RANK[rawOverride] > ACCESS_RANK[tierDefault]) {
+      if (ACCESS_RANK[rawOverride] > ACCESS_RANK[compiledBaseline]) {
         this.audit.record({
           actor: actor.id,
           action: 'mesh.edge_override_set',
@@ -368,14 +1290,14 @@ export class MeshRoutes {
           outcome: 'denied',
           detail: {
             reason: 'agent_upgrade_override_forbidden',
-            tierDefault,
+            compiledBaseline,
             requestedOverride: rawOverride,
           },
         });
         throw new CoreError(
           'FORBIDDEN',
           'agent_upgrade_override_forbidden',
-          `Agent tokens may only set downgrade overrides (requested "${rawOverride}" exceeds tier default "${tierDefault}")`,
+          `Agent tokens may only set downgrade overrides (requested "${rawOverride}" exceeds compiled policy "${compiledBaseline}")`,
           403,
         );
       }
@@ -389,6 +1311,7 @@ export class MeshRoutes {
       accessOverride: rawOverride,
       overrideExpiresAt: expiryCheck.overrideExpiresAt,
       approvedBy: isOwnerActor(actor) ? actor.id : null,
+      overrideSource,
     };
   }
 
@@ -416,6 +1339,7 @@ export class MeshRoutes {
         accessOverride: null,
         overrideExpiresAt: null,
         approvedBy: null,
+        overrideSource: null,
       };
     }
 
@@ -425,6 +1349,7 @@ export class MeshRoutes {
       accessOverride: plan.accessOverride,
       overrideExpiresAt: plan.overrideExpiresAt,
       approvedBy: plan.approvedBy,
+      overrideSource: plan.overrideSource,
     });
 
     this.audit.record({
@@ -438,6 +1363,7 @@ export class MeshRoutes {
         accessOverride: row.access_override,
         overrideExpiresAt: row.override_expires_at ?? null,
         approvedBy: row.approved_by,
+        overrideSource: row.override_source,
       },
     });
 
@@ -447,6 +1373,7 @@ export class MeshRoutes {
       accessOverride: row.access_override,
       overrideExpiresAt: row.override_expires_at ?? null,
       approvedBy: row.approved_by,
+      overrideSource: row.override_source,
       updatedAt: row.updated_at,
     };
   }
@@ -529,15 +1456,36 @@ export class MeshRoutes {
     const plan = this.planMeshPolicy(rawActor, body);
     const { actor } = plan;
     let updatedTierMatrix = getEffectiveTierMatrix(this.db);
+    let committedRevision: number | null = null;
+    let committedEtag: string | null = null;
 
     if (plan.tierMatrix !== null) {
       updatedTierMatrix = plan.tierMatrix;
-      this.db.setSetting(TIER_MATRIX_SETTING_KEY, updatedTierMatrix);
+      const rev = this.db.transaction(() => {
+        this.db.setSetting(TIER_MATRIX_SETTING_KEY, updatedTierMatrix);
+        const loaded = this.db.loadActiveCompiledPolicy();
+        const baseDoc = loaded.ok
+          ? loaded.policy
+          : synthesizeInitialPolicyDocument(cloneDefaultTierMatrix(), this.db.getOnboardDefaultPolicy());
+        const nextDoc = applyLegacyTierMatrixToPolicy(baseDoc, updatedTierMatrix);
+        const canonicalJson = canonicalizePolicyJson(nextDoc);
+        const rawSource = `${JSON.stringify(nextDoc, null, 2)}\n`;
+        return this.db.commitPolicyRevision({
+          rawSource,
+          canonicalJson,
+          summary: 'Legacy mesh.policy.set (tierMatrix update)',
+          createdBy: actor.id,
+          nowIso: new Date(this.nowFn()).toISOString(),
+        });
+      });
+      committedRevision = rev.revision;
+      committedEtag = rev.etag;
       this.audit.record({
         actor: actor.id,
         action: 'mesh.tier_matrix_update',
+        target: `rev:${rev.revision}`,
         outcome: 'ok',
-        detail: { tierMatrix: updatedTierMatrix },
+        detail: { tierMatrix: updatedTierMatrix, revision: rev.revision, etag: rev.etag },
       });
     }
 
@@ -555,6 +1503,7 @@ export class MeshRoutes {
     return {
       tierMatrix: updatedTierMatrix,
       edgeOverride: edgeOverrideResult,
+      ...(committedRevision !== null ? { revision: committedRevision, etag: committedEtag } : {}),
     };
   }
 

@@ -2868,3 +2868,321 @@ input::placeholder {
   color: var(--accent);
   font-family: var(--mono);
 }
+
+
+/* ==========================================================================
+   Meshing Policy v1A Cockpit, Selector Builder, Diff Preview & Explain Trace
+   ========================================================================== */
+
+.policy-corrupt-banner {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.policy-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.policy-summary-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.policy-cockpit-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
+  gap: 18px;
+  margin-top: 12px;
+}
+
+@media (max-width: 980px) {
+  .policy-cockpit-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.policy-builder-pane,
+.policy-editor-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.policy-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.policy-section-head h4 {
+  margin: 0;
+  font-size: 0.86rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.policy-defaults-grid {
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.policy-selector-builder {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.policy-builder-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.policy-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.policy-chip-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.policy-chip-btn:hover {
+  border-color: var(--accent-border);
+  color: var(--text);
+}
+
+.policy-chip-btn[aria-pressed="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.policy-chip-btn.policy-chip-exclude[aria-pressed="true"] {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.policy-builder-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.policy-editor-textarea {
+  width: 100%;
+  min-height: 360px;
+  resize: vertical;
+  background: var(--surface-inset);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  font-size: 0.82rem;
+  line-height: 1.48;
+  tab-size: 2;
+}
+
+.policy-editor-textarea:focus {
+  outline: none;
+  border-color: var(--accent-border);
+}
+
+.policy-errors-banner {
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  font-size: 0.82rem;
+}
+
+.policy-errors-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.policy-apply-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.policy-summary-input {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+
+.policy-preview-wrap {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.policy-preview-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.policy-diff-graph-wrap {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  padding: 10px;
+  overflow-x: auto;
+}
+
+.policy-diff-svg {
+  display: block;
+  width: 100%;
+  min-width: 540px;
+  height: auto;
+}
+
+.policy-diff-edge-added {
+  stroke: var(--ok);
+  stroke-width: 2.2;
+  stroke-dasharray: 6 4;
+  fill: none;
+}
+
+.policy-diff-edge-removed {
+  stroke: var(--danger);
+  stroke-width: 2.2;
+  stroke-dasharray: 5 4;
+  fill: none;
+}
+
+.policy-diff-edge-upgraded,
+.policy-diff-edge-downgraded {
+  stroke: var(--warn);
+  stroke-width: 2.2;
+  fill: none;
+}
+
+.policy-diff-edge-unchanged {
+  stroke: var(--border-strong);
+  stroke-width: 1.4;
+  opacity: 0.55;
+  fill: none;
+}
+
+.policy-diff-node-env {
+  fill: var(--surface);
+  stroke: var(--accent-border);
+  stroke-width: 1.6;
+}
+
+.policy-diff-node-device {
+  fill: var(--surface-elevated);
+  stroke: var(--info-border);
+  stroke-width: 1.6;
+}
+
+.policy-diff-label {
+  fill: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.policy-diff-sublabel {
+  fill: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 9.5px;
+}
+
+.explain-trace-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  padding: 10px 12px;
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.82rem;
+}
+
+.explain-trace-step {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px dashed var(--border);
+  padding-bottom: 4px;
+}
+
+.explain-trace-step:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.tag-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--info-border);
+  background: var(--info-soft);
+  color: var(--info-text);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.tag-chip-remove {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 0.85rem;
+  line-height: 1;
+}

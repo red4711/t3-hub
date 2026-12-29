@@ -4,6 +4,14 @@ import net from 'node:net';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { decryptEnvelopeUtf8, encryptEnvelope } from './crypto.ts';
+import {
+  canonicalizePolicyJson,
+  computePolicyEtag,
+  parseAndValidatePolicySource,
+  synthesizeInitialPolicyDocument,
+  type MeshPolicyDocument,
+} from './mesh/policy-compiler.ts';
+import { cloneDefaultTierMatrix, isValidPeerAccessLevel, TIER_MATRIX_SETTING_KEY, TRUST_TIERS } from './mesh/policy.ts';
 import { CoreError } from './ops/types.ts';
 import { ORCHESTRATION_PROTOCOL_VERSION } from './t3/dpop.ts';
 
@@ -95,6 +103,7 @@ export interface EnvironmentRecord {
   quarantine_reason: QuarantineReason | null;
   pre_reauth_status: EnvironmentStatus | null;
   pre_reauth_quarantine_reason: QuarantineReason | null;
+  activated_by_kind?: EnrolledByKind | null;
   linked_env_enabled: number | null;
   capabilities_json: string;
   hub_scopes_json: string;
@@ -133,6 +142,8 @@ export interface SanitizedEnvironmentDto {
   meshEnabled: boolean;
   status: EnvironmentStatus;
   quarantineReason: QuarantineReason | null;
+  activatedByKind?: EnrolledByKind | null;
+  tags: string[];
   linkedEnvEnabled: boolean | null;
   capabilities: Record<string, unknown>;
   hubScopes: string[];
@@ -172,6 +183,7 @@ export interface InsertEnvironmentInput {
   meshEnabled: boolean;
   status: EnvironmentStatus;
   quarantineReason?: QuarantineReason | null;
+  activatedByKind?: EnrolledByKind | null;
   linkedEnvEnabled?: boolean | null;
   capabilities?: Record<string, unknown>;
   hubScopes?: string[];
@@ -290,12 +302,15 @@ export interface PendingActionRecord {
   last_error: string | null;
 }
 
+export type MeshEdgeOverrideSource = 'owner' | 'agent' | 'worker_token';
+
 export interface MeshEdgePolicyRecord {
   source_env_id: string;
   target_env_id: string;
   access_override: PeerAccessLevel | null;
   override_expires_at: string | null;
   approved_by: string | null;
+  override_source: MeshEdgeOverrideSource;
   updated_at: string;
 }
 
@@ -307,8 +322,31 @@ export interface MeshEdgeDto {
   accessOverride: PeerAccessLevel | null;
   overrideExpiresAt: string | null;
   approvedBy: string | null;
+  overrideSource: MeshEdgeOverrideSource;
   updatedAt: string;
 }
+
+export interface EnvironmentTagRecord {
+  env_id: string;
+  tag: string;
+  source: string;
+  assigned_by: string | null;
+  created_at: string;
+}
+
+export interface MeshPolicyRevisionRecord {
+  revision: number;
+  etag: string;
+  schema_version: number;
+  raw_source: string;
+  canonical_json: string;
+  summary: string | null;
+  created_by: string | null;
+  created_at: string;
+  rolled_back_from: number | null;
+}
+
+export const MESH_POLICY_ACTIVE_REVISION_KEY = 'mesh_policy_active_revision';
 
 export interface MeshEdgeStateRecord {
   source_env_id: string;
@@ -328,7 +366,13 @@ export interface MeshEdgeStateRecord {
 
 export type DeviceSurface = 'desktop' | 'mobile' | 'browser';
 export type ScopeProfile = 'full' | 'operate' | 'read-only';
-export type DevicePolicyPreset = 'all-enrolled' | 'core-only' | 'manual';
+export type DevicePolicyPreset =
+  | 'all-enrolled'
+  | 'trusted-only'
+  | 'core-only'
+  | 'manual'
+  | 'isolated'
+  | 'custom';
 export type FanoutMode = 'continuous' | 'snapshot' | 'manual';
 export type EnrolledByKind = 'owner' | 'agent-token';
 export type DeviceEnvDesiredProfile = 'none' | ScopeProfile;
@@ -724,6 +768,7 @@ CREATE TABLE IF NOT EXISTS environments (
   quarantine_reason      TEXT CHECK (quarantine_reason IS NULL OR quarantine_reason IN ('lost_host','environment_id_mismatch','lane1_pending')),
   pre_reauth_status      TEXT CHECK (pre_reauth_status IS NULL OR pre_reauth_status IN ('quarantined','active','observe_only','needs_reauth','decommissioning')),
   pre_reauth_quarantine_reason TEXT CHECK (pre_reauth_quarantine_reason IS NULL OR pre_reauth_quarantine_reason IN ('lost_host','environment_id_mismatch','lane1_pending')),
+  activated_by_kind      TEXT CHECK (activated_by_kind IS NULL OR activated_by_kind IN ('owner','agent-token')),
   linked_env_enabled     INTEGER,
   capabilities_json      TEXT NOT NULL DEFAULT '{}',
   hub_scopes_json        TEXT NOT NULL DEFAULT '[]',
@@ -771,9 +816,34 @@ CREATE TABLE IF NOT EXISTS mesh_edges (
   access_override        TEXT CHECK (access_override IN ('none','read-only','approval-required','auto-accept-edits','auto','full-access')),
   override_expires_at    TEXT,
   approved_by            TEXT,
+  override_source        TEXT NOT NULL DEFAULT 'owner' CHECK (override_source IN ('owner','agent','worker_token')),
   updated_at             TEXT NOT NULL,
   PRIMARY KEY (source_env_id, target_env_id),
   CHECK (source_env_id <> target_env_id)
+);
+
+CREATE TABLE IF NOT EXISTS environment_tags (
+  env_id                 TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  tag                    TEXT NOT NULL,
+  source                 TEXT NOT NULL DEFAULT 'owner',
+  assigned_by            TEXT,
+  created_at             TEXT NOT NULL,
+  PRIMARY KEY (env_id, tag)
+);
+
+CREATE INDEX IF NOT EXISTS idx_environment_tags_tag
+  ON environment_tags(tag);
+
+CREATE TABLE IF NOT EXISTS mesh_policy_revisions (
+  revision               INTEGER PRIMARY KEY AUTOINCREMENT,
+  etag                   TEXT NOT NULL UNIQUE,
+  schema_version         INTEGER NOT NULL,
+  raw_source             TEXT NOT NULL,
+  canonical_json         TEXT NOT NULL,
+  summary                TEXT,
+  created_by             TEXT,
+  created_at             TEXT NOT NULL,
+  rolled_back_from       INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS mesh_edge_state (
@@ -1163,7 +1233,7 @@ export function toSanitizedAgentTokenDto(
 export function toSanitizedEnvironmentDto(
   row: EnvironmentRecord,
   endpoints: readonly EnvironmentEndpointRecord[] = [],
-  opts: { includeHumanUrls?: boolean; isOwner?: boolean } = {},
+  opts: { includeHumanUrls?: boolean; isOwner?: boolean; tags?: readonly string[] } = {},
 ): SanitizedEnvironmentDto {
   const isOwner = opts.isOwner !== false;
   const transportClass = (row.transport_class || inferTransportClassFromUrl(row.primary_url)) as TransportClass;
@@ -1207,6 +1277,8 @@ export function toSanitizedEnvironmentDto(
     meshEnabled: row.mesh_enabled === 1,
     status: row.status,
     quarantineReason: row.quarantine_reason ?? null,
+    ...(row.activated_by_kind !== undefined ? { activatedByKind: row.activated_by_kind ?? null } : {}),
+    tags: opts.tags ? [...opts.tags] : [],
     linkedEnvEnabled: row.linked_env_enabled === null ? null : row.linked_env_enabled === 1,
     capabilities: safeParseJson<Record<string, unknown>>(row.capabilities_json, {}),
     hubScopes: safeParseJson<string[]>(row.hub_scopes_json, []),
@@ -1263,7 +1335,7 @@ export function toWorkerPoolDto(row: WorkerPoolRecord): WorkerPoolDto {
   };
 }
 
-export const CURRENT_SCHEMA_VERSION = 23;
+export const CURRENT_SCHEMA_VERSION = 24;
 export const DEFAULT_MAX_AUTH_RATE_LIMIT_BUCKETS = 5000;
 
 export class HubDatabase {
@@ -1811,6 +1883,107 @@ export class HubDatabase {
           ON onboard_sessions(bound_stable_id);
       `);
 
+      // Schema v24 (Meshing Policy v1A):
+      // 1. environments.activated_by_kind for P0-1 rogue-host guard persistence
+      const v24EnvCols = this.db
+        .prepare('PRAGMA table_info(environments)')
+        .all() as unknown as Array<{ name: string }>;
+      if (!v24EnvCols.some((c) => c.name === 'activated_by_kind')) {
+        this.db.exec(
+          "ALTER TABLE environments ADD COLUMN activated_by_kind TEXT CHECK (activated_by_kind IS NULL OR activated_by_kind IN ('owner','agent-token'));",
+        );
+      }
+
+      // 2. mesh_edges.override_source with strict one-time backfill when upgrading from < 24
+      const v24EdgeCols = this.db
+        .prepare('PRAGMA table_info(mesh_edges)')
+        .all() as unknown as Array<{ name: string }>;
+      if (!v24EdgeCols.some((c) => c.name === 'override_source')) {
+        this.db.exec(
+          "ALTER TABLE mesh_edges ADD COLUMN override_source TEXT NOT NULL DEFAULT 'owner' CHECK (override_source IN ('owner','agent','worker_token'));",
+        );
+      }
+      if (priorVersion < 24) {
+        const knownOwners = new Set<string>(
+          (
+            this.db
+              .prepare('SELECT DISTINCT LOWER(owner_login) AS login FROM webauthn_credentials')
+              .all() as unknown as Array<{ login: string }>
+          )
+            .map((r) => r.login)
+            .filter((v): v is string => typeof v === 'string' && v.length > 0),
+        );
+        const isOwnerAuditActor = (actor: string): boolean => {
+          if (!actor || actor.startsWith('token:')) return false;
+          if (actor === 'local-admin' || actor.startsWith('passkey:')) return true;
+          return knownOwners.has(actor.toLowerCase());
+        };
+        const existingEdgeRows = this.db
+          .prepare('SELECT source_env_id, target_env_id, approved_by FROM mesh_edges')
+          .all() as unknown as Array<{
+          source_env_id: string;
+          target_env_id: string;
+          approved_by: string | null;
+        }>;
+        const updateSrcStmt = this.db.prepare(
+          'UPDATE mesh_edges SET override_source = ? WHERE source_env_id = ? AND target_env_id = ?',
+        );
+        for (const row of existingEdgeRows) {
+          let src: MeshEdgeOverrideSource = 'agent';
+          if (row.approved_by && row.approved_by.startsWith('worker-token:')) {
+            src = 'worker_token';
+          } else if (row.approved_by === null || row.approved_by === '') {
+            src = 'agent';
+          } else if (isOwnerAuditActor(row.approved_by)) {
+            src = 'owner';
+          }
+          updateSrcStmt.run(src, row.source_env_id, row.target_env_id);
+        }
+      }
+
+      // 3. Auto-seed Policy Revision 1 strictly when no policy revisions exist yet,
+      // preserving existing tier_matrix_json + onboard_default_policy_json with zero disruption.
+      const revCountRow = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM mesh_policy_revisions')
+        .get() as unknown as { cnt?: number } | undefined;
+      if (Number(revCountRow?.cnt ?? 0) === 0) {
+        const storedTierMatrix = this.getSetting<unknown>(TIER_MATRIX_SETTING_KEY);
+        const tierMatrix = cloneDefaultTierMatrix();
+        if (storedTierMatrix && typeof storedTierMatrix === 'object') {
+          const obj = storedTierMatrix as Record<string, unknown>;
+          for (const src of TRUST_TIERS) {
+            const row = obj[src];
+            if (!row || typeof row !== 'object') continue;
+            const rowObj = row as Record<string, unknown>;
+            for (const dst of TRUST_TIERS) {
+              const val = rowObj[dst];
+              if (isValidPeerAccessLevel(val)) {
+                tierMatrix[src][dst] = val;
+              }
+            }
+          }
+        }
+        const onboardPolicy = this.getOnboardDefaultPolicy();
+        const seedDoc = synthesizeInitialPolicyDocument(tierMatrix, onboardPolicy);
+        const canonicalJson = canonicalizePolicyJson(seedDoc);
+        const rawSource = `${JSON.stringify(seedDoc, null, 2)}\n`;
+        const etag = computePolicyEtag(1, canonicalJson);
+        const nowIso = new Date().toISOString();
+        const insRes = this.db
+          .prepare(`
+            INSERT INTO mesh_policy_revisions (
+              etag, schema_version, raw_source, canonical_json, summary, created_by, created_at, rolled_back_from
+            ) VALUES (?, 1, ?, ?, ?, 'system:migration-v24', ?, NULL)
+          `)
+          .run(etag, rawSource, canonicalJson, 'Initial policy seeded from existing tier matrix and onboarding defaults', nowIso);
+        const seededRev = Number(insRes.lastInsertRowid);
+        this.db
+          .prepare(
+            'INSERT INTO settings_kv (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json',
+          )
+          .run(MESH_POLICY_ACTIVE_REVISION_KEY, JSON.stringify(seededRev));
+      }
+
       // H-42: Track schema version cleanly via PRAGMA user_version after all idempotent migrations
       this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
@@ -1862,6 +2035,7 @@ export class HubDatabase {
         transport_class, egress_zones_json,
         tailscale_stable_id, os, server_version, orchestration_proto, always_on,
         lifecycle, reap_after_minutes, trust_tier, mesh_enabled, status, quarantine_reason,
+        activated_by_kind,
         linked_env_enabled, capabilities_json, hub_scopes_json,
         dpop_thumbprint, dpop_session_id, dpop_private_jwk_enc, dpop_access_token_enc,
         dpop_token_expires_at, dpop_window_expires_at,
@@ -1871,6 +2045,7 @@ export class HubDatabase {
         ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
+        ?,
         ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?,
@@ -1898,6 +2073,7 @@ export class HubDatabase {
         input.meshEnabled ? 1 : 0,
         input.status,
         quarantineReason,
+        input.activatedByKind ?? null,
         input.linkedEnvEnabled === undefined || input.linkedEnvEnabled === null
           ? null
           : input.linkedEnvEnabled
@@ -2046,6 +2222,7 @@ export class HubDatabase {
       quarantineReason?: QuarantineReason | null;
       preReauthStatus?: EnvironmentStatus | null;
       preReauthQuarantineReason?: QuarantineReason | null;
+      activatedByKind?: EnrolledByKind | null;
       alwaysOn?: boolean | null;
       reapAfterMinutes?: number | null;
       linkedEnvEnabled?: boolean | null;
@@ -2075,6 +2252,10 @@ export class HubDatabase {
         : nextStatus === 'needs_reauth'
           ? existing.pre_reauth_quarantine_reason ?? null
           : null;
+    const nextActivatedByKind: EnrolledByKind | null =
+      patch.activatedByKind !== undefined
+        ? patch.activatedByKind
+        : (existing.activated_by_kind ?? null);
     const nextAlwaysOn =
       patch.alwaysOn === undefined
         ? existing.always_on
@@ -2109,6 +2290,7 @@ export class HubDatabase {
             quarantine_reason = ?,
             pre_reauth_status = ?,
             pre_reauth_quarantine_reason = ?,
+            activated_by_kind = ?,
             always_on = ?,
             reap_after_minutes = ?,
             linked_env_enabled = ?,
@@ -2124,6 +2306,7 @@ export class HubDatabase {
         nextQuarantineReason,
         nextPreReauthStatus,
         nextPreReauthQuarantineReason,
+        nextActivatedByKind,
         nextAlwaysOn,
         nextReap,
         nextLinked,
@@ -2630,7 +2813,10 @@ export class HubDatabase {
     row: EnvironmentRecord,
     opts?: { includeHumanUrls?: boolean; isOwner?: boolean },
   ): SanitizedEnvironmentDto {
-    return toSanitizedEnvironmentDto(row, this.listEnvironmentEndpoints(row.id), opts);
+    return toSanitizedEnvironmentDto(row, this.listEnvironmentEndpoints(row.id), {
+      ...opts,
+      tags: this.listEnvironmentTagNames(row.id),
+    });
   }
 
   public updateEnvironmentTailscaleStableId(id: string, tailscaleStableId: string): boolean {
@@ -3590,18 +3776,27 @@ export class HubDatabase {
     accessOverride: PeerAccessLevel | null;
     overrideExpiresAt?: string | null;
     approvedBy?: string | null;
+    overrideSource?: MeshEdgeOverrideSource;
   }): MeshEdgePolicyRecord {
     const now = new Date().toISOString();
     const effectiveExpiresAt =
       input.accessOverride === null ? null : (input.overrideExpiresAt ?? null);
+    const inferredSource: MeshEdgeOverrideSource =
+      input.overrideSource ??
+      (input.approvedBy?.startsWith('worker-token:')
+        ? 'worker_token'
+        : input.approvedBy
+          ? 'owner'
+          : 'agent');
     this.db
       .prepare(`
-        INSERT INTO mesh_edges (source_env_id, target_env_id, access_override, override_expires_at, approved_by, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO mesh_edges (source_env_id, target_env_id, access_override, override_expires_at, approved_by, override_source, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(source_env_id, target_env_id) DO UPDATE SET
           access_override = excluded.access_override,
           override_expires_at = excluded.override_expires_at,
           approved_by = excluded.approved_by,
+          override_source = excluded.override_source,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -3610,6 +3805,7 @@ export class HubDatabase {
         input.accessOverride,
         effectiveExpiresAt,
         input.approvedBy ?? null,
+        inferredSource,
         now,
       );
     const row = this.getMeshEdgePolicy(input.sourceEnvId, input.targetEnvId);
@@ -3718,6 +3914,26 @@ export class HubDatabase {
     const row = this.getMeshEdgeState(input.sourceEnvId, input.targetEnvId);
     if (!row) throw new Error('Failed to load upserted mesh edge state');
     return row;
+  }
+
+  public deleteMeshEdgeState(sourceEnvId: string, targetEnvId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM mesh_edge_state WHERE source_env_id = ? AND target_env_id = ?')
+      .run(sourceEnvId, targetEnvId);
+    return Number(res.changes) > 0;
+  }
+
+  public pruneSteadyStateNoneEdgeStates(): number {
+    const res = this.db
+      .prepare(`
+        DELETE FROM mesh_edge_state
+        WHERE desired_access = 'none'
+          AND observed_access IS NULL
+          AND target_session_id IS NULL
+          AND state IN ('NONE', 'REMOVED', 'UNLINKED')
+      `)
+      .run();
+    return Number(res.changes);
   }
 
   public listMeshEdgeStatesBySource(sourceEnvId: string): MeshEdgeStateRecord[] {
@@ -4724,6 +4940,7 @@ export class HubDatabase {
     prunedCompletedPendingActions: number;
     prunedWebAuthnSessions: number;
     prunedOnboardSessions: number;
+    prunedNoneEdges: number;
   } {
     const nowMs = opts.nowIso ? Date.parse(opts.nowIso) : Date.now();
     const effectiveNowMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
@@ -4749,11 +4966,13 @@ export class HubDatabase {
         .run(nowIso);
       const prunedOnboardSessions = this.pruneExpiredOnboardSessions(nowIso);
       this.pruneAuthRateLimits(effectiveNowMs);
+      const prunedNoneEdges = this.pruneSteadyStateNoneEdgeStates();
       return {
         prunedAuditLogs: Number(auditRes.changes),
         prunedCompletedPendingActions: Number(pendingRes.changes),
         prunedWebAuthnSessions,
         prunedOnboardSessions,
+        prunedNoneEdges,
       };
     });
   }
@@ -5253,5 +5472,184 @@ export class HubDatabase {
   public deleteWorkerPool(id: string): boolean {
     const res = this.db.prepare('DELETE FROM worker_pools WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  // ---- Environment Tags (Owner-Governed, Phase 1A) ----
+
+  public listEnvironmentTags(envId?: string): EnvironmentTagRecord[] {
+    if (envId) {
+      return this.db
+        .prepare('SELECT * FROM environment_tags WHERE env_id = ? ORDER BY tag ASC')
+        .all(envId) as unknown as EnvironmentTagRecord[];
+    }
+    return this.db
+      .prepare('SELECT * FROM environment_tags ORDER BY env_id ASC, tag ASC')
+      .all() as unknown as EnvironmentTagRecord[];
+  }
+
+  public listEnvironmentTagNames(envId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT tag FROM environment_tags WHERE env_id = ? ORDER BY tag ASC')
+      .all(envId) as unknown as Array<{ tag: string }>;
+    return rows.map((r) => r.tag);
+  }
+
+  public getEnvironmentTagsMap(): Map<string, string[]> {
+    const map = new Map<string, string[]>();
+    const rows = this.db
+      .prepare('SELECT env_id, tag FROM environment_tags ORDER BY env_id ASC, tag ASC')
+      .all() as unknown as Array<{ env_id: string; tag: string }>;
+    for (const r of rows) {
+      let arr = map.get(r.env_id);
+      if (!arr) {
+        arr = [];
+        map.set(r.env_id, arr);
+      }
+      arr.push(r.tag);
+    }
+    return map;
+  }
+
+  public setEnvironmentTags(
+    envId: string,
+    tags: readonly string[],
+    assignedBy: string,
+    source = 'owner',
+    nowIso = new Date().toISOString(),
+  ): EnvironmentTagRecord[] {
+    const deduped = [...new Set(tags)].sort();
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM environment_tags WHERE env_id = ?').run(envId);
+      const ins = this.db.prepare(`
+        INSERT INTO environment_tags (env_id, tag, source, assigned_by, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `);
+      for (const tag of deduped) {
+        ins.run(envId, tag, source, assignedBy, nowIso);
+      }
+    });
+    this.enforcePermissions();
+    return this.listEnvironmentTags(envId);
+  }
+
+  // ---- Mesh Policy Revisions (Append-Only, Phase 1A) ----
+
+  public getActivePolicyRevisionNumber(): number | null {
+    const val = this.getSetting<unknown>(MESH_POLICY_ACTIVE_REVISION_KEY);
+    if (typeof val === 'number' && Number.isInteger(val) && val > 0) return val;
+    if (typeof val === 'string' && /^\d+$/.test(val)) return Number.parseInt(val, 10);
+    const latest = this.db
+      .prepare('SELECT MAX(revision) AS max_rev FROM mesh_policy_revisions')
+      .get() as unknown as { max_rev?: number | null } | undefined;
+    return typeof latest?.max_rev === 'number' && latest.max_rev > 0 ? latest.max_rev : null;
+  }
+
+  public getPolicyRevision(revision: number): MeshPolicyRevisionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM mesh_policy_revisions WHERE revision = ?')
+      .get(revision) as unknown as MeshPolicyRevisionRecord | undefined;
+    return row ?? null;
+  }
+
+  public getActivePolicyRevision(): MeshPolicyRevisionRecord | null {
+    const revNum = this.getActivePolicyRevisionNumber();
+    if (revNum === null) return null;
+    return this.getPolicyRevision(revNum);
+  }
+
+  public listPolicyRevisions(limit = 50): MeshPolicyRevisionRecord[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    return this.db
+      .prepare('SELECT * FROM mesh_policy_revisions ORDER BY revision DESC LIMIT ?')
+      .all(safeLimit) as unknown as MeshPolicyRevisionRecord[];
+  }
+
+  public commitPolicyRevision(input: {
+    rawSource: string;
+    canonicalJson: string;
+    schemaVersion?: number;
+    summary?: string | null;
+    createdBy: string;
+    rolledBackFrom?: number | null;
+    expectedEtag?: string | null;
+    nowIso?: string;
+  }): MeshPolicyRevisionRecord {
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    return this.transaction(() => {
+      if (input.expectedEtag !== undefined && input.expectedEtag !== null) {
+        const active = this.getActivePolicyRevision();
+        const activeEtag = active?.etag ?? null;
+        if (activeEtag !== input.expectedEtag) {
+          throw new CoreError(
+            'CONFLICT',
+            'policy_etag_mismatch',
+            `Policy ETag mismatch: expected "${input.expectedEtag}", active is "${activeEtag ?? 'none'}"`,
+            409,
+          );
+        }
+      }
+
+      const maxRow = this.db
+        .prepare('SELECT COALESCE(MAX(revision), 0) AS max_rev FROM mesh_policy_revisions')
+        .get() as unknown as { max_rev?: number } | undefined;
+      const nextRev = Number(maxRow?.max_rev ?? 0) + 1;
+      const etag = computePolicyEtag(nextRev, input.canonicalJson);
+
+      const ins = this.db
+        .prepare(`
+          INSERT INTO mesh_policy_revisions (
+            etag, schema_version, raw_source, canonical_json, summary, created_by, created_at, rolled_back_from
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          etag,
+          input.schemaVersion ?? 1,
+          input.rawSource,
+          input.canonicalJson,
+          input.summary ?? null,
+          input.createdBy,
+          nowIso,
+          input.rolledBackFrom ?? null,
+        );
+      const createdRev = Number(ins.lastInsertRowid);
+      this.setSetting(MESH_POLICY_ACTIVE_REVISION_KEY, createdRev);
+
+      const created = this.getPolicyRevision(createdRev);
+      if (!created) throw new Error('Failed to load newly committed policy revision');
+      return created;
+    });
+  }
+
+  public loadActiveCompiledPolicy():
+    | { ok: true; revision: MeshPolicyRevisionRecord; policy: MeshPolicyDocument }
+    | { ok: false; revision: MeshPolicyRevisionRecord | null; error: string } {
+    const active = this.getActivePolicyRevision();
+    if (!active) {
+      return { ok: false, revision: null, error: 'No active mesh policy revision found in database' };
+    }
+    try {
+      const validated = parseAndValidatePolicySource(active.canonical_json);
+      return { ok: true, revision: active, policy: validated.canonical };
+    } catch (err) {
+      return {
+        ok: false,
+        revision: active,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  public findLastKnownGoodPolicyRevision(excludeRevision?: number): MeshPolicyRevisionRecord | null {
+    const rows = this.listPolicyRevisions(100);
+    for (const row of rows) {
+      if (excludeRevision !== undefined && row.revision === excludeRevision) continue;
+      try {
+        parseAndValidatePolicySource(row.canonical_json);
+        return row;
+      } catch {
+        continue;
+      }
+    }
+    return null;
   }
 }

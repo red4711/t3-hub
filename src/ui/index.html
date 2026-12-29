@@ -351,6 +351,8 @@
           </div>
 
           <div id="mesh-telemetry-strip" class="telemetry-strip"></div>
+          <div id="mesh-policy-corrupt-banner" class="card policy-corrupt-banner hidden" role="alert"></div>
+          <div id="mesh-policy-summary-bar" class="card policy-summary-bar" aria-label="Active meshing policy summary"></div>
 
           <div id="mesh-topology-card" class="card mesh-topology-card">
             <div class="mesh-view-toolbar">
@@ -390,6 +392,117 @@
             </div>
 
             <div id="mesh-matrix-wrap" class="table-wrap hidden"></div>
+          </div>
+
+          <div class="card" id="mesh-policy-cockpit-card">
+            <div class="card-header-row">
+              <div>
+                <h3>Meshing Policy Cockpit (HuJSON)</h3>
+                <p class="hint">Versioned two-axis policy compiler (environments ↔ environments &amp; devices → environments) with presets, flat selectors, dry-run preview, and rollback.</p>
+              </div>
+              <div class="actions">
+                <button type="button" id="btn-policy-history" class="btn btn-secondary btn-sm">History &amp; Rollback</button>
+                <button type="button" id="btn-policy-reload" class="btn btn-ghost btn-sm">Reload Active</button>
+              </div>
+            </div>
+
+            <div class="policy-cockpit-grid">
+              <div class="policy-builder-pane" aria-label="Preset picker and selector builder">
+                <div class="policy-section-head">
+                  <h4>Defaults &amp; Preset Picker</h4>
+                </div>
+                <div class="form-grid policy-defaults-grid">
+                  <label>
+                    <span>Default Environment Preset</span>
+                    <select id="policy-default-env-preset" aria-label="Default environment preset">
+                      <option value="tier-default">tier-default (trust-tier matrix)</option>
+                      <option value="grants-only">grants-only (explicit grants only)</option>
+                      <option value="hub-and-spoke">hub-and-spoke (core peers only)</option>
+                      <option value="same-tag">same-tag (shared tag peers)</option>
+                      <option value="trusted-only">trusted-only (core + workstation)</option>
+                      <option value="inbound-only">inbound-only (no outbound, no clients)</option>
+                      <option value="isolated">isolated (zero edges, no clients)</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>Default Client Fan-Out</span>
+                    <select id="policy-default-fanout" aria-label="Default client device fan-out mode">
+                      <option value="continuous">continuous</option>
+                      <option value="snapshot">snapshot</option>
+                      <option value="manual">manual</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="actions">
+                  <button type="button" id="btn-policy-apply-defaults" class="btn btn-secondary btn-sm">Sync Defaults to Editor</button>
+                </div>
+
+                <div class="policy-section-head">
+                  <h4>Flat Selector Rule Builder</h4>
+                </div>
+                <div id="policy-selector-builder" class="policy-selector-builder">
+                  <div class="form-grid">
+                    <label>
+                      <span>Rule Kind</span>
+                      <select id="policy-builder-kind" aria-label="Selector rule kind">
+                        <option value="grant">Global Grant (from → to)</option>
+                        <option value="deny">Global Deny (from → to)</option>
+                      </select>
+                    </label>
+                    <label id="policy-builder-access-wrap">
+                      <span>Access Level</span>
+                      <select id="policy-builder-access" aria-label="Grant access level">
+                        <option value="tier-default">tier-default</option>
+                        <option value="read-only">read-only</option>
+                        <option value="approval-required">approval-required</option>
+                        <option value="auto-accept-edits">auto-accept-edits</option>
+                        <option value="auto">auto</option>
+                        <option value="full-access">full-access</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="policy-builder-group">
+                    <span class="kv-key">From Selector (match ANY)</span>
+                    <div id="policy-builder-from-chips" class="policy-chip-row" role="group" aria-label="From selector atoms"></div>
+                  </div>
+                  <div class="policy-builder-group">
+                    <span class="kv-key">To Selector (match ANY)</span>
+                    <div id="policy-builder-to-chips" class="policy-chip-row" role="group" aria-label="To selector atoms"></div>
+                  </div>
+                  <div class="policy-builder-group">
+                    <span class="kv-key">Exclude Atoms (optional)</span>
+                    <div id="policy-builder-exclude-chips" class="policy-chip-row" role="group" aria-label="Exclude selector atoms"></div>
+                  </div>
+                  <div class="policy-builder-footer">
+                    <label class="checkbox-item" id="policy-builder-bidir-wrap">
+                      <input type="checkbox" id="policy-builder-bidir">
+                      <span>Bidirectional grant</span>
+                    </label>
+                    <button type="button" id="btn-policy-builder-insert" class="btn btn-secondary btn-sm">Insert Rule into Policy</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="policy-editor-pane">
+                <div class="policy-section-head">
+                  <label for="mesh-policy-editor"><strong>Editable HuJSON Policy Document</strong></label>
+                  <span id="mesh-policy-etag-badge" class="badge badge-muted mono">ETag: —</span>
+                </div>
+                <textarea id="mesh-policy-editor" class="policy-editor-textarea mono" spellcheck="false" rows="18" aria-label="HuJSON policy document editor"></textarea>
+                <div id="mesh-policy-errors" class="policy-errors-banner hidden" role="alert"></div>
+                <div class="policy-apply-bar">
+                  <input type="text" id="mesh-policy-summary-input" class="policy-summary-input" placeholder="Commit summary (e.g. isolate sandbox hosts)" maxlength="280" aria-label="Policy revision summary">
+                  <label class="checkbox-item">
+                    <input type="checkbox" id="mesh-policy-approve-upgrades">
+                    <span>Approve upgrades</span>
+                  </label>
+                  <button type="button" id="btn-policy-preview" class="btn btn-secondary">Preview Diff</button>
+                  <button type="button" id="btn-policy-apply" class="btn btn-primary">Apply Policy</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="mesh-policy-preview-wrap" class="policy-preview-wrap hidden" aria-live="polite"></div>
           </div>
 
           <div class="card" id="mesh-tier-matrix-card">
@@ -448,8 +561,11 @@
                 <span>Host Scope Preset</span>
                 <select name="policyPreset" id="onboard-policy-preset">
                   <option value="all-enrolled">All Enrolled Core &amp; Workstations</option>
+                  <option value="trusted-only">Trusted Only (Core &amp; Workstations)</option>
                   <option value="core-only">Core Hosts Only</option>
                   <option value="manual">Manual Host Selection</option>
+                  <option value="custom">Custom Selector (Policy)</option>
+                  <option value="isolated">Isolated (Zero Hosts)</option>
                 </select>
               </label>
               <label>
