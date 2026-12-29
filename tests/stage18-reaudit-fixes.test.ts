@@ -39,6 +39,7 @@ const OWNER_ACTOR: Actor = {
   kind: 'passkey',
   id: 'passkey:owner@example.com',
   authenticated: true,
+  isElevated: true,
 };
 
 const AGENT_ORCH: Actor = {

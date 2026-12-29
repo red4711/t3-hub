@@ -145,7 +145,11 @@ export class HubCore {
     this.config = deps.config;
     this.ownsDb = !deps.db;
     this.nowFn = deps.nowFn ?? (() => Date.now());
-    this.db = deps.db ?? new HubDatabase(deps.config.dbPath, deps.config.masterKey);
+    this.db =
+      deps.db ??
+      new HubDatabase(deps.config.dbPath, deps.config.masterKey, {
+        maxAuthRateLimitBuckets: deps.config.maxAuthRateLimitBuckets,
+      });
     this.audit =
       deps.audit ??
       new AuditLogger(this.db, {
@@ -758,7 +762,7 @@ export class HubCore {
       descriptor: this.getRequiredDescriptor('env.reconcile'),
       handler: async (actor, input) => {
         const resolved = this.resolveEnvironment(String(input['id']));
-        return this.meshRoutes.handleReconcile(actor.id, input, resolved?.id ?? String(input['id']));
+        return this.meshRoutes.handleReconcile(actor, input, resolved?.id ?? String(input['id']));
       },
       dryRunHandler: (_actor, input) => {
         const existing = this.resolveEnvironment(String(input['id']));
@@ -874,7 +878,7 @@ export class HubCore {
 
     this.registry.register({
       descriptor: this.getRequiredDescriptor('mesh.reconcile'),
-      handler: (actor, input) => this.meshRoutes.handleReconcile(actor.id, input),
+      handler: (actor, input) => this.meshRoutes.handleReconcile(actor, input),
       dryRunHandler: () => ({
         dryRun: true,
         operationId: 'mesh.reconcile',
@@ -2407,6 +2411,9 @@ export class HubCore {
         : undefined;
 
     const actorLabel = actor.label ?? actor.id;
+    const canApproveRoute =
+      actor.kind === 'local-admin' ||
+      (actor.kind === 'passkey' && actor.authenticated !== false && actor.isElevated === true);
     let approvalStatus: EndpointApprovalStatus;
     let approvedBy: string | null;
 
@@ -2420,9 +2427,13 @@ export class HubCore {
       priority = Math.max(requestedOrDefault, minAgentPriority);
       approvalStatus = 'pending';
       approvedBy = null;
-    } else {
+    } else if (canApproveRoute) {
       approvalStatus = 'approved';
       approvedBy = actorLabel;
+    } else {
+      // Defense in depth: un-elevated passkey sessions cannot directly insert approved routes
+      approvalStatus = 'pending';
+      approvedBy = null;
     }
 
     return {
@@ -2453,11 +2464,11 @@ export class HubCore {
       addedBy,
     } = await this.planAddEndpoint(actor, envIdOrLabel, body);
 
-    // H-01: For owner-added mesh/all routes on online hosts, verify authenticated DPoP identity
-    // (never probe human-only routes or offline hosts!).
+    // H-01: For approved mesh/all routes on online hosts, verify authenticated DPoP identity
+    // (never probe human-only routes, pending routes, or offline hosts!).
     let lastAuthVerifiedAt: string | null = null;
     if (
-      actor.kind !== 'agent-token' &&
+      approvalStatus === 'approved' &&
       existing.online === 1 &&
       (purpose === 'mesh' || purpose === 'all')
     ) {

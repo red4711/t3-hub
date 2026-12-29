@@ -579,7 +579,7 @@ describe('Stage 15: First-Class Multi-Route Support (Layer 1 Core + Reconciler +
       db1.close();
 
       const core = new HubCore({ config, dnsLookup });
-      const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true };
+      const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true, isElevated: true };
 
       try {
         // Add 3 extra routes in non-sorted priority order (`all`, `mesh`, `human`)
@@ -714,7 +714,7 @@ describe('Stage 15: First-Class Multi-Route Support (Layer 1 Core + Reconciler +
     });
 
     const core = new HubCore({ config, t3Client: fleet, dnsLookup });
-    const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true };
+    const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true, isElevated: true };
     const agentProbeActor = {
       kind: 'agent-token' as const,
       id: 'token:bot',
@@ -916,7 +916,7 @@ describe('Stage 15: First-Class Multi-Route Support (Layer 1 Core + Reconciler +
       },
     });
     const core = new HubCore({ config, t3Client: fleet, dnsLookup, whois: whoisPromote });
-    const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true };
+    const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true, isElevated: true };
     const agentWrite = {
       kind: 'agent-token' as const,
       id: 'token:orch',
@@ -1135,7 +1135,7 @@ describe('Stage 15: First-Class Multi-Route Support (Layer 1 Core + Reconciler +
     });
 
     const core = new HubCore({ config, t3Client: fleet, dnsLookup });
-    const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true };
+    const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true, isElevated: true };
 
     try {
       // Source only has `internet` egress; target has tailnet control + mesh1 (prio 20) + mesh2 (prio 30) + relay `all` (prio 40) + human-only relay (prio 5)
@@ -1254,7 +1254,7 @@ describe('Stage 15: First-Class Multi-Route Support (Layer 1 Core + Reconciler +
     });
 
     const core = new HubCore({ config, t3Client: fleet, dnsLookup });
-    const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true };
+    const owner = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true, isElevated: true };
 
     try {
       const env = await seedEnv(core, deskHost, {

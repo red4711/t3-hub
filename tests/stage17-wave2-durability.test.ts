@@ -44,7 +44,7 @@ import { generateDpopKeyPair } from '../src/t3/dpop.ts';
 import { makeMockWhoIs, makeTempDir, makeTestConfig } from './helpers.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const OWNER_ACTOR: Actor = { kind: 'passkey', id: 'owner@example.com', authenticated: true };
+const OWNER_ACTOR: Actor = { kind: 'passkey', id: 'owner@example.com', authenticated: true, isElevated: true };
 
 interface SimHost {
   url: string;

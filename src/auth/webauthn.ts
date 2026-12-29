@@ -254,7 +254,8 @@ export class WebAuthnService {
   private readonly csrfKey: Buffer;
   private readonly nowFn: () => number;
   private readonly audit?: AuditLogger;
-  private readonly unauthChallengesByIp = new Map<string, string[]>();
+  private readonly unauthChallengesByIp = new Map<string, Array<{ id: string; expiresAtMs: number }>>();
+  private unauthChallengeTrackCounter = 0;
 
   public readonly absoluteTtlSeconds: number;
   public readonly idleTtlSeconds: number;
@@ -311,23 +312,35 @@ export class WebAuthnService {
 
   private trackPerIpUnauthChallenge(peerIp: string | undefined, challengeId: string): void {
     if (!peerIp) return;
+    const nowMs = this.nowFn();
     const ipKey = this.canonicalIpKey(peerIp);
-    let ids = this.unauthChallengesByIp.get(ipKey);
-    if (!ids) {
-      ids = [];
-      this.unauthChallengesByIp.set(ipKey, ids);
-    }
-    ids.push(challengeId);
-    while (ids.length > MAX_PENDING_UNAUTH_CHALLENGES_PER_IP) {
-      const oldest = ids.shift();
+    const existing = this.unauthChallengesByIp.get(ipKey);
+    const activeEntries = existing ? existing.filter((e) => e.expiresAtMs > nowMs) : [];
+    activeEntries.push({ id: challengeId, expiresAtMs: nowMs + CHALLENGE_TTL_MS });
+    while (activeEntries.length > MAX_PENDING_UNAUTH_CHALLENGES_PER_IP) {
+      const oldest = activeEntries.shift();
       if (oldest) {
-        this.db.deleteWebAuthnChallengeById(oldest);
+        this.db.deleteWebAuthnChallengeById(oldest.id);
       }
     }
-    // Bound map memory if many distinct attacker IPs probe
-    if (this.unauthChallengesByIp.size > 2000) {
-      const firstKey = this.unauthChallengesByIp.keys().next().value;
-      if (firstKey !== undefined) {
+    // Refresh LRU order
+    this.unauthChallengesByIp.delete(ipKey);
+    this.unauthChallengesByIp.set(ipKey, activeEntries);
+
+    this.unauthChallengeTrackCounter += 1;
+    if (this.unauthChallengeTrackCounter >= 200 || this.unauthChallengesByIp.size > 2000) {
+      this.unauthChallengeTrackCounter = 0;
+      for (const [k, entries] of this.unauthChallengesByIp) {
+        const live = entries.filter((e) => e.expiresAtMs > nowMs);
+        if (live.length === 0) {
+          this.unauthChallengesByIp.delete(k);
+        } else if (live.length !== entries.length) {
+          this.unauthChallengesByIp.set(k, live);
+        }
+      }
+      while (this.unauthChallengesByIp.size > 2000) {
+        const firstKey = this.unauthChallengesByIp.keys().next().value;
+        if (firstKey === undefined) break;
         this.unauthChallengesByIp.delete(firstKey);
       }
     }
@@ -335,6 +348,7 @@ export class WebAuthnService {
 
   public close(): void {
     this.csrfKey.fill(0);
+    this.unauthChallengesByIp.clear();
   }
 
   public hasRegisteredPasskeys(): boolean {

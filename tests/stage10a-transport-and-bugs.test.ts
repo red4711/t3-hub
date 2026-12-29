@@ -758,7 +758,7 @@ describe('Stage 10A: Option B HTTPS-only Transport Profiles, Asymmetric Mesh, & 
     };
 
     const core = new HubCore({ config, t3Client: fleet, dnsLookup });
-    const ownerActor = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true };
+    const ownerActor = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true, isElevated: true };
 
     try {
       const envHomelab = await seedEnv(core, homelab, {
@@ -861,7 +861,7 @@ describe('Stage 10A: Option B HTTPS-only Transport Profiles, Asymmetric Mesh, & 
       id: 'token:hermes@host1',
       scopes: ['read', 'env:write'] as const,
     };
-    const passkeyActor = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true };
+    const passkeyActor = { kind: 'passkey' as const, id: 'owner@example.com', authenticated: true, isElevated: true };
     const localAdminActor = { kind: 'local-admin' as const, id: 'local-admin@lxc' };
 
     try {

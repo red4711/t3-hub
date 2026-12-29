@@ -559,10 +559,11 @@ export class MeshRoutes {
   }
 
   public async handleReconcile(
-    actor: string,
+    rawActor: Actor | string,
     body: Record<string, unknown>,
     envId?: string,
   ) {
+    const actor = normalizeActor(rawActor);
     if (envId && !this.db.getEnvironmentById(envId)) {
       throw new RedactedError('env_not_found', 'Environment not found', 404);
     }
@@ -579,11 +580,29 @@ export class MeshRoutes {
           )
       : undefined;
 
+    // Force-relink overrides DRIFT_UPGRADE_WAIT (actively elevating peer access) and rotates
+    // peer-link sessions, so require fresh passkey step-up for human sessions when force flags are used.
+    const hasForceFlags = forceRelink || Boolean(forceEdges && forceEdges.length > 0);
+    if (
+      hasForceFlags &&
+      actor.kind === 'passkey' &&
+      actor.authenticated !== false &&
+      actor.isElevated === false &&
+      body['dryRun'] !== true
+    ) {
+      throw new CoreError(
+        'FORBIDDEN',
+        'step_up_required',
+        'Force re-linking mesh edges requires fresh passkey verification (step-up)',
+        403,
+      );
+    }
+
     const result = await this.reconciler.reconcileNow({
       envId,
       forceRelink,
       forceEdges,
-      actor,
+      actor: actor.id,
     });
 
     return { result };
