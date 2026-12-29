@@ -285,8 +285,8 @@
         <section id="panel-mesh" class="panel" role="tabpanel" aria-labelledby="tab-mesh">
           <div class="panel-header">
             <div class="panel-title-block">
-              <h2>Directed Mesh Matrix</h2>
-              <p class="panel-subtitle">Rows are source environments; columns are target environments. Click any cell to inspect or override.</p>
+              <h2>Directed Mesh Topology</h2>
+              <p class="panel-subtitle">Interactive directed peer-link graph and N × N matrix. Click any edge or host to inspect or override.</p>
             </div>
             <div class="actions">
               <button type="button" id="btn-mesh-reconcile" class="btn btn-primary">Reconcile Now</button>
@@ -297,7 +297,40 @@
 
           <div id="mesh-telemetry-strip" class="telemetry-strip"></div>
 
-          <div id="mesh-matrix-wrap" class="card table-wrap"></div>
+          <div id="mesh-topology-card" class="card mesh-topology-card">
+            <div class="mesh-view-toolbar">
+              <div class="mesh-view-switcher" role="group" aria-label="Mesh view mode">
+                <button type="button" id="btn-mesh-view-graph" class="mesh-seg-btn active" aria-pressed="true">Graph</button>
+                <button type="button" id="btn-mesh-view-matrix" class="mesh-seg-btn" aria-pressed="false">Matrix</button>
+              </div>
+              <div id="mesh-graph-controls" class="mesh-graph-controls">
+                <input type="search" id="mesh-graph-search" class="filter-input mesh-graph-search" placeholder="Find host…" aria-label="Filter mesh graph hosts">
+                <select id="mesh-graph-status-filter" aria-label="Filter mesh edges by status">
+                  <option value="all">Edges: All</option>
+                  <option value="issues">Edges: Issues</option>
+                  <option value="converged">Edges: Converged</option>
+                </select>
+                <label class="checkbox-item mesh-unreachable-toggle">
+                  <input type="checkbox" id="mesh-graph-show-unreachable" checked>
+                  <span>Unreachable</span>
+                </label>
+                <div class="mesh-zoom-group" role="group" aria-label="Graph zoom controls">
+                  <button type="button" id="btn-mesh-zoom-out" class="btn btn-ghost btn-sm" aria-label="Zoom out">−</button>
+                  <span id="mesh-graph-zoom-label" class="mesh-zoom-label mono">100%</span>
+                  <button type="button" id="btn-mesh-zoom-in" class="btn btn-ghost btn-sm" aria-label="Zoom in">+</button>
+                  <button type="button" id="btn-mesh-zoom-fit" class="btn btn-ghost btn-sm">Fit</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="mesh-graph-wrap" class="mesh-graph-wrap">
+              <div id="mesh-graph-hud" class="mesh-graph-hud" aria-live="polite">Loading mesh topology…</div>
+              <div id="mesh-graph-canvas-wrap" class="mesh-graph-canvas-wrap"></div>
+              <div id="mesh-graph-legend" class="mesh-graph-legend" aria-label="Mesh graph legend"></div>
+            </div>
+
+            <div id="mesh-matrix-wrap" class="table-wrap hidden"></div>
+          </div>
 
           <div class="card" id="mesh-tier-matrix-card">
             <div class="card-header-row">

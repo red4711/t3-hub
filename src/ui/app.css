@@ -1183,6 +1183,552 @@ input::placeholder {
   font-size: 0.78rem;
 }
 
+/* ---- Directed Mesh Graph View ---- */
+.mesh-topology-card {
+  padding: 0.9rem 1rem 1rem;
+}
+
+.mesh-view-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  margin-bottom: 0.75rem;
+}
+
+.mesh-view-switcher {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(74px, auto));
+  gap: 2px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+}
+
+.mesh-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--sans);
+  font-size: 0.79rem;
+  font-weight: 600;
+  padding: 0.34rem 0.75rem;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.mesh-seg-btn:hover {
+  color: var(--text);
+}
+
+.mesh-seg-btn.active {
+  background: var(--accent-soft);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.mesh-graph-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1 1 360px;
+  justify-content: flex-end;
+}
+
+.mesh-graph-search {
+  flex: 1 1 160px;
+  max-width: 240px;
+  min-width: 130px;
+  padding: 0.34rem 0.6rem;
+  font-size: 0.82rem;
+}
+
+.mesh-graph-controls select {
+  padding: 0.34rem 0.55rem;
+  font-size: 0.81rem;
+}
+
+.mesh-unreachable-toggle {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.mesh-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+}
+
+.mesh-zoom-group .btn {
+  border-color: transparent;
+  padding: 0.22rem 0.5rem;
+  font-size: 0.78rem;
+}
+
+.mesh-zoom-label {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  min-width: 3.1rem;
+  text-align: center;
+}
+
+.mesh-graph-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.mesh-graph-hud {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.35rem;
+  padding: 0.48rem 0.75rem;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  min-height: 2.1rem;
+}
+
+.mesh-graph-hud strong {
+  color: var(--text);
+}
+
+.mesh-graph-canvas-wrap {
+  position: relative;
+  width: 100%;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.mesh-graph-svg {
+  display: block;
+  width: 100%;
+  height: clamp(320px, 52vh, 620px);
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+}
+
+.mesh-graph-svg.is-panning {
+  cursor: grabbing;
+}
+
+.mesh-graph-svg:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Arrowhead fills */
+.mg-arrow-converged { fill: var(--ok); }
+.mg-arrow-pending { fill: var(--warn); }
+.mg-arrow-drift { fill: var(--warn); }
+.mg-arrow-quarantined { fill: var(--danger); }
+.mg-arrow-failed { fill: var(--danger); }
+.mg-arrow-unreachable { fill: var(--zone); }
+
+/* Graph edges */
+.mg-edge {
+  cursor: pointer;
+  transition: opacity 0.14s ease;
+}
+
+.mg-edge:focus-visible {
+  outline: none;
+}
+
+.mg-edge:focus-visible .mg-edge-line,
+.mg-edge.is-active .mg-edge-line {
+  stroke-width: 3.3;
+}
+
+.mg-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 18;
+  pointer-events: stroke;
+}
+
+.mg-edge-line {
+  fill: none;
+  stroke-width: 2.15;
+  stroke-linecap: round;
+  transition: stroke-width 0.12s ease, opacity 0.14s ease;
+}
+
+.mg-cat-converged .mg-edge-line {
+  stroke: var(--ok);
+}
+
+.mg-cat-pending .mg-edge-line {
+  stroke: var(--warn);
+  stroke-dasharray: 6 4;
+}
+
+.mg-cat-drift .mg-edge-line {
+  stroke: var(--warn);
+  stroke-dasharray: 9 3 2.5 3;
+}
+
+.mg-cat-quarantined .mg-edge-line {
+  stroke: var(--danger);
+  stroke-dasharray: 2.2 4;
+}
+
+.mg-cat-failed .mg-edge-line {
+  stroke: var(--danger);
+  stroke-width: 2.7;
+  stroke-dasharray: 7 3.5;
+}
+
+.mg-cat-unreachable .mg-edge-line {
+  stroke: var(--zone);
+  stroke-width: 1.7;
+  stroke-dasharray: 1.6 3.6;
+  opacity: 0.85;
+}
+
+.mg-edge-label {
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+
+.mg-edge-label-bg {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.mg-cat-failed .mg-edge-label-bg,
+.mg-cat-quarantined .mg-edge-label-bg {
+  stroke: var(--danger-border);
+}
+
+.mg-cat-pending .mg-edge-label-bg,
+.mg-cat-drift .mg-edge-label-bg {
+  stroke: var(--warn-border);
+}
+
+.mg-cat-converged .mg-edge-label-bg {
+  stroke: var(--ok-border);
+}
+
+.mg-edge-label-text {
+  fill: var(--text);
+  font-family: var(--mono);
+  font-size: 9.8px;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+.mg-edge-override-dot {
+  fill: var(--info);
+}
+
+.mg-compact-labels .mg-edge-label {
+  opacity: 0;
+}
+
+.mg-compact-labels .mg-edge.is-active .mg-edge-label,
+.mg-compact-labels .mg-edge:hover .mg-edge-label,
+.mg-compact-labels .mg-edge:focus .mg-edge-label {
+  opacity: 1;
+}
+
+/* Graph nodes */
+.mg-node {
+  cursor: pointer;
+  transition: opacity 0.14s ease;
+}
+
+.mg-node:focus-visible {
+  outline: none;
+}
+
+.mg-node-bg {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.35;
+  transition: stroke 0.12s ease, stroke-width 0.12s ease, fill 0.12s ease;
+}
+
+.mg-node:hover .mg-node-bg,
+.mg-node.is-active .mg-node-bg {
+  fill: var(--surface-elevated);
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.mg-node:focus-visible .mg-node-bg {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.mg-node-accent {
+  fill: var(--zone);
+}
+
+.mg-tier-core .mg-node-accent { fill: var(--accent); }
+.mg-tier-workstation .mg-node-accent { fill: var(--info); }
+.mg-tier-worker .mg-node-accent { fill: var(--ok); }
+.mg-tier-sandbox .mg-node-accent { fill: var(--zone); }
+
+.mg-health-quarantined .mg-node-bg {
+  stroke: var(--danger);
+}
+
+.mg-mesh-disabled .mg-node-bg {
+  stroke-dasharray: 5 3;
+}
+
+.mg-health-offline .mg-node-label {
+  fill: var(--text-secondary);
+}
+
+.mg-node-dot {
+  fill: var(--ok);
+}
+
+.mg-health-offline .mg-node-dot {
+  fill: var(--surface);
+  stroke: var(--muted);
+  stroke-width: 1.8;
+}
+
+.mg-health-quarantined .mg-node-dot {
+  fill: var(--danger);
+}
+
+.mg-node-label {
+  fill: var(--text);
+  font-family: var(--sans);
+  font-size: 11.8px;
+  font-weight: 650;
+  dominant-baseline: central;
+}
+
+.mg-node-size-md .mg-node-label {
+  font-size: 11px;
+}
+
+.mg-node-size-sm .mg-node-label {
+  font-size: 10.2px;
+}
+
+.mg-node-tier-chip {
+  fill: var(--surface-elevated);
+  stroke: var(--border);
+  stroke-width: 0.9;
+}
+
+.mg-node-tier-text {
+  fill: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 8.6px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  dominant-baseline: central;
+}
+
+.mg-node-meta {
+  fill: var(--muted);
+  font-family: var(--mono);
+  font-size: 8.8px;
+  dominant-baseline: central;
+}
+
+.mg-health-quarantined .mg-node-meta {
+  fill: var(--danger-text);
+}
+
+/* Focus / search dimming */
+.mg-has-focus .mg-node:not(.is-active):not(.is-adjacent),
+.mg-has-focus .mg-edge:not(.is-active):not(.is-adjacent) {
+  opacity: 0.2;
+}
+
+.mg-has-search .mg-node.is-search-dim,
+.mg-has-search .mg-edge.is-search-dim {
+  opacity: 0.18;
+}
+
+.mg-has-search .mg-node.is-search-match .mg-node-bg {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+/* Graph Legend */
+.mesh-graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 1.05rem;
+  padding: 0.5rem 0.7rem;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.mg-legend-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.75rem;
+}
+
+.mg-legend-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+}
+
+.mg-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.34rem;
+  white-space: nowrap;
+}
+
+.mg-legend-swatch {
+  display: block;
+  flex-shrink: 0;
+}
+
+.mg-legend-line {
+  fill: none;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+}
+
+.mg-legend-line-converged { stroke: var(--ok); }
+.mg-legend-line-pending { stroke: var(--warn); stroke-dasharray: 5 3; }
+.mg-legend-line-drift { stroke: var(--warn); stroke-dasharray: 7 2.5 2 2.5; }
+.mg-legend-line-quarantined { stroke: var(--danger); stroke-dasharray: 2 3.2; }
+.mg-legend-line-failed { stroke: var(--danger); stroke-width: 2.5; stroke-dasharray: 5 2.5; }
+.mg-legend-line-unreachable { stroke: var(--zone); stroke-width: 1.7; stroke-dasharray: 1.5 3; }
+
+.mg-legend-tier-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.mg-legend-tier-core { background: var(--accent); }
+.mg-legend-tier-workstation { background: var(--info); }
+.mg-legend-tier-worker { background: var(--ok); }
+.mg-legend-tier-sandbox { background: var(--zone); }
+
+/* Edge Pair & Node Drawer helpers */
+.edge-pair-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.65rem 0.85rem;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 0.9rem;
+}
+
+.edge-dir-card {
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.85rem 0.95rem;
+  margin-bottom: 0.9rem;
+}
+
+.edge-dir-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.65rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.edge-dir-card-head h4 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.edge-dir-card form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.edge-urls-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.mesh-node-conn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.mesh-node-conn-row {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  padding: 0.5rem 0.65rem;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 0.82rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mesh-node-conn-row:hover {
+  border-color: var(--accent-border);
+  background: var(--surface-elevated);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mg-node,
+  .mg-node-bg,
+  .mg-edge,
+  .mg-edge-line,
+  .mg-edge-label,
+  .mesh-seg-btn {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
 /* ---- Onboarding QR Cards ---- */
 .qr-grid {
   display: grid;
@@ -1876,5 +2422,23 @@ input::placeholder {
 
   .snapshot-grid {
     grid-template-columns: 1fr;
+  }
+
+  .mesh-view-toolbar {
+    align-items: stretch;
+  }
+
+  .mesh-graph-controls {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    min-width: 0;
+  }
+
+  .mesh-graph-search {
+    max-width: 100%;
+  }
+
+  .mesh-graph-svg {
+    height: clamp(280px, 46vh, 460px);
   }
 }

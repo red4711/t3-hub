@@ -26,6 +26,17 @@ function isOwnerActor(actor: Actor): boolean {
   return actor.kind === 'passkey' || actor.kind === 'local-admin';
 }
 
+function parseObservedUrls(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string' && item.length > 0);
+  } catch {
+    return [];
+  }
+}
+
 export interface PlannedEdgeOverride {
   actor: Actor;
   source: EnvironmentRecord;
@@ -86,6 +97,8 @@ export class MeshRoutes {
       state: string;
       targetSessionId: string | null;
       observedExpiresAt: string | null;
+      lastLinkedUrl: string | null;
+      observedUrls: string[];
       retryAfter: string | null;
       attemptCount: number;
       lastReconciledAt: string | null;
@@ -121,6 +134,8 @@ export class MeshRoutes {
               : 'PENDING'),
           targetSessionId: st?.target_session_id ?? null,
           observedExpiresAt: st?.observed_expires_at ?? null,
+          lastLinkedUrl: st?.last_linked_url ?? null,
+          observedUrls: parseObservedUrls(st?.observed_urls_json),
           retryAfter: st?.retry_after ?? null,
           attemptCount: st?.attempt_count ?? 0,
           lastReconciledAt: st?.last_reconciled_at ?? null,
