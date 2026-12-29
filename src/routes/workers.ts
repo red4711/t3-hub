@@ -689,7 +689,7 @@ export class WorkerRoutes {
       candidateToken.length > 0 &&
       timingSafeEqualStrings(candidateToken, expectedToken);
 
-    if (!env || !whoisOk || !tokenOk) {
+    if (!env || !whoisRes || !whoisOk || !tokenOk) {
       this.audit.record({
         actor: whoisRes?.nodeName || peerIp,
         action: 'worker.leave.denied',
