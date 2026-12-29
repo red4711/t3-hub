@@ -720,6 +720,7 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
         environmentIds: { type: 'array', items: { type: 'string' } },
         ttlSeconds: { type: 'integer', minimum: 60, maximum: 900 },
         overrideDenied: { type: 'boolean' },
+        overrideRevokedRoutes: { type: 'boolean' },
         dryRun: { type: 'boolean' },
       },
     },
@@ -1087,6 +1088,35 @@ export const OPERATION_CATALOG: readonly OperationDescriptor[] = [
       properties: {
         id: { type: 'string', minLength: 1 },
         envId: { type: 'string', minLength: 1 },
+        dryRun: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    id: 'device.route.revoke',
+    summary: 'Revoke a single paired route for a device on an environment',
+    description:
+      'Owner-only revocation of a single device route link, its route-scoped client session(s), and any unredeemed pairing links for that route without revoking other routes.',
+    scope: 'security:revoke',
+    ownerOnly: true,
+    stepUpRequired: true,
+    mutating: true,
+    destructive: true,
+    supportsDryRun: true,
+    http: {
+      method: 'POST',
+      path: '/hub/api/v1/devices/:id/links/:envId/routes/:endpointId/revoke',
+      successStatus: 200,
+      pathParams: ['id', 'envId', 'endpointId'],
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id', 'envId', 'endpointId'],
+      properties: {
+        id: { type: 'string', minLength: 1 },
+        envId: { type: 'string', minLength: 1 },
+        endpointId: { type: 'string', minLength: 1 },
         dryRun: { type: 'boolean' },
       },
     },

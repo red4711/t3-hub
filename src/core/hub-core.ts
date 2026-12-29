@@ -1255,6 +1255,45 @@ export class HubCore {
     });
 
     this.registry.register({
+      descriptor: this.getRequiredDescriptor('device.route.revoke'),
+      handler: (actor, input) =>
+        this.onboardRoutes.handleRevokeDeviceRoute(
+          actor,
+          String(input['id']),
+          String(input['envId']),
+          String(input['endpointId']),
+        ),
+      dryRunHandler: (actor, input) => {
+        const plan = this.onboardRoutes.planRevokeDeviceRoute(
+          actor,
+          String(input['id']),
+          String(input['envId']),
+          String(input['endpointId']),
+        );
+        return {
+          dryRun: true,
+          operationId: 'device.route.revoke',
+          valid: true,
+          target: `${plan.device.id}:${plan.env.id}:${plan.endpoint.id}`,
+          plan: {
+            summary: `Revoke route ${plan.endpoint.label || plan.endpoint.transport_class} (${plan.endpoint.url}) for ${plan.device.label} on ${plan.env.label}`,
+            changes: {
+              deviceId: plan.device.id,
+              envId: plan.env.id,
+              endpointId: plan.endpoint.id,
+              previousState: plan.existing?.state ?? 'UNPAIRED',
+              nextState: 'REVOKED',
+              sessionId: plan.existing?.session_id ?? null,
+            },
+            warnings: [
+              'Destructive operation: revokes route session(s) and blocks launchpad resurrection until owner overrides',
+            ],
+          },
+        };
+      },
+    });
+
+    this.registry.register({
       descriptor: this.getRequiredDescriptor('session.protected.list'),
       handler: (_actor, input) =>
         this.onboardRoutes.handleListProtectedSessions(

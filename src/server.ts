@@ -1306,6 +1306,16 @@ export class HubServer {
           if (method === 'POST' && actionSub === 'mint-host') {
             const body = await this.readJsonBody(req);
             const envId = typeof body['envId'] === 'string' ? body['envId'] : '';
+            const endpointId =
+              typeof body['endpointId'] === 'string' && body['endpointId'].trim()
+                ? body['endpointId'].trim()
+                : undefined;
+            const intent =
+              body['intent'] === 'pair' ||
+              body['intent'] === 'add-route' ||
+              body['intent'] === 're-pair'
+                ? body['intent']
+                : undefined;
             const payload = await this.onboardRoutes.handleMintOnboardSessionHost(
               sessionId,
               envId,
@@ -1314,6 +1324,8 @@ export class HubServer {
                 peerKey: peerIp,
                 callerStableId,
                 actorId: ownerActor,
+                endpointId,
+                intent,
               },
             );
             this.sendJson(res, 200, payload);
@@ -2330,6 +2342,25 @@ export class HubServer {
         await mergeBody({
           id: decodePathParam(devLinkApproveMatch[1]),
           envId: decodePathParam(devLinkApproveMatch[2]),
+        }),
+      );
+      return;
+    }
+
+    const devRouteRevokeMatch =
+      /^\/hub\/api\/v1\/devices\/([^/]+)\/links\/([^/]+)\/routes\/([^/]+)\/revoke$/.exec(pathname);
+    if (
+      method === 'POST' &&
+      devRouteRevokeMatch?.[1] &&
+      devRouteRevokeMatch[2] &&
+      devRouteRevokeMatch[3]
+    ) {
+      await runOp(
+        'device.route.revoke',
+        await mergeBody({
+          id: decodePathParam(devRouteRevokeMatch[1]),
+          envId: decodePathParam(devRouteRevokeMatch[2]),
+          endpointId: decodePathParam(devRouteRevokeMatch[3]),
         }),
       );
       return;

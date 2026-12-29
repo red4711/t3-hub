@@ -486,7 +486,183 @@ body {
 
 .host-card-linked {
   border-color: var(--ok-border);
+  background: var(--surface);
+}
+
+.host-card-warn {
+  border-color: var(--warn-border);
+}
+
+.host-card-skipped {
+  opacity: 0.78;
+}
+
+.skipped-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.probe-panel {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.probe-panel.probe-ok {
+  border-color: var(--ok-border);
   background: var(--ok-soft);
+}
+
+.probe-panel.probe-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.probe-panel.probe-info {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+}
+
+.probe-panel.probe-muted {
+  border-color: var(--border);
+  background: var(--surface-inset);
+}
+
+.probe-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.probe-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.probe-skip-btn {
+  flex-shrink: 0;
+}
+
+.probe-evidence-list {
+  margin: 2px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.probe-footnote {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.mode-pills {
+  margin-top: 2px;
+}
+
+.route-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.route-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.route-item-active {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1px var(--accent-border);
+}
+
+.route-item-paired {
+  border-color: var(--ok-border);
+}
+
+.route-item-revoked {
+  border-color: var(--danger-border);
+  opacity: 0.85;
+}
+
+.route-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.route-item-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.route-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.route-item-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.route-meta-line {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+
+.route-revoked-hint {
+  font-size: 11.5px;
+  color: var(--danger-text);
+}
+
+.route-item-action {
+  flex-shrink: 0;
+}
+
+.callout-add-route {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+}
+
+.callout-add-route .mobile-pair-callout-title {
+  color: var(--ok-text);
+}
+
+.minted-footer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .host-card-head {

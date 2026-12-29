@@ -368,6 +368,21 @@ export interface DeviceEnvLinkRecord {
   updated_at: string;
 }
 
+export type DeviceRouteLinkState = 'PENDING_SYNC' | 'LINKED' | 'REVOKED' | 'REMOVED';
+
+export interface DeviceRouteLinkRecord {
+  device_id: string;
+  env_id: string;
+  endpoint_id: string;
+  state: DeviceRouteLinkState;
+  session_id: string | null;
+  last_pairing_link_id: string | null;
+  linked_at: string | null;
+  last_seen_at: string | null;
+  revoked_at: string | null;
+  updated_at: string;
+}
+
 export interface OnboardSessionRecord {
   id: string;
   device_id: string;
@@ -386,6 +401,15 @@ export interface OnboardSessionRecord {
 export interface OnboardSessionHostRecord {
   session_id: string;
   env_id: string;
+  attempts: number;
+  last_pairing_link_id: string | null;
+  last_minted_at: string | null;
+}
+
+export interface OnboardSessionRouteRecord {
+  session_id: string;
+  env_id: string;
+  endpoint_id: string;
   attempts: number;
   last_pairing_link_id: string | null;
   last_minted_at: string | null;
@@ -454,6 +478,7 @@ export interface IssuedSessionRecord {
   kind: 'human' | 'peer-link';
   device_id: string | null;
   source_env_id: string | null;
+  endpoint_id: string | null;
   created_at: string;
   revoked_at: string | null;
 }
@@ -798,6 +823,26 @@ CREATE TABLE IF NOT EXISTS device_env_links (
 CREATE INDEX IF NOT EXISTS idx_device_env_links_env
   ON device_env_links(env_id, state);
 
+CREATE TABLE IF NOT EXISTS device_route_links (
+  device_id              TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  env_id                 TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  endpoint_id            TEXT NOT NULL REFERENCES environment_endpoints(id) ON DELETE CASCADE,
+  state                  TEXT NOT NULL CHECK (state IN ('PENDING_SYNC','LINKED','REVOKED','REMOVED')),
+  session_id             TEXT,
+  last_pairing_link_id   TEXT,
+  linked_at              TEXT,
+  last_seen_at           TEXT,
+  revoked_at             TEXT,
+  updated_at             TEXT NOT NULL,
+  PRIMARY KEY (device_id, env_id, endpoint_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_route_links_env
+  ON device_route_links(env_id, endpoint_id, state);
+
+CREATE INDEX IF NOT EXISTS idx_device_route_links_device
+  ON device_route_links(device_id, env_id);
+
 CREATE TABLE IF NOT EXISTS onboard_sessions (
   id                     TEXT PRIMARY KEY,
   device_id              TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -828,12 +873,23 @@ CREATE TABLE IF NOT EXISTS onboard_session_hosts (
   PRIMARY KEY (session_id, env_id)
 );
 
+CREATE TABLE IF NOT EXISTS onboard_session_routes (
+  session_id             TEXT NOT NULL REFERENCES onboard_sessions(id) ON DELETE CASCADE,
+  env_id                 TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  endpoint_id            TEXT NOT NULL REFERENCES environment_endpoints(id) ON DELETE CASCADE,
+  attempts               INTEGER NOT NULL DEFAULT 0,
+  last_pairing_link_id   TEXT,
+  last_minted_at         TEXT,
+  PRIMARY KEY (session_id, env_id, endpoint_id)
+);
+
 CREATE TABLE IF NOT EXISTS issued_sessions (
   env_id                 TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   session_id             TEXT NOT NULL,
   kind                   TEXT NOT NULL CHECK (kind IN ('human','peer-link')),
   device_id              TEXT REFERENCES devices(id) ON DELETE SET NULL,
   source_env_id          TEXT REFERENCES environments(id) ON DELETE SET NULL,
+  endpoint_id            TEXT,
   created_at             TEXT NOT NULL,
   revoked_at             TEXT,
   PRIMARY KEY (env_id, session_id)
@@ -1207,7 +1263,7 @@ export function toWorkerPoolDto(row: WorkerPoolRecord): WorkerPoolDto {
   };
 }
 
-export const CURRENT_SCHEMA_VERSION = 22;
+export const CURRENT_SCHEMA_VERSION = 23;
 export const DEFAULT_MAX_AUTH_RATE_LIMIT_BUCKETS = 5000;
 
 export class HubDatabase {
@@ -1737,6 +1793,23 @@ export class HubDatabase {
       this.db
         .prepare('INSERT OR IGNORE INTO settings_kv (key, value_json) VALUES (?, ?)')
         .run(RECONCILE_FROZEN_KEY, JSON.stringify(DEFAULT_RECONCILE_FROZEN));
+
+      // Schema v23 (Multi-Route Launchpad + Probe Evidence): additive endpoint_id on issued_sessions,
+      // device_route_links, and onboard_session_routes tables + indexes.
+      const issuedCols = this.db
+        .prepare('PRAGMA table_info(issued_sessions)')
+        .all() as unknown as Array<{ name: string }>;
+      if (!issuedCols.some((c) => c.name === 'endpoint_id')) {
+        this.db.exec('ALTER TABLE issued_sessions ADD COLUMN endpoint_id TEXT;');
+      }
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_device_route_links_env
+          ON device_route_links(env_id, endpoint_id, state);
+        CREATE INDEX IF NOT EXISTS idx_device_route_links_device
+          ON device_route_links(device_id, env_id);
+        CREATE INDEX IF NOT EXISTS idx_onboard_sessions_bound_stable
+          ON onboard_sessions(bound_stable_id);
+      `);
 
       // H-42: Track schema version cleanly via PRAGMA user_version after all idempotent migrations
       this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
@@ -3886,6 +3959,249 @@ export class HubDatabase {
     });
   }
 
+  // ---- Per-Route Device Links (Schema v23) ----
+
+  public upsertDeviceRouteLink(input: {
+    deviceId: string;
+    envId: string;
+    endpointId: string;
+    state: DeviceRouteLinkState;
+    sessionId?: string | null;
+    lastPairingLinkId?: string | null;
+    linkedAt?: string | null;
+    lastSeenAt?: string | null;
+    revokedAt?: string | null;
+    updatedAt?: string;
+  }): DeviceRouteLinkRecord {
+    const now = input.updatedAt ?? new Date().toISOString();
+    const hasSessionId = input.sessionId !== undefined ? 1 : 0;
+    const hasLastPairingLinkId = input.lastPairingLinkId !== undefined ? 1 : 0;
+    const hasLinkedAt = input.linkedAt !== undefined ? 1 : 0;
+    const hasLastSeenAt = input.lastSeenAt !== undefined ? 1 : 0;
+    const hasRevokedAt = input.revokedAt !== undefined ? 1 : 0;
+    this.db
+      .prepare(`
+        INSERT INTO device_route_links (
+          device_id, env_id, endpoint_id, state, session_id,
+          last_pairing_link_id, linked_at, last_seen_at, revoked_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, env_id, endpoint_id) DO UPDATE SET
+          state = excluded.state,
+          session_id = CASE WHEN ? = 1 THEN excluded.session_id ELSE device_route_links.session_id END,
+          last_pairing_link_id = CASE WHEN ? = 1 THEN excluded.last_pairing_link_id ELSE device_route_links.last_pairing_link_id END,
+          linked_at = CASE WHEN ? = 1 THEN excluded.linked_at ELSE device_route_links.linked_at END,
+          last_seen_at = CASE WHEN ? = 1 THEN excluded.last_seen_at ELSE device_route_links.last_seen_at END,
+          revoked_at = CASE WHEN ? = 1 THEN excluded.revoked_at ELSE device_route_links.revoked_at END,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        input.deviceId,
+        input.envId,
+        input.endpointId,
+        input.state,
+        input.sessionId ?? null,
+        input.lastPairingLinkId ?? null,
+        input.linkedAt ?? null,
+        input.lastSeenAt ?? null,
+        input.revokedAt ?? null,
+        now,
+        hasSessionId,
+        hasLastPairingLinkId,
+        hasLinkedAt,
+        hasLastSeenAt,
+        hasRevokedAt,
+      );
+    const row = this.getDeviceRouteLink(input.deviceId, input.envId, input.endpointId);
+    if (!row) throw new Error('Failed to load upserted device_route_links row');
+    return row;
+  }
+
+  public getDeviceRouteLink(
+    deviceId: string,
+    envId: string,
+    endpointId: string,
+  ): DeviceRouteLinkRecord | null {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM device_route_links WHERE device_id = ? AND env_id = ? AND endpoint_id = ?',
+      )
+      .get(deviceId, envId, endpointId) as unknown as DeviceRouteLinkRecord | undefined;
+    return row ?? null;
+  }
+
+  public listDeviceRouteLinks(
+    opts: {
+      deviceId?: string;
+      envId?: string;
+      endpointId?: string;
+      state?: DeviceRouteLinkState;
+    } = {},
+  ): DeviceRouteLinkRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (opts.deviceId) {
+      clauses.push('device_id = ?');
+      params.push(opts.deviceId);
+    }
+    if (opts.envId) {
+      clauses.push('env_id = ?');
+      params.push(opts.envId);
+    }
+    if (opts.endpointId) {
+      clauses.push('endpoint_id = ?');
+      params.push(opts.endpointId);
+    }
+    if (opts.state) {
+      clauses.push('state = ?');
+      params.push(opts.state);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    return this.db
+      .prepare(`SELECT * FROM device_route_links ${where} ORDER BY updated_at DESC`)
+      .all(...params) as unknown as DeviceRouteLinkRecord[];
+  }
+
+  public markDeviceRouteLinkRevoked(
+    deviceId: string,
+    envId: string,
+    endpointId: string,
+    updatedAt = new Date().toISOString(),
+  ): DeviceRouteLinkRecord {
+    return this.upsertDeviceRouteLink({
+      deviceId,
+      envId,
+      endpointId,
+      state: 'REVOKED',
+      sessionId: null,
+      revokedAt: updatedAt,
+      updatedAt,
+    });
+  }
+
+  public markDeviceRouteLinksRevoked(
+    deviceId: string,
+    updatedAt = new Date().toISOString(),
+  ): number {
+    const res = this.db
+      .prepare(
+        "UPDATE device_route_links SET state = 'REVOKED', session_id = NULL, revoked_at = ?, updated_at = ? WHERE device_id = ? AND state NOT IN ('REVOKED','REMOVED')",
+      )
+      .run(updatedAt, updatedAt, deviceId);
+    return Number(res.changes);
+  }
+
+  public markDeviceRouteLinksRevokedForEnv(
+    envId: string,
+    updatedAt = new Date().toISOString(),
+  ): number {
+    const res = this.db
+      .prepare(
+        "UPDATE device_route_links SET state = 'REVOKED', session_id = NULL, revoked_at = ?, updated_at = ? WHERE env_id = ? AND state NOT IN ('REVOKED','REMOVED')",
+      )
+      .run(updatedAt, updatedAt, envId);
+    return Number(res.changes);
+  }
+
+  public markAllDeviceRouteLinksRevoked(
+    updatedAt = new Date().toISOString(),
+    protectedDeviceEnvKeys?: ReadonlySet<string>,
+  ): number {
+    if (!protectedDeviceEnvKeys || protectedDeviceEnvKeys.size === 0) {
+      const res = this.db
+        .prepare(
+          "UPDATE device_route_links SET state = 'REVOKED', session_id = NULL, revoked_at = ?, updated_at = ? WHERE state NOT IN ('REVOKED','REMOVED')",
+        )
+        .run(updatedAt, updatedAt);
+      return Number(res.changes);
+    }
+    return this.transaction(() => {
+      const rows = this.listDeviceRouteLinks();
+      const stmt = this.db.prepare(
+        "UPDATE device_route_links SET state = 'REVOKED', session_id = NULL, revoked_at = ?, updated_at = ? WHERE device_id = ? AND env_id = ? AND endpoint_id = ?",
+      );
+      let count = 0;
+      for (const row of rows) {
+        if (row.state === 'REVOKED' || row.state === 'REMOVED') continue;
+        if (protectedDeviceEnvKeys.has(`${row.device_id}:${row.env_id}`)) continue;
+        const res = stmt.run(updatedAt, updatedAt, row.device_id, row.env_id, row.endpoint_id);
+        count += Number(res.changes);
+      }
+      return count;
+    });
+  }
+
+  public listOnboardSessionsByBoundStableId(stableId: string): OnboardSessionRecord[] {
+    return this.db
+      .prepare('SELECT * FROM onboard_sessions WHERE bound_stable_id = ? ORDER BY created_at DESC')
+      .all(stableId) as unknown as OnboardSessionRecord[];
+  }
+
+  public getOnboardSessionRoute(
+    sessionId: string,
+    envId: string,
+    endpointId: string,
+  ): OnboardSessionRouteRecord | null {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM onboard_session_routes WHERE session_id = ? AND env_id = ? AND endpoint_id = ?',
+      )
+      .get(sessionId, envId, endpointId) as unknown as OnboardSessionRouteRecord | undefined;
+    return row ?? null;
+  }
+
+  public listOnboardSessionRoutes(sessionId: string, envId?: string): OnboardSessionRouteRecord[] {
+    if (envId) {
+      return this.db
+        .prepare(
+          'SELECT * FROM onboard_session_routes WHERE session_id = ? AND env_id = ? ORDER BY endpoint_id ASC',
+        )
+        .all(sessionId, envId) as unknown as OnboardSessionRouteRecord[];
+    }
+    return this.db
+      .prepare(
+        'SELECT * FROM onboard_session_routes WHERE session_id = ? ORDER BY env_id ASC, endpoint_id ASC',
+      )
+      .all(sessionId) as unknown as OnboardSessionRouteRecord[];
+  }
+
+  public listOnboardSessionRoutesByEnv(envId: string): OnboardSessionRouteRecord[] {
+    return this.db
+      .prepare(
+        'SELECT * FROM onboard_session_routes WHERE env_id = ? ORDER BY session_id ASC, endpoint_id ASC',
+      )
+      .all(envId) as unknown as OnboardSessionRouteRecord[];
+  }
+
+  public deleteOnboardSessionRoutesForEnv(envId: string): number {
+    const res = this.db
+      .prepare('DELETE FROM onboard_session_routes WHERE env_id = ?')
+      .run(envId);
+    return Number(res.changes);
+  }
+
+  public recordOnboardSessionRouteMint(
+    sessionId: string,
+    envId: string,
+    endpointId: string,
+    pairingLinkId: string,
+    mintedAt = new Date().toISOString(),
+  ): OnboardSessionRouteRecord {
+    this.db
+      .prepare(`
+        INSERT INTO onboard_session_routes (
+          session_id, env_id, endpoint_id, attempts, last_pairing_link_id, last_minted_at
+        ) VALUES (?, ?, ?, 1, ?, ?)
+        ON CONFLICT(session_id, env_id, endpoint_id) DO UPDATE SET
+          attempts = onboard_session_routes.attempts + 1,
+          last_pairing_link_id = excluded.last_pairing_link_id,
+          last_minted_at = excluded.last_minted_at
+      `)
+      .run(sessionId, envId, endpointId, pairingLinkId, mintedAt);
+    const row = this.getOnboardSessionRoute(sessionId, envId, endpointId);
+    if (!row) throw new Error('Failed to load recorded onboard_session_routes row');
+    return row;
+  }
+
   // ---- Enroll-Once Onboard Sessions ----
 
   public insertOnboardSession(input: {
@@ -4182,16 +4498,18 @@ export class HubDatabase {
     kind: 'human' | 'peer-link';
     deviceId?: string | null;
     sourceEnvId?: string | null;
+    endpointId?: string | null;
   }): void {
     const now = new Date().toISOString();
     this.db
       .prepare(`
-        INSERT INTO issued_sessions (env_id, session_id, kind, device_id, source_env_id, created_at, revoked_at)
-        VALUES (?, ?, ?, ?, ?, ?, NULL)
+        INSERT INTO issued_sessions (env_id, session_id, kind, device_id, source_env_id, endpoint_id, created_at, revoked_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
         ON CONFLICT(env_id, session_id) DO UPDATE SET
           kind = excluded.kind,
           device_id = COALESCE(excluded.device_id, issued_sessions.device_id),
           source_env_id = COALESCE(excluded.source_env_id, issued_sessions.source_env_id),
+          endpoint_id = COALESCE(excluded.endpoint_id, issued_sessions.endpoint_id),
           revoked_at = NULL
       `)
       .run(
@@ -4200,6 +4518,7 @@ export class HubDatabase {
         input.kind,
         input.deviceId ?? null,
         input.sourceEnvId ?? null,
+        input.endpointId ?? null,
         now,
       );
   }
@@ -4247,6 +4566,37 @@ export class HubDatabase {
       .prepare('SELECT * FROM minted_pairing_links WHERE env_id = ? AND pairing_link_id = ?')
       .get(envId, pairingLinkId) as unknown as MintedPairingLinkRecord | undefined;
     return row ?? null;
+  }
+
+  public listMintedPairingLinks(
+    opts: {
+      envId?: string;
+      deviceId?: string;
+      endpointId?: string;
+      onlyActive?: boolean;
+    } = {},
+  ): MintedPairingLinkRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (opts.envId) {
+      clauses.push('env_id = ?');
+      params.push(opts.envId);
+    }
+    if (opts.deviceId) {
+      clauses.push('device_id = ?');
+      params.push(opts.deviceId);
+    }
+    if (opts.endpointId) {
+      clauses.push('endpoint_id = ?');
+      params.push(opts.endpointId);
+    }
+    if (opts.onlyActive) {
+      clauses.push('revoked_at IS NULL');
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    return this.db
+      .prepare(`SELECT * FROM minted_pairing_links ${where} ORDER BY created_at DESC`)
+      .all(...params) as unknown as MintedPairingLinkRecord[];
   }
 
   public markMintedPairingLinkRevoked(envId: string, pairingLinkId: string): void {
