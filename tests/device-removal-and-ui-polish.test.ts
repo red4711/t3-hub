@@ -677,10 +677,44 @@ describe('device.delete backend op, CLI/MCP parity, auth guards, and UI polish +
       assert.equal(jsRes.text.includes('rec.lastResult'), false, 'app.js must not read stale rec.lastResult');
       assert.equal(jsRes.text.includes('acceptBtn.focus()'), false, 'Confirm modal must never auto-focus destructive acceptBtn');
 
-      // DTO parity check against real GET /hub/api/v1/mesh payload
-      const meshRes = await unixRequest(sock, {
+      // DTO parity check against real GET /hub/api/v1/mesh payload (requires passkey session)
+      const preAuthMesh = await unixRequest(sock, {
         path: '/hub/api/v1/mesh',
         headers: { 'x-forwarded-for': ownerIp },
+      });
+      assert.equal(preAuthMesh.status, 401);
+
+      const csrfHeaders = {
+        'x-forwarded-for': ownerIp,
+        origin: config.origin,
+        'sec-fetch-site': 'same-origin',
+        'x-t3-hub-csrf': '1',
+      };
+      const passkey = new VirtualPasskey();
+      const regOpt = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/register/options',
+        headers: csrfHeaders,
+        body: { bootstrapToken: config.bootstrapToken },
+      });
+      const regVerify = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/register/verify',
+        headers: csrfHeaders,
+        body: {
+          challengeId: regOpt.json?.['challengeId'],
+          response: passkey.createRegistrationResponse({
+            challenge: (regOpt.json?.['options'] as { challenge: string }).challenge,
+            origin: config.origin,
+            rpId: config.rpId,
+          }),
+        },
+      });
+      const cookie = extractCookiePair(regVerify.headers['set-cookie']);
+
+      const meshRes = await unixRequest(sock, {
+        path: '/hub/api/v1/mesh',
+        headers: { 'x-forwarded-for': ownerIp, cookie },
       });
       assert.equal(meshRes.status, 200);
       const recStatus = meshRes.json?.['reconcilerStatus'] as Record<string, unknown>;

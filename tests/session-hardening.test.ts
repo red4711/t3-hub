@@ -1103,8 +1103,8 @@ describe('session-hardening: passkey door gate, durable sessions, step-up, CSRF,
     const tmpDir = makeTempDir('t3-hub-battletest-');
     const config = makeTestConfig(tmpDir, {
       adminSocketPath: path.join(tmpDir, 'admin.sock'),
-      authRateLimitPerMin: 2,
-      authFailLimitPerMin: 2,
+      authRateLimitPerMin: 20,
+      authFailLimitPerMin: 10,
     });
     const ownerIp = '100.64.50.10';
     // Simulate worst-case public-exposure attacker who can spoof ANY X-Forwarded-For IP
