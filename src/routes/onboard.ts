@@ -3,6 +3,7 @@ import net from 'node:net';
 import QRCode from 'qrcode';
 import type { AuditLogger } from '../audit.ts';
 import { defaultDnsLookup, type DnsLookupFn } from '../auth/url-guard.ts';
+import { canonicalizePeerIp } from '../auth/whois.ts';
 import type { HubConfig } from '../config.ts';
 import {
   computeDeviceBlastRadius,
@@ -954,16 +955,17 @@ export class OnboardRoutes {
   // ---- Enroll-Once Unified Session Lifecycle (Phase 1A) ----
 
   private checkTicketFailRateLimit(peerKey: string): void {
+    const canonicalKey = canonicalizePeerIp(peerKey) ?? peerKey.trim().toLowerCase();
     const nowMs = this.nowFn();
     const cutoff = nowMs - 60_000;
-    const existing = this.ticketFailWindows.get(peerKey);
+    const existing = this.ticketFailWindows.get(canonicalKey);
     if (!existing || existing.length === 0) return;
     const recent = existing.filter((ts) => ts > cutoff);
     if (recent.length === 0) {
-      this.ticketFailWindows.delete(peerKey);
+      this.ticketFailWindows.delete(canonicalKey);
       return;
     }
-    this.ticketFailWindows.set(peerKey, recent);
+    this.ticketFailWindows.set(canonicalKey, recent);
     if (recent.length >= ENROLL_TICKET_FAIL_RATE_LIMIT_PER_MIN) {
       const oldest = recent[0]!;
       const retryAfter = Math.max(1, Math.ceil((oldest + 60_000 - nowMs) / 1000));
@@ -979,12 +981,13 @@ export class OnboardRoutes {
   }
 
   private recordTicketFailure(peerKey: string): void {
+    const canonicalKey = canonicalizePeerIp(peerKey) ?? peerKey.trim().toLowerCase();
     const nowMs = this.nowFn();
     const cutoff = nowMs - 60_000;
-    const existing = this.ticketFailWindows.get(peerKey) ?? [];
+    const existing = this.ticketFailWindows.get(canonicalKey) ?? [];
     const recent = existing.filter((ts) => ts > cutoff);
     recent.push(nowMs);
-    this.ticketFailWindows.set(peerKey, recent);
+    this.ticketFailWindows.set(canonicalKey, recent);
   }
 
   private verifyOnboardSessionTicket(params: {

@@ -13,6 +13,7 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
+import type { AuditLogger } from '../audit.ts';
 import {
   DEFAULT_CLI_LOGIN_TTL_SECONDS,
   DEFAULT_SESSION_ABSOLUTE_TTL_SECONDS,
@@ -28,7 +29,8 @@ import type {
   WebAuthnCredentialRecord,
   WebAuthnSessionRecord,
 } from '../db.ts';
-import { RedactedError } from '../redact.ts';
+import { RedactedError, sanitizeErrorMessage } from '../redact.ts';
+import { canonicalizePeerIp } from './whois.ts';
 
 export const SESSION_COOKIE_NAME = '__Host-t3hub_session';
 export const CLI_SESSION_TOKEN_PREFIX = 't3s_';
@@ -101,27 +103,52 @@ export interface SessionContextMeta {
   peerIp?: string | null;
 }
 
-export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!cookieHeader) return out;
-  for (const part of cookieHeader.split(';')) {
+export interface CookieEntry {
+  name: string;
+  value: string;
+}
+
+/**
+ * P2-4: Single canonical Cookie header parser shared across session extraction,
+ * presence detection (`hasSessionCookie`), mixed Cookie+Bearer rejection,
+ * CLI ceremony cookie rejection, and duplicate-cookie checks (zero parser differential).
+ */
+export function parseCookieEntries(
+  cookieHeader: string | string[] | undefined,
+): CookieEntry[] {
+  if (!cookieHeader) return [];
+  const combined = Array.isArray(cookieHeader) ? cookieHeader.join('; ') : cookieHeader;
+  const out: CookieEntry[] = [];
+  for (const part of combined.split(';')) {
     const eqIdx = part.indexOf('=');
     if (eqIdx <= 0) continue;
-    const key = part.slice(0, eqIdx).trim();
-    const val = part.slice(eqIdx + 1).trim();
-    if (key) out[key] = val;
+    const name = part.slice(0, eqIdx).trim();
+    const value = part.slice(eqIdx + 1).trim();
+    if (name) {
+      out.push({ name, value });
+    }
   }
   return out;
 }
 
+export function parseCookies(
+  cookieHeader: string | string[] | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const entry of parseCookieEntries(cookieHeader)) {
+    out[entry.name] = entry.value;
+  }
+  return out;
+}
+
+export function hasSessionCookie(cookieHeader: string | string[] | undefined): boolean {
+  return parseCookieEntries(cookieHeader).some((e) => e.name === SESSION_COOKIE_NAME);
+}
+
 export function hasDuplicateSessionCookie(cookieHeader: string | string[] | undefined): boolean {
-  if (!cookieHeader) return false;
-  const combined = Array.isArray(cookieHeader) ? cookieHeader.join('; ') : cookieHeader;
   let count = 0;
-  for (const part of combined.split(';')) {
-    const eqIdx = part.indexOf('=');
-    if (eqIdx <= 0) continue;
-    if (part.slice(0, eqIdx).trim() === SESSION_COOKIE_NAME) {
+  for (const entry of parseCookieEntries(cookieHeader)) {
+    if (entry.name === SESSION_COOKIE_NAME) {
       count += 1;
       if (count > 1) return true;
     }
@@ -204,11 +231,11 @@ export type WebAuthnServiceConfig = Pick<
   | 'ownerLogin'
   | 'bootstrapToken'
   | 'sessionTtlSeconds'
+  | 'masterKey'
 > &
   Partial<
     Pick<
       HubConfig,
-      | 'masterKey'
       | 'sessionAbsoluteTtlSeconds'
       | 'sessionIdleTtlSeconds'
       | 'stepUpTtlSeconds'
@@ -219,11 +246,15 @@ export type WebAuthnServiceConfig = Pick<
     >
   >;
 
+const MAX_PENDING_UNAUTH_CHALLENGES_PER_IP = 10;
+
 export class WebAuthnService {
   private readonly db: HubDatabase;
   private readonly config: WebAuthnServiceConfig;
   private readonly csrfKey: Buffer;
   private readonly nowFn: () => number;
+  private readonly audit?: AuditLogger;
+  private readonly unauthChallengesByIp = new Map<string, string[]>();
 
   public readonly absoluteTtlSeconds: number;
   public readonly idleTtlSeconds: number;
@@ -237,10 +268,12 @@ export class WebAuthnService {
     db: HubDatabase,
     config: WebAuthnServiceConfig,
     nowFn: () => number = () => Date.now(),
+    audit?: AuditLogger,
   ) {
     this.db = db;
     this.config = config;
     this.nowFn = nowFn;
+    this.audit = audit;
 
     const absRaw =
       config.sessionAbsoluteTtlSeconds ??
@@ -259,13 +292,45 @@ export class WebAuthnService {
     this.authFailLimitPerMin = config.authFailLimitPerMin ?? 10;
     this.cliLoginTtlSeconds = config.cliLoginTtlSeconds ?? DEFAULT_CLI_LOGIN_TTL_SECONDS;
 
-    const ikm =
-      config.masterKey && config.masterKey.length === 32
-        ? config.masterKey
-        : crypto.createHash('sha256').update(`${config.rpId}:${config.origin}`, 'utf8').digest();
+    // P2-6: Fail closed — never fall back to deterministic SHA256(rpId:origin) for CSRF HMAC key
+    if (!config.masterKey || !Buffer.isBuffer(config.masterKey) || config.masterKey.length !== 32) {
+      throw new Error('WebAuthnService requires a 32-byte masterKey');
+    }
     this.csrfKey = Buffer.from(
-      crypto.hkdfSync('sha256', ikm, CSRF_HKDF_SALT, CSRF_HKDF_INFO, 32),
+      crypto.hkdfSync('sha256', config.masterKey, CSRF_HKDF_SALT, CSRF_HKDF_INFO, 32),
     );
+  }
+
+  public nowMs(): number {
+    return this.nowFn();
+  }
+
+  private canonicalIpKey(peerIp: string): string {
+    return canonicalizePeerIp(peerIp) ?? peerIp.trim().toLowerCase();
+  }
+
+  private trackPerIpUnauthChallenge(peerIp: string | undefined, challengeId: string): void {
+    if (!peerIp) return;
+    const ipKey = this.canonicalIpKey(peerIp);
+    let ids = this.unauthChallengesByIp.get(ipKey);
+    if (!ids) {
+      ids = [];
+      this.unauthChallengesByIp.set(ipKey, ids);
+    }
+    ids.push(challengeId);
+    while (ids.length > MAX_PENDING_UNAUTH_CHALLENGES_PER_IP) {
+      const oldest = ids.shift();
+      if (oldest) {
+        this.db.deleteWebAuthnChallengeById(oldest);
+      }
+    }
+    // Bound map memory if many distinct attacker IPs probe
+    if (this.unauthChallengesByIp.size > 2000) {
+      const firstKey = this.unauthChallengesByIp.keys().next().value;
+      if (firstKey !== undefined) {
+        this.unauthChallengesByIp.delete(firstKey);
+      }
+    }
   }
 
   public close(): void {
@@ -303,32 +368,22 @@ export class WebAuthnService {
   }
 
   /**
-   * Dual-bucket DB-backed rate limiter (per-peerIp + global ceiling).
-   * The global bucket ensures an attacker rotating spoofed X-Forwarded-For IPs
-   * under accidental public exposure cannot bypass brute-force rate limiting.
+   * DB-backed rate limiter with canonical IP keying (P2-3) and per-IP-first ordering (P1-1):
+   * - Always checks/consumes per-IP BEFORE charging any global ceiling so one abusive IP
+   *   cannot burn global quota for other IPs.
+   * - Pass `{ useGlobal: false }` for owner ceremony endpoints (login/register/cli) so
+   *   unauthenticated attackers on other IPs can NEVER remotely lock out the owner.
    */
   public consumeRateLimit(
     bucket: string,
     peerIp: string,
     limitPerMin = this.authRateLimitPerMin,
+    opts: { useGlobal?: boolean } = {},
   ): { allowed: boolean; retryAfterSeconds: number; scope?: 'ip' | 'global' } {
     const nowMs = this.nowFn();
-    const globalLimit = Math.max(limitPerMin * 3, limitPerMin + 10);
-    const globalRes = this.db.consumeAuthRateLimit(
-      `auth:${bucket}:global`,
-      nowMs,
-      60_000,
-      globalLimit,
-    );
-    if (!globalRes.allowed) {
-      return {
-        allowed: false,
-        retryAfterSeconds: globalRes.retryAfterSeconds,
-        scope: 'global',
-      };
-    }
+    const ipKey = this.canonicalIpKey(peerIp);
     const ipRes = this.db.consumeAuthRateLimit(
-      `auth:${bucket}:ip:${peerIp}`,
+      `auth:${bucket}:ip:${ipKey}`,
       nowMs,
       60_000,
       limitPerMin,
@@ -340,26 +395,91 @@ export class WebAuthnService {
         scope: 'ip',
       };
     }
+    if (opts.useGlobal !== false) {
+      const globalLimit = Math.max(limitPerMin * 3, limitPerMin + 10);
+      const globalRes = this.db.consumeAuthRateLimit(
+        `auth:${bucket}:global`,
+        nowMs,
+        60_000,
+        globalLimit,
+      );
+      if (!globalRes.allowed) {
+        return {
+          allowed: false,
+          retryAfterSeconds: globalRes.retryAfterSeconds,
+          scope: 'global',
+        };
+      }
+    }
     return { allowed: true, retryAfterSeconds: 0 };
   }
 
-  public isAuthFailureRateLimited(peerIp: string): { limited: boolean; retryAfterSeconds: number } {
+  /**
+   * P1-1: Per-session rate limiter for authenticated browser ceremonies (step-up,
+   * backup passkey registration, CLI login approve/deny). Completely isolated from
+   * unauthenticated IP or global buckets.
+   */
+  public consumeSessionRateLimit(
+    bucket: string,
+    sessionId: string,
+    limitPerMin = this.authRateLimitPerMin,
+  ): { allowed: boolean; retryAfterSeconds: number } {
     const nowMs = this.nowFn();
-    const globalLimit = Math.max(this.authFailLimitPerMin * 3, this.authFailLimitPerMin + 10);
-    const globalCheck = this.db.checkAuthRateLimit('auth:fail:global', nowMs, 60_000, globalLimit);
-    if (globalCheck.limited) return globalCheck;
-    return this.db.checkAuthRateLimit(
-      `auth:fail:ip:${peerIp}`,
+    const res = this.db.consumeAuthRateLimit(
+      `auth:${bucket}:session:${sessionId}`,
       nowMs,
       60_000,
-      this.authFailLimitPerMin,
+      limitPerMin,
     );
+    return { allowed: res.allowed, retryAfterSeconds: res.retryAfterSeconds };
+  }
+
+  public isScopedFailureRateLimited(
+    scope: string,
+    subject: string,
+    opts: { isIp?: boolean; limitPerMin?: number } = {},
+  ): { limited: boolean; retryAfterSeconds: number } {
+    const nowMs = this.nowFn();
+    const key = opts.isIp !== false ? this.canonicalIpKey(subject) : subject;
+    const limit = opts.limitPerMin ?? this.authFailLimitPerMin;
+    return this.db.checkAuthRateLimit(`auth:fail:${scope}:${key}`, nowMs, 60_000, limit);
+  }
+
+  public recordScopedFailure(
+    scope: string,
+    subject: string,
+    opts: { isIp?: boolean } = {},
+  ): void {
+    const nowMs = this.nowFn();
+    const key = opts.isIp !== false ? this.canonicalIpKey(subject) : subject;
+    this.db.recordAuthRateLimitHit(`auth:fail:${scope}:${key}`, nowMs, 60_000);
+  }
+
+  public isAuthFailureRateLimited(peerIp: string): { limited: boolean; retryAfterSeconds: number } {
+    return this.isScopedFailureRateLimited('ip', peerIp, { isIp: true });
   }
 
   public recordAuthFailure(peerIp: string): void {
+    this.recordScopedFailure('ip', peerIp, { isIp: true });
+  }
+
+  /**
+   * P1-4: Checks whether a session ID is still unrevoked and within both idle & absolute TTLs.
+   * Used by SSE heartbeats and pre-write checks without sliding idle TTL on background traffic.
+   */
+  public isSessionActiveById(sessionId: string): boolean {
+    const session = this.db.getWebAuthnSessionById(sessionId);
+    if (!session || session.revoked_at !== null) return false;
     const nowMs = this.nowFn();
-    this.db.recordAuthRateLimitHit(`auth:fail:ip:${peerIp}`, nowMs, 60_000);
-    this.db.recordAuthRateLimitHit('auth:fail:global', nowMs, 60_000);
+    const storedAbsMs = Date.parse(session.absolute_expires_at || session.expires_at);
+    const policyAbsMs = Date.parse(session.created_at) + this.absoluteTtlSeconds * 1000;
+    const effectiveAbsMs = Number.isNaN(storedAbsMs)
+      ? policyAbsMs
+      : Math.min(storedAbsMs, policyAbsMs);
+    if (nowMs >= effectiveAbsMs) return false;
+    const idleDeadlineMs = Date.parse(session.expires_at);
+    if (Number.isNaN(idleDeadlineMs) || nowMs >= idleDeadlineMs) return false;
+    return true;
   }
 
   public extractRawSessionCookie(req: Pick<IncomingMessage, 'headers'>): string | null {
@@ -587,6 +707,7 @@ export class WebAuthnService {
     label?: string;
     bootstrapToken?: string;
     activeSession: WebAuthnSessionRecord | null;
+    peerIp?: string;
   }): Promise<{ challengeId: string; options: PublicKeyCredentialCreationOptionsJSON }> {
     const existingCreds = this.db.listWebAuthnCredentials(params.ownerLogin);
     const totalCreds = this.db.countWebAuthnCredentials();
@@ -643,6 +764,9 @@ export class WebAuthnService {
       expiresAt: new Date(nowMs + CHALLENGE_TTL_MS).toISOString(),
       maxPending: MAX_PENDING_CHALLENGES,
     });
+    if (!params.activeSession) {
+      this.trackPerIpUnauthChallenge(params.peerIp, challengeId);
+    }
 
     return { challengeId, options };
   }
@@ -653,24 +777,74 @@ export class WebAuthnService {
     response: RegistrationResponseJSON;
     label?: string;
     previousSessionId?: string | null;
+    activeSession?: WebAuthnSessionRecord | null;
     context?: SessionContextMeta;
   }): Promise<{ credentialId: string; session: WebAuthnSessionResult }> {
+    // P1-5: Once any passkey is registered, NEVER accept unauthenticated (session_id=NULL)
+    // registration challenges; require an active, elevated session BEFORE consuming any challenge.
+    const existingCredCount = this.db.countWebAuthnCredentials();
+    const isBootstrap = existingCredCount === 0;
+    let expectedSessionId: string | null;
+    if (!isBootstrap) {
+      const sessionId = params.activeSession?.id ?? params.previousSessionId ?? null;
+      if (!sessionId) {
+        throw new RedactedError(
+          'webauthn_session_required',
+          'Active WebAuthn session required to register additional passkeys',
+          401,
+        );
+      }
+      const sess = params.activeSession ?? this.db.getWebAuthnSessionById(sessionId);
+      if (!sess || sess.revoked_at !== null || !this.isSessionActiveById(sess.id)) {
+        throw new RedactedError(
+          'webauthn_session_required',
+          'Active WebAuthn session required to register additional passkeys',
+          401,
+        );
+      }
+      if (!this.isSessionElevated(sess)) {
+        throw new RedactedError(
+          'step_up_required',
+          'Fresh passkey verification (step-up) required to register additional passkeys',
+          403,
+        );
+      }
+      expectedSessionId = sessionId;
+    } else {
+      expectedSessionId = null;
+    }
+
     const pending = this.consumeChallenge({
       challengeId: params.challengeId,
       ownerLogin: params.ownerLogin,
       expectedKind: 'register',
-      expectedSessionId:
-        this.db.countWebAuthnCredentials() > 0 ? (params.previousSessionId ?? null) : undefined,
+      expectedSessionId,
     });
 
-    const verification = await verifyRegistrationResponse({
-      response: params.response,
-      expectedChallenge: pending.challenge,
-      expectedOrigin: this.config.origin,
-      expectedRPID: this.config.rpId,
-      requireUserPresence: true,
-      requireUserVerification: true,
-    });
+    // P2-1: Wrap @simplewebauthn/server verification so malformed/invalid responses NEVER escape as 500
+    let verification: Awaited<ReturnType<typeof verifyRegistrationResponse>>;
+    try {
+      verification = await verifyRegistrationResponse({
+        response: params.response,
+        expectedChallenge: pending.challenge,
+        expectedOrigin: this.config.origin,
+        expectedRPID: this.config.rpId,
+        requireUserPresence: true,
+        requireUserVerification: true,
+      });
+    } catch (err) {
+      this.audit?.record({
+        actor: params.ownerLogin,
+        action: 'auth.webauthn.register.verify_failed',
+        outcome: 'denied',
+        detail: { cause: sanitizeErrorMessage(err) },
+      });
+      throw new RedactedError(
+        'webauthn_registration_failed',
+        'Passkey registration verification failed',
+        403,
+      );
+    }
 
     if (!verification.verified || !verification.registrationInfo) {
       throw new RedactedError(
@@ -683,14 +857,43 @@ export class WebAuthnService {
     const { credential } = verification.registrationInfo;
     const label = (params.label?.trim() || pending.label || 'Owner Passkey').slice(0, 80);
 
-    this.db.insertWebAuthnCredential({
-      id: credential.id,
-      ownerLogin: params.ownerLogin,
-      label,
-      publicKeyCose: new Uint8Array(credential.publicKey),
-      counter: credential.counter,
-      transports: credential.transports ?? [],
-    });
+    // P2-6: Validate node binding BEFORE mutating credentials so failed session creation
+    // does not leave an orphaned credential behind.
+    if (this.sessionBindNode && !params.context?.nodeStableId?.trim()) {
+      throw new RedactedError(
+        'missing_node_identity',
+        'Tailscale node StableID is required for node-bound session creation',
+        403,
+      );
+    }
+
+    if (isBootstrap) {
+      // P1-5: Atomically guard count === 0 and purge remaining bootstrap register challenges
+      const inserted = this.db.insertBootstrapWebAuthnCredential({
+        id: credential.id,
+        ownerLogin: params.ownerLogin,
+        label,
+        publicKeyCose: new Uint8Array(credential.publicKey),
+        counter: credential.counter,
+        transports: credential.transports ?? [],
+      });
+      if (!inserted) {
+        throw new RedactedError(
+          'webauthn_session_required',
+          'Passkey bootstrap already completed; active WebAuthn session required',
+          401,
+        );
+      }
+    } else {
+      this.db.insertWebAuthnCredential({
+        id: credential.id,
+        ownerLogin: params.ownerLogin,
+        label,
+        publicKeyCose: new Uint8Array(credential.publicKey),
+        counter: credential.counter,
+        transports: credential.transports ?? [],
+      });
+    }
 
     const session = this.createBrowserSession({
       ownerLogin: params.ownerLogin,
@@ -703,6 +906,7 @@ export class WebAuthnService {
 
   public async startAuthentication(
     ownerLogin: string,
+    peerIp?: string,
   ): Promise<{ challengeId: string; options: PublicKeyCredentialRequestOptionsJSON }> {
     const creds = this.db.listWebAuthnCredentials(ownerLogin);
     if (creds.length === 0) {
@@ -736,6 +940,7 @@ export class WebAuthnService {
       expiresAt: new Date(nowMs + CHALLENGE_TTL_MS).toISOString(),
       maxPending: MAX_PENDING_CHALLENGES,
     });
+    this.trackPerIpUnauthChallenge(peerIp, challengeId);
 
     return { challengeId, options };
   }
@@ -1104,6 +1309,14 @@ export class WebAuthnService {
     clientLabel?: string | null;
     peerIp?: string | null;
   }): { session: WebAuthnSessionRecord; rawToken: string } {
+    const boundNodeStableId = params.nodeStableId?.trim() || null;
+    if (this.sessionBindNode && !boundNodeStableId) {
+      throw new RedactedError(
+        'missing_node_identity',
+        'Tailscale node StableID is required for node-bound session creation',
+        403,
+      );
+    }
     const nowMs = this.nowFn();
     const nowIso = new Date(nowMs).toISOString();
     const absMs = nowMs + this.absoluteTtlSeconds * 1000;
@@ -1124,7 +1337,7 @@ export class WebAuthnService {
       expiresAt: new Date(idleMs).toISOString(),
       absoluteExpiresAt: new Date(absMs).toISOString(),
       elevatedUntil: new Date(elevatedMs).toISOString(),
-      boundNodeStableId: params.nodeStableId,
+      boundNodeStableId,
       boundNodeName: params.nodeName,
       userAgent: params.clientLabel ? `t3-hub-cli (${params.clientLabel})` : 't3-hub-cli',
       lastIp: params.peerIp ?? null,
@@ -1144,6 +1357,13 @@ export class WebAuthnService {
     challenge: string;
     response: AuthenticationResponseJSON;
   }): Promise<WebAuthnCredentialRecord> {
+    if (!params.response || typeof params.response !== 'object' || typeof params.response.id !== 'string') {
+      throw new RedactedError(
+        'webauthn_auth_failed',
+        'Passkey authentication verification failed',
+        403,
+      );
+    }
     const stored = this.db.getWebAuthnCredentialById(params.response.id);
     if (!stored || stored.owner_login.toLowerCase() !== params.ownerLogin.toLowerCase()) {
       throw new RedactedError(
@@ -1153,19 +1373,36 @@ export class WebAuthnService {
       );
     }
 
-    const verification = await verifyAuthenticationResponse({
-      response: params.response,
-      expectedChallenge: params.challenge,
-      expectedOrigin: this.config.origin,
-      expectedRPID: this.config.rpId,
-      requireUserVerification: true,
-      credential: {
-        id: stored.id,
-        publicKey: new Uint8Array(stored.public_key_cose),
-        counter: stored.counter,
-        transports: safeParseTransports(stored.transports_json),
-      },
-    });
+    // P2-1: Wrap @simplewebauthn/server verification in try/catch -> uniform 403 (zero 500 or oracle leak)
+    let verification: Awaited<ReturnType<typeof verifyAuthenticationResponse>>;
+    try {
+      verification = await verifyAuthenticationResponse({
+        response: params.response,
+        expectedChallenge: params.challenge,
+        expectedOrigin: this.config.origin,
+        expectedRPID: this.config.rpId,
+        requireUserVerification: true,
+        credential: {
+          id: stored.id,
+          publicKey: new Uint8Array(stored.public_key_cose),
+          counter: stored.counter,
+          transports: safeParseTransports(stored.transports_json),
+        },
+      });
+    } catch (err) {
+      this.audit?.record({
+        actor: params.ownerLogin,
+        action: 'auth.webauthn.verify_failed',
+        target: stored.id,
+        outcome: 'denied',
+        detail: { cause: sanitizeErrorMessage(err) },
+      });
+      throw new RedactedError(
+        'webauthn_auth_failed',
+        'Passkey authentication verification failed',
+        403,
+      );
+    }
 
     if (!verification.verified) {
       throw new RedactedError(
@@ -1189,6 +1426,16 @@ export class WebAuthnService {
     preserveAbsoluteExpiresAtMs?: number;
     context?: SessionContextMeta;
   }): WebAuthnSessionResult {
+    // P2-6: Fail closed when sessionBindNode is enabled and nodeStableId is missing/empty
+    const boundNodeStableId = params.context?.nodeStableId?.trim() || null;
+    if (this.sessionBindNode && !boundNodeStableId) {
+      throw new RedactedError(
+        'missing_node_identity',
+        'Tailscale node StableID is required for node-bound session creation',
+        403,
+      );
+    }
+
     const nowMs = this.nowFn();
     const nowIso = new Date(nowMs).toISOString();
     const absMs =
@@ -1216,7 +1463,7 @@ export class WebAuthnService {
         expiresAt: new Date(idleMs).toISOString(),
         absoluteExpiresAt: new Date(absMs).toISOString(),
         elevatedUntil: new Date(elevatedMs).toISOString(),
-        boundNodeStableId: params.context?.nodeStableId ?? null,
+        boundNodeStableId,
         boundNodeName: params.context?.nodeName ?? null,
         userAgent: params.context?.userAgent ?? null,
         lastIp: params.context?.peerIp ?? null,
@@ -1251,9 +1498,17 @@ export class WebAuthnService {
       expectedSessionId: params.expectedSessionId,
     });
     if (!res.ok) {
+      // P2-1: Uniform 403 code & message matching verify failures (zero challenge-state oracle)
+      if (params.expectedKind === 'register') {
+        throw new RedactedError(
+          'webauthn_registration_failed',
+          'Passkey registration verification failed',
+          403,
+        );
+      }
       throw new RedactedError(
         'webauthn_auth_failed',
-        'WebAuthn verification failed',
+        'Passkey authentication verification failed',
         403,
       );
     }

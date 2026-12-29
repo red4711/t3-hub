@@ -427,7 +427,8 @@ export class HubCore {
           sessionKind: actor.sessionKind ?? null,
           elevatedUntil: actor.elevatedUntil ?? null,
           isElevated: actor.kind === 'passkey' ? actor.isElevated === true : null,
-          ownerLogin: this.config.ownerLogin,
+          ownerLogin:
+            actor.kind === 'agent-token' || !authenticated ? null : this.config.ownerLogin,
           hasPasskeys: this.db.listWebAuthnCredentials().length > 0,
           sessionExpiresAt: null,
         };
@@ -2053,6 +2054,42 @@ export class HubCore {
         );
       }
       nextEgressZones = [...new Set(body['egressZones'])];
+    }
+
+    // P1-3: Require fresh passkey step-up for human sessions mutating any security-boundary
+    // environment policy field (trustTier, status, meshEnabled, or egressZones).
+    if (
+      actor.kind === 'passkey' &&
+      actor.authenticated !== false &&
+      actor.isElevated === false &&
+      body['dryRun'] !== true
+    ) {
+      let existingZones: string[] = [];
+      try {
+        const parsed = JSON.parse(existing.egress_zones_json || '[]') as unknown;
+        if (Array.isArray(parsed)) {
+          existingZones = parsed.filter((z): z is string => typeof z === 'string');
+        }
+      } catch {
+        existingZones = [];
+      }
+      const zonesChanged =
+        nextEgressZones !== undefined &&
+        (nextEgressZones.length !== existingZones.length ||
+          nextEgressZones.some((z) => !existingZones.includes(z)));
+      const trustBoundaryChanged =
+        (nextTrustTier !== undefined && nextTrustTier !== existing.trust_tier) ||
+        (nextStatus !== undefined && nextStatus !== existing.status) ||
+        (nextMeshEnabled !== undefined && nextMeshEnabled !== (existing.mesh_enabled === 1)) ||
+        zonesChanged;
+      if (trustBoundaryChanged) {
+        throw new CoreError(
+          'FORBIDDEN',
+          'step_up_required',
+          'Updating environment trustTier, status, meshEnabled, or egressZones requires fresh passkey verification (step-up)',
+          403,
+        );
+      }
     }
 
     const warnings: string[] = [];

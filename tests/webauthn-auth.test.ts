@@ -70,6 +70,7 @@ describe('webauthn: passkey registration, UV-required login, <=10m session TTL, 
         ownerLogin: config.ownerLogin,
         challengeId: regStart2.challengeId,
         response: goodRegResp,
+        context: { nodeStableId: 'owner-node-test' },
       });
 
       assert.equal(regDone.credentialId, passkey.credentialId);
@@ -117,18 +118,32 @@ describe('webauthn: passkey registration, UV-required login, <=10m session TTL, 
         ownerLogin: config.ownerLogin,
         challengeId: authStart2.challengeId,
         response: goodAuth,
+        context: { nodeStableId: 'owner-node-test' },
       });
 
       assert.equal(authDone.credentialId, passkey.credentialId);
-      assert.ok(webauthn.validateSessionToken(authDone.session.rawToken, config.ownerLogin));
+      assert.ok(
+        webauthn.validateSessionToken(authDone.session.rawToken, config.ownerLogin, {
+          nodeStableId: 'owner-node-test',
+        }),
+      );
 
       // Advance clock 599s -> still valid
       nowMs += 599_000;
-      assert.ok(webauthn.validateSessionToken(authDone.session.rawToken, config.ownerLogin));
+      assert.ok(
+        webauthn.validateSessionToken(authDone.session.rawToken, config.ownerLogin, {
+          nodeStableId: 'owner-node-test',
+        }),
+      );
 
       // Advance clock past hard 600s ceiling -> expired & rejected!
       nowMs += 2_000;
-      assert.equal(webauthn.validateSessionToken(authDone.session.rawToken, config.ownerLogin), null);
+      assert.equal(
+        webauthn.validateSessionToken(authDone.session.rawToken, config.ownerLogin, {
+          nodeStableId: 'owner-node-test',
+        }),
+        null,
+      );
     } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

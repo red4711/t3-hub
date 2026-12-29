@@ -11,6 +11,7 @@ import {
   clearCliSessionToken,
   readPairingCodeFileChecked,
   readPassphraseFileChecked,
+  readStoredCliSessionToken,
   reserveSecretFileExclusive,
   saveCliSessionToken,
 } from './client.ts';
@@ -800,6 +801,18 @@ export async function runCli(argv: string[]): Promise<number> {
       });
 
       if (poll.status === 'approved' && poll.token && poll.sessionId) {
+        // P2-6: Capture any existing CLI session token for the same hub URL BEFORE overwriting
+        // so we can best-effort revoke it server-side and avoid leaving orphan CLI sessions.
+        let previousToken: string | undefined;
+        try {
+          previousToken = readStoredCliSessionToken(
+            client.transport.baseUrl,
+            process.env,
+            v['allow-insecure-perms'] === true,
+          );
+        } catch {
+          previousToken = undefined;
+        }
         const saved = saveCliSessionToken(poll.token, {
           url: client.transport.baseUrl,
           sessionId: poll.sessionId,
@@ -808,6 +821,32 @@ export async function runCli(argv: string[]): Promise<number> {
           elevatedUntil: poll.elevatedUntil ?? null,
           loggedInAt: new Date().toISOString(),
         });
+        let previousSessionRevoked = false;
+        if (
+          previousToken &&
+          previousToken.startsWith('t3s_') &&
+          previousToken !== poll.token
+        ) {
+          try {
+            const oldClient = new HubApiClient(
+              {
+                kind: 'http',
+                baseUrl: client.transport.baseUrl,
+                bearerToken: previousToken,
+              },
+              client.timeoutMs,
+            );
+            const revRes = await oldClient.request<{ ok?: boolean; revoked?: boolean }>({
+              method: 'POST',
+              path: '/hub/api/v1/auth/logout',
+              body: {},
+            });
+            previousSessionRevoked = revRes.revoked === true || revRes.ok === true;
+          } catch {
+            // Best-effort: prior session may already be expired or revoked
+            previousSessionRevoked = false;
+          }
+        }
         const summary = {
           authenticated: true,
           url: client.transport.baseUrl,
@@ -815,6 +854,7 @@ export async function runCli(argv: string[]): Promise<number> {
           idleExpiresAt: poll.idleExpiresAt ?? null,
           absoluteExpiresAt: poll.absoluteExpiresAt ?? null,
           elevatedUntil: poll.elevatedUntil ?? null,
+          previousSessionRevoked,
           tokenPath: saved.tokenPath,
         };
         outputResult(summary, {

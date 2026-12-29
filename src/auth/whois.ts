@@ -40,7 +40,10 @@ function normalizeCandidateIp(rawToken: string): string | null {
     if (closeIdx === -1) return null;
     token = token.slice(1, closeIdx);
   } else if (token.includes('.') && token.includes(':')) {
-    // Handle IPv4:port
+    // Handle IPv4:port (but preserve IPv4-mapped IPv6 like ::ffff:100.64.10.1)
+    if (net.isIPv6(token)) {
+      return canonicalizePeerIp(token);
+    }
     const colonIdx = token.lastIndexOf(':');
     const hostPart = token.slice(0, colonIdx);
     const portPart = token.slice(colonIdx + 1);
@@ -49,7 +52,61 @@ function normalizeCandidateIp(rawToken: string): string | null {
     }
   }
 
-  return net.isIP(token) !== 0 ? token : null;
+  return canonicalizePeerIp(token);
+}
+
+/**
+ * Formats 8 IPv6 16-bit words into canonical RFC 5952 compressed lowercase form.
+ */
+function formatCanonicalIpv6(words: readonly number[]): string {
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+
+  for (let i = 0; i < words.length; i++) {
+    if (words[i] === 0) {
+      if (curStart === -1) {
+        curStart = i;
+        curLen = 1;
+      } else {
+        curLen += 1;
+      }
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+
+  if (bestLen < 2) {
+    return words.map((w) => w.toString(16)).join(':');
+  }
+
+  const left = words
+    .slice(0, bestStart)
+    .map((w) => w.toString(16))
+    .join(':');
+  const right = words
+    .slice(bestStart + bestLen)
+    .map((w) => w.toString(16))
+    .join(':');
+  return `${left}::${right}`;
+}
+
+/**
+ * Canonicalizes an IP address string for WhoIs and rate-limit keying:
+ * - Unmaps IPv4-mapped IPv6 (e.g. ::ffff:100.64.10.1, 0::ffff:100.64.10.1, ::ffff:6440:0a01)
+ *   to canonical dotted-quad IPv4 ("100.64.10.1").
+ * - Compresses and lowercases pure IPv6 addresses to RFC 5952 form.
+ * Returns null if the input is not a valid IP literal.
+ */
+export function canonicalizePeerIp(rawIp: string): string | null {
+  const canonical = canonicalizeIp(rawIp, true);
+  return canonical ? canonical.addrForWhoIs : null;
 }
 
 /**
@@ -165,7 +222,7 @@ function canonicalizeIp(rawIp: string, allowBrackets = true): CanonicalIp | null
       return { family: 4, key: `4:${ipv4}`, addrForWhoIs: ipv4 };
     }
     const expanded = words.map((w) => w.toString(16).padStart(4, '0')).join(':');
-    return { family: 6, key: `6:${expanded}`, addrForWhoIs: token };
+    return { family: 6, key: `6:${expanded}`, addrForWhoIs: formatCanonicalIpv6(words) };
   }
 
   return null;
