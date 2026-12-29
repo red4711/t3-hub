@@ -813,6 +813,9 @@ CREATE TABLE IF NOT EXISTS onboard_sessions (
 CREATE INDEX IF NOT EXISTS idx_onboard_sessions_device
   ON onboard_sessions(device_id);
 
+CREATE INDEX IF NOT EXISTS idx_onboard_sessions_expiry
+  ON onboard_sessions(revoked_at, expires_at);
+
 CREATE TABLE IF NOT EXISTS onboard_session_hosts (
   session_id             TEXT NOT NULL REFERENCES onboard_sessions(id) ON DELETE CASCADE,
   env_id                 TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
@@ -1670,52 +1673,57 @@ export class HubDatabase {
         ON webauthn_sessions(owner_login, revoked_at, expires_at);
     `);
 
-    // Schema v22 (Enroll-Once Phase 1A): additive columns on devices, device_env_links,
-    // onboard_sessions, onboard_session_hosts, and default settings_kv seeds.
-    const deviceCols = this.db
-      .prepare('PRAGMA table_info(devices)')
-      .all() as unknown as Array<{ name: string }>;
-    const deviceColNames = new Set(deviceCols.map((c) => c.name));
-    if (!deviceColNames.has('policy_preset')) {
-      this.db.exec(
-        "ALTER TABLE devices ADD COLUMN policy_preset TEXT NOT NULL DEFAULT 'all-enrolled';",
-      );
-    }
-    if (!deviceColNames.has('fanout_mode')) {
-      this.db.exec(
-        "ALTER TABLE devices ADD COLUMN fanout_mode TEXT NOT NULL DEFAULT 'continuous' CHECK (fanout_mode IN ('continuous','snapshot','manual'));",
-      );
-    }
-    if (!deviceColNames.has('enrolled_by_kind')) {
-      this.db.exec(
-        "ALTER TABLE devices ADD COLUMN enrolled_by_kind TEXT NOT NULL DEFAULT 'owner' CHECK (enrolled_by_kind IN ('owner','agent-token'));",
-      );
-    }
-    if (!deviceColNames.has('revoked_at')) {
-      this.db.exec('ALTER TABLE devices ADD COLUMN revoked_at TEXT;');
-    }
+    // Schema v22 (Enroll-Once Phase 1A): wrap additive DDL, pre-v22 backfill, index creation,
+    // idempotent settings_kv seeds, and user_version bump in a single atomic transaction.
+    this.transaction(() => {
+      const deviceCols = this.db
+        .prepare('PRAGMA table_info(devices)')
+        .all() as unknown as Array<{ name: string }>;
+      const deviceColNames = new Set(deviceCols.map((c) => c.name));
+      if (!deviceColNames.has('policy_preset')) {
+        this.db.exec(
+          "ALTER TABLE devices ADD COLUMN policy_preset TEXT NOT NULL DEFAULT 'all-enrolled';",
+        );
+      }
+      if (!deviceColNames.has('fanout_mode')) {
+        this.db.exec(
+          "ALTER TABLE devices ADD COLUMN fanout_mode TEXT NOT NULL DEFAULT 'continuous' CHECK (fanout_mode IN ('continuous','snapshot','manual'));",
+        );
+      }
+      if (!deviceColNames.has('enrolled_by_kind')) {
+        this.db.exec(
+          "ALTER TABLE devices ADD COLUMN enrolled_by_kind TEXT NOT NULL DEFAULT 'owner' CHECK (enrolled_by_kind IN ('owner','agent-token'));",
+        );
+      }
+      if (!deviceColNames.has('revoked_at')) {
+        this.db.exec('ALTER TABLE devices ADD COLUMN revoked_at TEXT;');
+      }
 
-    // Strictly backfill pre-migration existing devices rows to 'manual' ONLY when upgrading from < 22.
-    // On restart (priorVersion === CURRENT_SCHEMA_VERSION), this block is skipped so Phase 1A devices
-    // keep their configured policy_preset / fanout_mode.
-    if (priorVersion < 22) {
-      this.transaction(() => {
+      // Strictly backfill pre-migration existing devices rows to 'manual' ONLY when upgrading from < 22.
+      // On restart (priorVersion === CURRENT_SCHEMA_VERSION), this block is skipped so Phase 1A devices
+      // keep their configured policy_preset / fanout_mode.
+      if (priorVersion < 22) {
         this.db.exec(
           "UPDATE devices SET policy_preset = 'manual', fanout_mode = 'manual';",
         );
-      });
-    }
+      }
 
-    // Seed Phase 1A default settings_kv keys if missing (idempotent).
-    if (this.getSetting(ONBOARD_DEFAULT_POLICY_KEY) === null) {
-      this.setSetting(ONBOARD_DEFAULT_POLICY_KEY, DEFAULT_ONBOARD_POLICY);
-    }
-    if (this.getSetting(RECONCILE_FROZEN_KEY) === null) {
-      this.setSetting(RECONCILE_FROZEN_KEY, DEFAULT_RECONCILE_FROZEN);
-    }
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_onboard_sessions_expiry
+          ON onboard_sessions(revoked_at, expires_at);
+      `);
 
-    // H-42: Track schema version cleanly via PRAGMA user_version after all idempotent migrations
-    this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+      // Seed Phase 1A default settings_kv keys idempotently via INSERT OR IGNORE.
+      this.db
+        .prepare('INSERT OR IGNORE INTO settings_kv (key, value_json) VALUES (?, ?)')
+        .run(ONBOARD_DEFAULT_POLICY_KEY, JSON.stringify(DEFAULT_ONBOARD_POLICY));
+      this.db
+        .prepare('INSERT OR IGNORE INTO settings_kv (key, value_json) VALUES (?, ?)')
+        .run(RECONCILE_FROZEN_KEY, JSON.stringify(DEFAULT_RECONCILE_FROZEN));
+
+      // H-42: Track schema version cleanly via PRAGMA user_version after all idempotent migrations
+      this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+    });
   }
 
   public enforcePermissions(): void {
@@ -3218,11 +3226,14 @@ export class HubDatabase {
 
   // ---- Durable DB-Backed Auth Rate Limits ----
 
+  public static readonly DEFAULT_MAX_AUTH_RATE_LIMIT_KEYS = 10_000;
+
   public consumeAuthRateLimit(
     bucketKey: string,
     nowMs: number,
     windowMs: number,
     limit: number,
+    maxKeys = HubDatabase.DEFAULT_MAX_AUTH_RATE_LIMIT_KEYS,
   ): { allowed: boolean; count: number; retryAfterSeconds: number } {
     return this.transaction(() => {
       const nowIso = new Date(nowMs).toISOString();
@@ -3241,6 +3252,9 @@ export class HubDatabase {
               updated_at = excluded.updated_at
           `)
           .run(bucketKey, nowMs, nowIso);
+        if (!row) {
+          this.enforceAuthRateLimitCap(nowMs, maxKeys);
+        }
         return { allowed: true, count: 1, retryAfterSeconds: 0 };
       }
 
@@ -3281,8 +3295,48 @@ export class HubDatabase {
     return { limited: false, retryAfterSeconds: 0 };
   }
 
-  public recordAuthRateLimitHit(bucketKey: string, nowMs: number, windowMs: number): void {
-    this.consumeAuthRateLimit(bucketKey, nowMs, windowMs, Number.MAX_SAFE_INTEGER);
+  public recordAuthRateLimitHit(
+    bucketKey: string,
+    nowMs: number,
+    windowMs: number,
+    maxKeys = HubDatabase.DEFAULT_MAX_AUTH_RATE_LIMIT_KEYS,
+  ): void {
+    this.consumeAuthRateLimit(bucketKey, nowMs, windowMs, Number.MAX_SAFE_INTEGER, maxKeys);
+  }
+
+  public countAuthRateLimits(): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM auth_rate_limits')
+      .get() as unknown as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  public enforceAuthRateLimitCap(
+    nowMs: number,
+    maxKeys = HubDatabase.DEFAULT_MAX_AUTH_RATE_LIMIT_KEYS,
+    staleAgeMs = 3_600_000,
+  ): number {
+    const cap = Math.max(1, Math.floor(maxKeys));
+    let total = this.countAuthRateLimits();
+    if (total <= cap) return 0;
+
+    let evicted = this.pruneAuthRateLimits(nowMs, staleAgeMs);
+    total = this.countAuthRateLimits();
+    if (total > cap) {
+      const overflow = total - cap;
+      const res = this.db
+        .prepare(`
+          DELETE FROM auth_rate_limits
+          WHERE bucket_key IN (
+            SELECT bucket_key FROM auth_rate_limits
+            ORDER BY window_start_ms ASC, updated_at ASC
+            LIMIT ?
+          )
+        `)
+        .run(overflow);
+      evicted += Number(res.changes);
+    }
+    return evicted;
   }
 
   public pruneAuthRateLimits(nowMs: number, maxAgeMs = 3_600_000): number {
@@ -3724,6 +3778,18 @@ export class HubDatabase {
     return Number(res.changes);
   }
 
+  public markDeviceEnvLinksRevokedForEnv(
+    envId: string,
+    updatedAt = new Date().toISOString(),
+  ): number {
+    const res = this.db
+      .prepare(
+        "UPDATE device_env_links SET state = 'REVOKED', linked_profile = NULL, updated_at = ? WHERE env_id = ? AND state NOT IN ('REVOKED','REMOVED')",
+      )
+      .run(updatedAt, envId);
+    return Number(res.changes);
+  }
+
   public markAllDeviceEnvLinksRevoked(
     updatedAt = new Date().toISOString(),
     protectedDeviceEnvKeys?: ReadonlySet<string>,
@@ -3736,20 +3802,20 @@ export class HubDatabase {
         .run(updatedAt);
       return Number(res.changes);
     }
-    const rows = this.listDeviceEnvLinks();
-    const stmt = this.db.prepare(
-      "UPDATE device_env_links SET state = 'REVOKED', linked_profile = NULL, updated_at = ? WHERE device_id = ? AND env_id = ?",
-    );
-    let count = 0;
-    this.transaction(() => {
+    return this.transaction(() => {
+      const rows = this.listDeviceEnvLinks();
+      const stmt = this.db.prepare(
+        "UPDATE device_env_links SET state = 'REVOKED', linked_profile = NULL, updated_at = ? WHERE device_id = ? AND env_id = ?",
+      );
+      let count = 0;
       for (const row of rows) {
         if (row.state === 'REVOKED' || row.state === 'REMOVED') continue;
         if (protectedDeviceEnvKeys.has(`${row.device_id}:${row.env_id}`)) continue;
         const res = stmt.run(updatedAt, row.device_id, row.env_id);
         count += Number(res.changes);
       }
+      return count;
     });
-    return count;
   }
 
   // ---- Enroll-Once Onboard Sessions ----
@@ -3904,6 +3970,26 @@ export class HubDatabase {
     return this.db
       .prepare('SELECT * FROM onboard_session_hosts WHERE session_id = ? ORDER BY env_id ASC')
       .all(sessionId) as unknown as OnboardSessionHostRecord[];
+  }
+
+  public listOnboardSessionHostsByEnv(envId: string): OnboardSessionHostRecord[] {
+    return this.db
+      .prepare('SELECT * FROM onboard_session_hosts WHERE env_id = ? ORDER BY session_id ASC')
+      .all(envId) as unknown as OnboardSessionHostRecord[];
+  }
+
+  public deleteOnboardSessionHostsForEnv(envId: string): number {
+    const res = this.db
+      .prepare('DELETE FROM onboard_session_hosts WHERE env_id = ?')
+      .run(envId);
+    return Number(res.changes);
+  }
+
+  public pruneExpiredOnboardSessions(nowIso = new Date().toISOString()): number {
+    const res = this.db
+      .prepare('DELETE FROM onboard_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL')
+      .run(nowIso);
+    return Number(res.changes);
   }
 
   public recordOnboardSessionHostMint(
@@ -4219,6 +4305,7 @@ export class HubDatabase {
     prunedAuditLogs: number;
     prunedCompletedPendingActions: number;
     prunedWebAuthnSessions: number;
+    prunedOnboardSessions: number;
   } {
     const nowMs = opts.nowIso ? Date.parse(opts.nowIso) : Date.now();
     const effectiveNowMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
@@ -4242,11 +4329,13 @@ export class HubDatabase {
       this.db
         .prepare("DELETE FROM cli_login_requests WHERE expires_at <= ? OR status IN ('consumed','denied','expired')")
         .run(nowIso);
+      const prunedOnboardSessions = this.pruneExpiredOnboardSessions(nowIso);
       this.pruneAuthRateLimits(effectiveNowMs);
       return {
         prunedAuditLogs: Number(auditRes.changes),
         prunedCompletedPendingActions: Number(pendingRes.changes),
         prunedWebAuthnSessions,
+        prunedOnboardSessions,
       };
     });
   }

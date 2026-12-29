@@ -889,6 +889,14 @@ export class HubCore {
       handler: (actor, input) => this.onboardRoutes.handleUnfreezeMesh(actor, input),
       dryRunHandler: (_actor, input) => {
         const current = this.db.getReconcileFrozen();
+        const nextDeviceFanout =
+          input['deviceFanout'] === undefined || input['deviceFanout'] === true
+            ? false
+            : current.deviceFanout;
+        const nextPeerLinks =
+          input['peerLinks'] === undefined || input['peerLinks'] === true
+            ? false
+            : current.peerLinks;
         return {
           dryRun: true,
           operationId: 'mesh.unfreeze',
@@ -898,8 +906,8 @@ export class HubCore {
             summary: 'Clear reconciliation freeze flags',
             changes: {
               previous: current,
-              deviceFanout: input['deviceFanout'] === undefined ? false : !input['deviceFanout'],
-              peerLinks: input['peerLinks'] === undefined ? false : !input['peerLinks'],
+              deviceFanout: nextDeviceFanout,
+              peerLinks: nextPeerLinks,
             },
             warnings: [],
           },
@@ -1184,16 +1192,29 @@ export class HubCore {
           String(input['id']),
           String(input['envId']),
         ),
-      dryRunHandler: (_actor, input) => ({
-        dryRun: true,
-        operationId: 'device.link.approve',
-        valid: true,
-        target: `${String(input['id'])}:${String(input['envId'])}`,
-        plan: {
-          summary: `Approve device link ${String(input['id'])} -> ${String(input['envId'])}`,
-          warnings: [],
-        },
-      }),
+      dryRunHandler: (actor, input) => {
+        const plan = this.onboardRoutes.planApproveDeviceLink(
+          actor,
+          String(input['id']),
+          String(input['envId']),
+        );
+        return {
+          dryRun: true,
+          operationId: 'device.link.approve',
+          valid: true,
+          target: `${plan.device.id}:${plan.env.id}`,
+          plan: {
+            summary: `Approve device link ${plan.device.label} -> ${plan.env.label}`,
+            changes: {
+              deviceId: plan.device.id,
+              envId: plan.env.id,
+              previousState: plan.existing.state,
+              nextState: plan.env.online === 1 ? 'PENDING_SYNC' : 'OFFLINE_WAIT',
+            },
+            warnings: [],
+          },
+        };
+      },
     });
 
     this.registry.register({
@@ -1204,16 +1225,29 @@ export class HubCore {
           String(input['id']),
           String(input['envId']),
         ),
-      dryRunHandler: (_actor, input) => ({
-        dryRun: true,
-        operationId: 'device.link.deny',
-        valid: true,
-        target: `${String(input['id'])}:${String(input['envId'])}`,
-        plan: {
-          summary: `Deny device link ${String(input['id'])} -> ${String(input['envId'])}`,
-          warnings: [],
-        },
-      }),
+      dryRunHandler: (actor, input) => {
+        const plan = this.onboardRoutes.planDenyDeviceLink(
+          actor,
+          String(input['id']),
+          String(input['envId']),
+        );
+        return {
+          dryRun: true,
+          operationId: 'device.link.deny',
+          valid: true,
+          target: `${plan.device.id}:${plan.env.id}`,
+          plan: {
+            summary: `Deny device link ${plan.device.label} -> ${plan.env.label}`,
+            changes: {
+              deviceId: plan.device.id,
+              envId: plan.env.id,
+              previousState: plan.existing.state,
+              nextState: 'DENIED',
+            },
+            warnings: [],
+          },
+        };
+      },
     });
 
     this.registry.register({
@@ -2174,14 +2208,16 @@ export class HubCore {
       },
     });
 
-    // Phase 1A continuous device fan-out seam: when a quarantined lane1_pending host transitions
-    // to active, insert device_env_links rows for eligible non-revoked continuous devices.
-    // Agent-token activations force PENDING_APPROVAL so rogue hosts cannot auto-fan-out!
-    if (
-      existing.status === 'quarantined' &&
-      existing.quarantine_reason === 'lane1_pending' &&
-      updated.status === 'active'
-    ) {
+    // Phase 1A continuous device fan-out seam (P1-4):
+    // Trigger whenever an environment transitions to active from quarantined OR observe_only,
+    // OR when an already-active environment's trust_tier changes (passing actor.kind so
+    // agent-initiated upgrades still gate behind PENDING_APPROVAL!).
+    const transitionedToActive =
+      (existing.status === 'quarantined' || existing.status === 'observe_only') &&
+      updated.status === 'active';
+    const activeTierChanged =
+      updated.status === 'active' && existing.trust_tier !== updated.trust_tier;
+    if (transitionedToActive || activeTierChanged) {
       const fanout = reconcileDeviceFanoutForEnv(this.db, updated, actor.kind);
       if (fanout.createdOrUpdated > 0) {
         this.audit.record({
@@ -2192,6 +2228,7 @@ export class HubCore {
           detail: {
             envLabel: updated.label,
             activatedByActorKind: actor.kind,
+            trigger: transitionedToActive ? 'status_activated' : 'trust_tier_changed',
             createdOrUpdated: fanout.createdOrUpdated,
             pendingSyncCount: fanout.pendingSyncCount,
             pendingApprovalCount: fanout.pendingApprovalCount,

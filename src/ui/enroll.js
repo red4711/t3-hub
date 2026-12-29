@@ -16,16 +16,59 @@
     session: null,
     mintedByEnvId: new Map(),
     activeRouteIdxByEnvId: new Map(),
+    expiredMintedEnvIds: new Set(),
     mintingEnvId: null,
+    copiedEnvId: null,
+    copiedTimer: null,
     errorByEnvId: new Map(),
     previousLinkedEnvIds: new Set(),
     pollTimer: null,
+    pollInFlight: false,
     tickTimer: null,
+    sessionExpired: false,
+    lastRenderSignature: '',
     stopped: false,
   };
 
   function $(id) {
     return document.getElementById(id);
+  }
+
+  function isSafeExternalHref(rawUrl, allowT3Code) {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'https:') return true;
+      if (allowT3Code && parsed.protocol === 't3code:') return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyTextWithFallback(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
   }
 
   function el(tag, attrs, children) {
@@ -88,13 +131,43 @@
 
   function stopTimers() {
     if (state.pollTimer) {
-      clearInterval(state.pollTimer);
+      clearTimeout(state.pollTimer);
       state.pollTimer = null;
     }
     if (state.tickTimer) {
       clearInterval(state.tickTimer);
       state.tickTimer = null;
     }
+    if (state.copiedTimer) {
+      clearTimeout(state.copiedTimer);
+      state.copiedTimer = null;
+    }
+  }
+
+  function scheduleNextPoll(delayMs = 3000) {
+    if (state.stopped) return;
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.pollTimer = setTimeout(() => {
+      state.pollTimer = null;
+      void pollSession();
+    }, Math.max(500, delayMs));
+  }
+
+  function parseRetryAfterSeconds(headerValue) {
+    if (!headerValue) return null;
+    const trimmed = String(headerValue).trim();
+    if (/^\d+$/.test(trimmed)) {
+      return Math.max(1, Math.min(120, Number.parseInt(trimmed, 10)));
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (!Number.isNaN(parsedDate)) {
+      const diffSec = Math.ceil((parsedDate - Date.now()) / 1000);
+      return Math.max(1, Math.min(120, diffSec));
+    }
+    return null;
   }
 
   async function enrollApi(path, opts) {
@@ -127,6 +200,9 @@
       );
       err.status = res.status;
       err.code = (json && json.error) || `http_${res.status}`;
+      err.retryAfterSeconds =
+        parseRetryAfterSeconds(res.headers.get('retry-after')) ||
+        (json && typeof json.retryAfter === 'number' ? json.retryAfter : null);
       throw err;
     }
     return json;
@@ -139,7 +215,20 @@
     return 'badge badge-muted';
   }
 
+  function getEffectiveAttempts(host) {
+    const minted = state.mintedByEnvId.get(host.envId) || null;
+    const hostAttempts = Number(host.attempts) || 0;
+    const mintedAttempts = minted && Number(minted.attempts) ? Number(minted.attempts) : 0;
+    const maxAttempts =
+      (minted && Number(minted.maxAttempts)) || Number(host.maxAttempts) || 3;
+    return {
+      attempts: Math.max(hostAttempts, mintedAttempts),
+      maxAttempts,
+    };
+  }
+
   function linkStateBadge(host) {
+    const { attempts, maxAttempts } = getEffectiveAttempts(host);
     if (host.linkState === 'LINKED') {
       return el('span', { class: 'badge badge-ok', text: 'Paired ✓' });
     }
@@ -155,17 +244,37 @@
     if (host.linkState === 'REVOKED') {
       return el('span', { class: 'badge badge-danger', text: 'Revoked' });
     }
-    if (host.attempts >= host.maxAttempts) {
-      return el('span', { class: 'badge badge-danger', text: `Limit ${host.attempts}/${host.maxAttempts}` });
+    if (attempts >= maxAttempts) {
+      return el('span', { class: 'badge badge-danger', text: `Limit ${attempts}/${maxAttempts}` });
     }
     return el('span', { class: 'badge badge-info', text: 'Ready to Pair' });
   }
 
+  const FATAL_MINT_ERROR_CODES = new Set([
+    'session_bound_to_other_node',
+    'device_fanout_frozen',
+    'session_or_device_revoked',
+    'device_revoked',
+    'enroll_session_revoked',
+    'enroll_session_expired',
+    'invalid_enroll_ticket',
+  ]);
+
   async function mintHostJit(host) {
-    if (state.mintingEnvId) return;
+    if (state.mintingEnvId || state.sessionExpired || state.stopped) return;
+    const priorMinted = state.mintedByEnvId.get(host.envId) || null;
+    const priorIdx = state.activeRouteIdxByEnvId.get(host.envId) || 0;
+    const priorEndpointId =
+      priorMinted &&
+      Array.isArray(priorMinted.routes) &&
+      priorMinted.routes[priorIdx] &&
+      priorMinted.routes[priorIdx].endpointId
+        ? priorMinted.routes[priorIdx].endpointId
+        : null;
+
     state.mintingEnvId = host.envId;
     state.errorByEnvId.delete(host.envId);
-    render();
+    render(true);
     try {
       const res = await enrollApi(
         `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionId)}/mint-host`,
@@ -176,26 +285,38 @@
       );
       if (res.alreadyLinked) {
         state.mintedByEnvId.delete(host.envId);
+        state.expiredMintedEnvIds.delete(host.envId);
         announce(`${host.label} is already paired.`);
         await pollSession();
       } else {
+        state.expiredMintedEnvIds.delete(host.envId);
         state.mintedByEnvId.set(host.envId, {
           ...res,
           mintedAtMs: Date.now(),
         });
-        state.activeRouteIdxByEnvId.set(host.envId, 0);
+        // Preserve previously selected route across retry when possible
+        let nextRouteIdx = 0;
+        if (priorEndpointId && Array.isArray(res.routes)) {
+          const foundIdx = res.routes.findIndex((rt) => rt.endpointId === priorEndpointId);
+          if (foundIdx >= 0) nextRouteIdx = foundIdx;
+        } else if (Array.isArray(res.routes) && res.routes.length > 0) {
+          nextRouteIdx = Math.min(priorIdx, res.routes.length - 1);
+        }
+        state.activeRouteIdxByEnvId.set(host.envId, nextRouteIdx);
         announce(`Pairing code ready for ${host.label}.`);
       }
     } catch (err) {
-      if (err.code === 'session_bound_to_other_node' || err.status === 401) {
-        showError('Enrollment session locked or expired', err.message);
+      if (FATAL_MINT_ERROR_CODES.has(err.code) || err.status === 401) {
+        showError('Enrollment session locked, frozen, or revoked', err.message);
         return;
       }
       state.errorByEnvId.set(host.envId, err.message);
       announce(`Could not mint pairing code for ${host.label}: ${err.message}`);
     } finally {
       state.mintingEnvId = null;
-      render();
+      if (!state.stopped) {
+        render(true);
+      }
     }
   }
 
@@ -211,6 +332,21 @@
       pill.classList.toggle('countdown-low', remSec <= 60);
     }
     if (remSec <= 0 && !state.session.allPaired) {
+      const hosts = Array.isArray(state.session.hosts) ? state.session.hosts : [];
+      const pairedCount = hosts.filter((h) => h.linkState === 'LINKED').length;
+      if (pairedCount > 0) {
+        if (!state.sessionExpired) {
+          state.sessionExpired = true;
+          state.stopped = true;
+          stopTimers();
+          $('poll-indicator').textContent = 'Expired';
+          announce(
+            `Enrollment session expired with ${pairedCount} of ${hosts.length} host(s) paired.`,
+          );
+          render(true);
+        }
+        return;
+      }
       showError(
         'Enrollment session expired',
         'This one-time enrollment link has expired. Generate a fresh QR code from t3-hub.',
@@ -218,20 +354,70 @@
       return;
     }
 
+    let expiryChanged = false;
     for (const [envId, minted] of state.mintedByEnvId.entries()) {
       const timerNode = document.getElementById(`mint-timer-${envId}`);
-      if (!timerNode) continue;
       const autoExpMs = Date.parse(minted.autoRevokeAt || minted.expiresAt);
       const tokenRem = Number.isNaN(autoExpMs)
         ? 0
         : Math.max(0, Math.floor((autoExpMs - nowMs) / 1000));
-      timerNode.textContent = tokenRem > 0 ? `Expires in ${formatMmSs(tokenRem)}` : 'Code expired · tap retry';
+      if (tokenRem <= 0 && !state.expiredMintedEnvIds.has(envId)) {
+        state.expiredMintedEnvIds.add(envId);
+        expiryChanged = true;
+      }
+      if (timerNode) {
+        timerNode.textContent =
+          tokenRem > 0 ? `Expires in ${formatMmSs(tokenRem)}` : 'Code expired · mint fresh code';
+      }
+    }
+    if (expiryChanged) {
+      render(true);
     }
   }
 
-  function render() {
+  function computeRenderSignature() {
+    const sess = state.session;
+    if (!sess) return '';
+    const hosts = Array.isArray(sess.hosts) ? sess.hosts : [];
+    return JSON.stringify({
+      sessionId: sess.sessionId,
+      surface: sess.surface,
+      scopeProfile: sess.scopeProfile,
+      allPaired: Boolean(sess.allPaired),
+      sessionExpired: state.sessionExpired,
+      mintingEnvId: state.mintingEnvId,
+      copiedEnvId: state.copiedEnvId,
+      hosts: hosts.map((h) => {
+        const minted = state.mintedByEnvId.get(h.envId) || null;
+        return {
+          envId: h.envId,
+          label: h.label,
+          trustTier: h.trustTier,
+          linkState: h.linkState,
+          online: h.online,
+          attempts: h.attempts,
+          maxAttempts: h.maxAttempts,
+          routeCount: Array.isArray(h.routes) ? h.routes.length : 0,
+          mintedId: minted ? minted.pairingLinkId : null,
+          mintedAttempts: minted ? minted.attempts : null,
+          mintedExpired: state.expiredMintedEnvIds.has(h.envId),
+          routeIdx: state.activeRouteIdxByEnvId.get(h.envId) || 0,
+          err: state.errorByEnvId.get(h.envId) || null,
+        };
+      }),
+    });
+  }
+
+  function render(force = false) {
     const sess = state.session;
     if (!sess) return;
+
+    const nextSignature = computeRenderSignature();
+    if (!force && nextSignature === state.lastRenderSignature) {
+      updateCountdowns();
+      return;
+    }
+    state.lastRenderSignature = nextSignature;
 
     $('enroll-loading').classList.add('hidden');
     $('enroll-error').classList.add('hidden');
@@ -251,12 +437,26 @@
 
     const disclosureEl = $('blast-disclosure');
     const summary = sess.blastRadiusSummary;
-    if (summary && (summary.shellEquivalent || summary.warning)) {
+    if (state.sessionExpired) {
+      disclosureEl.classList.remove('hidden');
+      disclosureEl.className = 'disclosure-banner disclosure-danger';
+      disclosureEl.setAttribute('role', 'alert');
+      disclosureEl.replaceChildren(
+        el('div', {
+          class: 'disclosure-title',
+          text: 'Enrollment session expired — paired hosts below remain active.',
+        }),
+        el('div', {
+          text: 'Generate a fresh Sync Missing / Enroll-Once QR in t3-hub to pair any remaining hosts.',
+        }),
+      );
+    } else if (summary && (summary.shellEquivalent || summary.warning)) {
       disclosureEl.classList.remove('hidden');
       disclosureEl.className =
         sess.scopeProfile === 'full'
           ? 'disclosure-banner disclosure-danger'
           : 'disclosure-banner';
+      disclosureEl.removeAttribute('role');
       disclosureEl.replaceChildren(
         el('div', { class: 'disclosure-title', text: summary.warning }),
         summary.fanoutDisclosure ? el('div', { text: summary.fanoutDisclosure }) : null,
@@ -285,9 +485,12 @@
     }
 
     // Identify next actionable host to highlight
-    const nextHost = hosts.find(
-      (h) => h.linkState === 'PENDING_SYNC' && h.online && h.attempts < h.maxAttempts,
-    );
+    const nextHost = !state.sessionExpired
+      ? hosts.find((h) => {
+          const eff = getEffectiveAttempts(h);
+          return h.linkState === 'PENDING_SYNC' && h.online && eff.attempts < eff.maxAttempts;
+        })
+      : null;
     const activeEnvId = nextHost ? nextHost.envId : null;
 
     const listEl = $('host-queue-list');
@@ -305,9 +508,15 @@
       const isLinked = host.linkState === 'LINKED';
       const isActive = !isLinked && host.envId === activeEnvId;
       const minted = state.mintedByEnvId.get(host.envId) || null;
+      const isMintedExpired = state.expiredMintedEnvIds.has(host.envId) || state.sessionExpired;
       const hostError = state.errorByEnvId.get(host.envId) || null;
+      const { attempts: effectiveAttempts, maxAttempts: effectiveMaxAttempts } =
+        getEffectiveAttempts(host);
       const canPair =
-        host.linkState === 'PENDING_SYNC' && host.online && host.attempts < host.maxAttempts;
+        !state.sessionExpired &&
+        host.linkState === 'PENDING_SYNC' &&
+        host.online &&
+        effectiveAttempts < effectiveMaxAttempts;
 
       const cardClasses = ['host-card'];
       if (isLinked) cardClasses.push('host-card-linked');
@@ -320,6 +529,13 @@
           el('p', {
             class: 'hint',
             text: `Session active (${host.linkedProfile || host.desiredProfile}). Ready to use in T3.`,
+          }),
+        );
+      } else if (state.sessionExpired) {
+        bodyNodes.push(
+          el('p', {
+            class: 'hint',
+            text: 'Session expired before this host was paired. Create a new sync session in t3-hub.',
           }),
         );
       } else if (host.linkState === 'PENDING_APPROVAL') {
@@ -349,8 +565,14 @@
           minted.routes.length - 1,
         );
         const activeRoute = minted.routes[activeIdx] || minted.routes[0];
-        const primaryHref =
-          sess.surface === 'browser' ? activeRoute.pairUrl : activeRoute.deepLink;
+        const rawPrimaryHref =
+          sess.surface === 'browser'
+            ? activeRoute.pairUrl
+            : sess.surface === 'mobile'
+              ? activeRoute.mobileNitroDeepLink || activeRoute.deepLink
+              : activeRoute.deepLink;
+        const primarySafe = isSafeExternalHref(rawPrimaryHref, sess.surface !== 'browser');
+        const browserSafe = isSafeExternalHref(activeRoute.pairUrl, false);
         const primaryText =
           sess.surface === 'browser' ? 'Open in Browser' : 'Open in T3';
 
@@ -363,14 +585,49 @@
                   el('button', {
                     type: 'button',
                     class: idx === activeIdx ? 'route-pill active' : 'route-pill',
+                    'aria-pressed': idx === activeIdx ? 'true' : 'false',
                     text: rt.label ? `${rt.label} (${rt.transportClass})` : rt.transportClass,
                     onclick: () => {
                       state.activeRouteIdxByEnvId.set(host.envId, idx);
-                      render();
+                      render(true);
                     },
                   }),
                 ),
               )
+            : null;
+
+        const primaryActionNode =
+          !isMintedExpired && primarySafe
+            ? el('a', {
+                class: 'btn btn-primary',
+                href: rawPrimaryHref,
+                target: sess.surface === 'browser' ? '_blank' : null,
+                rel: sess.surface === 'browser' ? 'noopener noreferrer' : null,
+                text: primaryText,
+              })
+            : el('button', {
+                type: 'button',
+                class: 'btn btn-primary',
+                disabled: true,
+                text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
+              });
+
+        const secondaryActionNode =
+          sess.surface !== 'browser'
+            ? !isMintedExpired && browserSafe
+              ? el('a', {
+                  class: 'btn btn-secondary',
+                  href: activeRoute.pairUrl,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  text: 'Open in Browser',
+                })
+              : el('button', {
+                  type: 'button',
+                  class: 'btn btn-secondary',
+                  disabled: true,
+                  text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
+                })
             : null;
 
         bodyNodes.push(
@@ -379,50 +636,42 @@
               el('span', {
                 id: `mint-timer-${host.envId}`,
                 class: 'mono',
-                text: 'Expires in 02:00',
+                text: isMintedExpired ? 'Code expired · mint fresh code' : 'Expires in 02:00',
               }),
               el('span', {
                 class: 'mono',
-                text: `Attempt ${minted.attempts || host.attempts}/${minted.maxAttempts || host.maxAttempts}`,
+                text: `Attempt ${effectiveAttempts}/${effectiveMaxAttempts}`,
               }),
             ]),
             routeSwitcher,
             el('div', { class: 'route-url-caption', text: activeRoute.url }),
-            el('div', { class: 'minted-actions' }, [
-              el('a', {
-                class: 'btn btn-primary',
-                href: primaryHref,
-                target: sess.surface === 'browser' ? '_blank' : null,
-                rel: sess.surface === 'browser' ? 'noopener noreferrer' : null,
-                text: primaryText,
-              }),
-              sess.surface !== 'browser'
-                ? el('a', {
-                    class: 'btn btn-secondary',
-                    href: activeRoute.pairUrl,
-                    target: '_blank',
-                    rel: 'noopener noreferrer',
-                    text: 'Open in Browser',
-                  })
-                : null,
-            ]),
+            el('div', { class: 'minted-actions' }, [primaryActionNode, secondaryActionNode]),
             el('div', { class: 'code-row' }, [
               el('span', { class: 'code-value', text: minted.pairingCode }),
               el('button', {
                 type: 'button',
                 class: 'btn btn-secondary btn-sm',
-                text: 'Copy Code',
+                disabled: isMintedExpired,
+                text: state.copiedEnvId === host.envId ? 'Copied ✓' : 'Copy Code',
                 onclick: async () => {
-                  try {
-                    await navigator.clipboard.writeText(minted.pairingCode);
+                  const copied = await copyTextWithFallback(minted.pairingCode);
+                  if (copied) {
+                    state.copiedEnvId = host.envId;
+                    if (state.copiedTimer) clearTimeout(state.copiedTimer);
+                    state.copiedTimer = setTimeout(() => {
+                      state.copiedEnvId = null;
+                      state.copiedTimer = null;
+                      render(true);
+                    }, 2000);
                     announce(`Copied pairing code for ${host.label}`);
-                  } catch {
-                    announce('Clipboard copy unavailable');
+                    render(true);
+                  } else {
+                    announce('Clipboard copy unavailable; select and copy the code manually.');
                   }
                 },
               }),
             ]),
-            host.attempts < host.maxAttempts
+            effectiveAttempts < effectiveMaxAttempts
               ? el('button', {
                   type: 'button',
                   class: 'btn btn-secondary btn-sm',
@@ -433,7 +682,10 @@
                       : 'Mint Fresh Code',
                   onclick: () => void mintHostJit(host),
                 })
-              : null,
+              : el('p', {
+                  class: 'hint',
+                  text: `Retry limit reached (${effectiveAttempts}/${effectiveMaxAttempts}).`,
+                }),
           ]),
         );
       } else if (canPair) {
@@ -446,8 +698,8 @@
             disabled: Boolean(state.mintingEnvId),
             text: isMinting
               ? 'Generating pairing code…'
-              : host.attempts > 0
-                ? `Retry Pair (${host.attempts}/${host.maxAttempts})`
+              : effectiveAttempts > 0
+                ? `Retry Pair (${effectiveAttempts}/${effectiveMaxAttempts})`
                 : 'Pair Now',
             onclick: () => void mintHostJit(host),
           }),
@@ -456,7 +708,7 @@
         bodyNodes.push(
           el('p', {
             class: 'hint',
-            text: `Maximum pairing attempts (${host.attempts}/${host.maxAttempts}) reached for this session.`,
+            text: `Retry limit reached (${effectiveAttempts}/${effectiveMaxAttempts}) for this session.`,
           }),
         );
       }
@@ -488,7 +740,9 @@
   }
 
   async function pollSession() {
-    if (state.stopped) return;
+    if (state.stopped || state.pollInFlight) return;
+    state.pollInFlight = true;
+    let nextDelayMs = 3000;
     try {
       const data = await enrollApi(
         `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionId)}`,
@@ -500,6 +754,7 @@
         if (h.linkState === 'LINKED') {
           if (state.mintedByEnvId.has(h.envId)) {
             state.mintedByEnvId.delete(h.envId);
+            state.expiredMintedEnvIds.delete(h.envId);
           }
           if (!state.previousLinkedEnvIds.has(h.envId) && state.session !== null) {
             newlyPairedHost = h;
@@ -509,7 +764,8 @@
       }
 
       state.session = data;
-      render();
+      $('poll-indicator').textContent = data.allPaired ? 'Completed' : 'Live sync · 3s';
+      render(false);
 
       if (newlyPairedHost) {
         announce(`${newlyPairedHost.label} paired successfully.`);
@@ -525,14 +781,26 @@
         announce('All matched hosts are paired.');
       }
     } catch (err) {
-      if (
+      if (err.status === 429) {
+        const retrySec = err.retryAfterSeconds || 5;
+        nextDelayMs = retrySec * 1000;
+        const indicator = $('poll-indicator');
+        if (indicator) {
+          indicator.textContent = `Rate limited · retry in ${retrySec}s`;
+        }
+        announce(`Rate limited; retrying status sync in ${retrySec} seconds.`);
+      } else if (
         err.status === 401 ||
         err.status === 403 ||
         err.status === 404 ||
-        err.status === 409 ||
-        err.status === 429
+        err.status === 409
       ) {
         showError('Enrollment session unavailable', err.message);
+      }
+    } finally {
+      state.pollInFlight = false;
+      if (!state.stopped) {
+        scheduleNextPoll(nextDelayMs);
       }
     }
   }
@@ -548,7 +816,6 @@
 
     await pollSession();
     if (!state.stopped) {
-      state.pollTimer = setInterval(() => void pollSession(), 3000);
       state.tickTimer = setInterval(() => updateCountdowns(), 1000);
     }
   }

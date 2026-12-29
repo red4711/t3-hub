@@ -2528,6 +2528,23 @@ input::placeholder {
   align-items: start;
 }
 
+@media (max-width: 720px) {
+  .enroll-session-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.enroll-mobile-bind-warning {
+  margin: 0;
+  font-size: 12px;
+  color: var(--warn-text);
+  text-align: center;
+}
+
+.onboard-picker-locked {
+  opacity: 0.6;
+}
+
 .enroll-qr-col {
   display: flex;
   flex-direction: column;

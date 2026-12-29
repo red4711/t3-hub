@@ -7,6 +7,7 @@ import {
   TailscaleLocalApiWhoIs,
   authorizeOwnerWhoIs,
   authorizeWorkerWhoIs,
+  canonicalizePeerIp,
   extractRightmostForwardedIp,
 } from '../src/auth/whois.ts';
 import { makeTempDir } from './helpers.ts';
@@ -25,6 +26,38 @@ describe('whois: X-Forwarded-For spoofing defense & Tailscale LocalAPI', () => {
     assert.equal(extractRightmostForwardedIp('100.64.0.9:12345'), '100.64.0.9');
     assert.equal(extractRightmostForwardedIp(undefined), null);
     assert.equal(extractRightmostForwardedIp('100.64.0.1, not-an-ip'), null);
+
+    // P0-3: IPv4-mapped IPv6 (dotted, uppercase, expanded, hex) and IPv6 expanded/compressed canonicalize identically
+    for (const alias of [
+      '100.64.95.10',
+      '::ffff:100.64.95.10',
+      '::FFFF:100.64.95.10',
+      '0:0:0:0:0:ffff:100.64.95.10',
+      '::ffff:6440:5f0a',
+      '[::ffff:100.64.95.10]:44321',
+    ]) {
+      assert.equal(
+        extractRightmostForwardedIp(`198.51.100.1, ${alias}`),
+        '100.64.95.10',
+        `Expected ${alias} to canonicalize to 100.64.95.10`,
+      );
+      assert.equal(
+        canonicalizePeerIp(alias.replace(/^\[|\]:\d+$/g, '')),
+        '100.64.95.10',
+      );
+    }
+    assert.equal(
+      extractRightmostForwardedIp('fd7a:115c:a1e0::1'),
+      'fd7a:115c:a1e0::1',
+    );
+    assert.equal(
+      extractRightmostForwardedIp('fd7a:115c:a1e0:0:0:0:0:1'),
+      'fd7a:115c:a1e0::1',
+    );
+    assert.equal(
+      extractRightmostForwardedIp('FD7A:115C:A1E0:0000:0000:0000:0000:0001'),
+      'fd7a:115c:a1e0::1',
+    );
   });
 
   it('enforces owner vs tagged-node authorization rules', () => {

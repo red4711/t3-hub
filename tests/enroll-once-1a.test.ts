@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
@@ -383,14 +384,40 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
       assert.equal(approveRes.status, 200);
       assert.equal(server.db.getDeviceEnvLink(ownerDev.id, pendingEnv.id)?.state, 'PENDING_SYNC');
 
-      // Owner denies -> transitions to DENIED
-      const denyRes = await unixRequest(adminSock, {
+      // P1-2: Denying an already-approved PENDING_SYNC link MUST fail with 409 invalid_link_state
+      const denyApprovedRes = await unixRequest(adminSock, {
         method: 'POST',
         path: `/hub/api/v1/devices/${ownerDev.id}/links/${pendingEnv.id}/deny`,
         body: {},
       });
+      assert.equal(denyApprovedRes.status, 409);
+      assert.equal(denyApprovedRes.json?.['error'], 'invalid_link_state');
+
+      // Owner denies a separate PENDING_APPROVAL link -> transitions to DENIED
+      const pendingDenyEnv = await seedEnv(server.db, {
+        id: 'env-lane1-deny',
+        label: 'ws-lane1-deny',
+        primaryUrl: 'https://ws-lane1-deny.example.ts.net',
+        trustTier: 'workstation',
+        status: 'quarantined',
+        quarantineReason: 'lane1_pending',
+      });
+      await server.core.execute(
+        'env.update',
+        { kind: 'agent-token', id: 'token:bot', scopes: ['env:write'] },
+        { id: pendingDenyEnv.id, status: 'active' },
+      );
+      assert.equal(
+        server.db.getDeviceEnvLink(ownerDev.id, pendingDenyEnv.id)?.state,
+        'PENDING_APPROVAL',
+      );
+      const denyRes = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${ownerDev.id}/links/${pendingDenyEnv.id}/deny`,
+        body: {},
+      });
       assert.equal(denyRes.status, 200);
-      assert.equal(server.db.getDeviceEnvLink(ownerDev.id, pendingEnv.id)?.state, 'DENIED');
+      assert.equal(server.db.getDeviceEnvLink(ownerDev.id, pendingDenyEnv.id)?.state, 'DENIED');
 
       // lane1_pending host activation by owner -> auto-creates PENDING_SYNC link directly!
       const ownerLane1 = await seedEnv(server.db, {
@@ -1444,6 +1471,19 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
       assert.equal(covJson.coverage.length, 1, 'device coverage --json must populate coverage from coverageMatrix');
       assert.equal(covJson.coverage[0]?.['deviceId'], created.device.id);
 
+      // P2-4: `onboard session revoke` requires --yes unless --dry-run
+      const revokeNoYes = await runBin(BIN_T3_HUB, [
+        '--socket',
+        adminSock,
+        'onboard',
+        'session',
+        'revoke',
+        created.sessionId,
+        '--json',
+      ]);
+      assert.equal(revokeNoYes.code, 2);
+      assert.match(revokeNoYes.stderr + revokeNoYes.stdout, /confirmation_required/i);
+
       const revokeCli = await runBin(BIN_T3_HUB, [
         '--socket',
         adminSock,
@@ -1451,6 +1491,7 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
         'session',
         'revoke',
         created.sessionId,
+        '--yes',
         '--json',
       ]);
       assert.equal(revokeCli.code, 0, revokeCli.stderr);
@@ -1727,6 +1768,1460 @@ describe('Enroll-Once Phase 1A: Unified Backbone, Security, Revocation & Track B
       });
       assert.equal(staleCliCreate.status, 403);
       assert.equal(staleCliCreate.json?.['error'], 'step_up_required');
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // =========================================================================
+  // Phase 1A Hardening Revision Regression Suite (Probes 1-5, 7-8, 10-11, P0/P1/P2)
+  // =========================================================================
+
+  it('Probe 1 (P0-1): onboard.mint enforces deviceFanout freeze (owner + t3h_ agent), pre/post-mint revocation race re-checks, and resolveControlUrl', async () => {
+    const tmpDir = makeTempDir('t3-hub-probe1-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const config = makeTestConfig(tmpDir, { adminSocketPath: adminSock });
+    const ownerIp = '100.64.91.10';
+    const agentIp = '100.64.91.20';
+    const whois = makeMockWhoIs({
+      [ownerIp]: {
+        peerIp: ownerIp,
+        nodeStableId: 'node-owner-p1',
+        nodeName: 'owner-p1.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+      [agentIp]: {
+        peerIp: agentIp,
+        nodeStableId: 'node-agent-p1',
+        nodeName: 'agent-p1.example.ts.net',
+        nodeTags: ['tag:t3-agent'],
+        userLogin: null,
+        capMap: {},
+      },
+    });
+
+    let slowMintStarted!: () => void;
+    let releaseSlowMint!: () => void;
+    const slowMintStartedPromise = new Promise<void>((r) => {
+      slowMintStarted = r;
+    });
+    const releaseSlowMintPromise = new Promise<void>((r) => {
+      releaseSlowMint = r;
+    });
+    let enableSlowMint = false;
+    const mintedUrls: string[] = [];
+    const revokedLinkIds: string[] = [];
+    let tokenSeq = 0;
+
+    const mockT3 = {
+      async createPairingToken(url: string) {
+        mintedUrls.push(url);
+        tokenSeq += 1;
+        const id = `pl-p1-${tokenSeq}`;
+        if (enableSlowMint) {
+          slowMintStarted();
+          await releaseSlowMintPromise;
+        }
+        return {
+          id,
+          credential: `cred-${id}`,
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        };
+      },
+      async revokePairingLink(_url: string, _auth: unknown, linkId: string) {
+        revokedLinkIds.push(linkId);
+        return { revoked: true };
+      },
+      async revokeClientSession() {
+        return { revoked: true };
+      },
+      async getAuthAccessSnapshot(): Promise<AuthAccessSnapshot> {
+        return { clientSessions: [], pairingLinks: [], connectDevices: [] };
+      },
+    } as unknown as T3Client;
+
+    const server = new HubServer({ config, whois, t3Client: mockT3 });
+    try {
+      const sock = await server.listenUnix(config.socketPath);
+      await server.listenAdminUnix(adminSock);
+      const wsEnv = await seedEnv(server.db, {
+        id: 'env-p1-ws',
+        label: 'ws-p1',
+        primaryUrl: 'https://ws-p1.example.ts.net',
+        trustTier: 'workstation',
+      });
+
+      // Create t3h_ agent token with onboard:create scope
+      const createdTok = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/tokens',
+        body: {
+          label: 'probe1-agent',
+          bindingType: 'stable_id',
+          bindingValue: 'node-agent-p1',
+          scopes: ['onboard:create'],
+        },
+      });
+      assert.equal(createdTok.status, 201);
+      const agentBearer = String(createdTok.json?.['token']);
+
+      // Freeze deviceFanout via lockdown
+      const lockRes = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/lockdown',
+        body: { dryRun: false },
+      });
+      assert.equal(lockRes.status, 200);
+      assert.equal(server.db.getReconcileFrozen().deviceFanout, true);
+
+      // Owner onboard.mint (real + dryRun) MUST fail 403 device_fanout_frozen
+      const ownerBlocked = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/mint',
+        body: { deviceName: 'Frozen Owner', scopeProfile: 'operate', environmentIds: [wsEnv.id] },
+      });
+      assert.equal(ownerBlocked.status, 403);
+      assert.equal(ownerBlocked.json?.['error'], 'device_fanout_frozen');
+
+      const ownerDryBlocked = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/mint',
+        body: {
+          deviceName: 'Frozen Owner Dry',
+          scopeProfile: 'operate',
+          environmentIds: [wsEnv.id],
+          dryRun: true,
+        },
+      });
+      assert.equal(ownerDryBlocked.status, 403);
+      assert.equal(ownerDryBlocked.json?.['error'], 'device_fanout_frozen');
+
+      // t3h_ agent onboard.mint MUST ALSO fail 403 device_fanout_frozen
+      const agentBlocked = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/mint',
+        headers: {
+          'x-forwarded-for': agentIp,
+          authorization: `Bearer ${agentBearer}`,
+        },
+        body: { deviceName: 'Frozen Agent', scopeProfile: 'read-only', environmentIds: [wsEnv.id] },
+      });
+      assert.equal(agentBlocked.status, 403);
+      assert.equal(agentBlocked.json?.['error'], 'device_fanout_frozen');
+
+      // Unfreeze, seed a device, and race slow onboard.mint against device.panic_revoke!
+      await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/mesh/unfreeze',
+        body: {},
+      });
+      const dev = server.db.upsertDevice({
+        id: 'aa91',
+        label: 'Race Mint-aa91',
+        surface: 'desktop',
+        defaultProfile: 'operate',
+        policyPreset: 'manual',
+        fanoutMode: 'manual',
+      });
+
+      enableSlowMint = true;
+      const mintPromise = unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/mint',
+        body: { deviceId: dev.id, scopeProfile: 'operate', environmentIds: [wsEnv.id] },
+      });
+      await slowMintStartedPromise;
+
+      const panicPromise = unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${dev.id}/revoke`,
+        body: {},
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      releaseSlowMint();
+
+      const [mintRes, panicRes] = await Promise.all([mintPromise, panicPromise]);
+      assert.equal(panicRes.status, 200);
+      assert.equal(mintRes.status, 409, 'Racing onboard.mint MUST fail closed with 409');
+      assert.equal(mintRes.json?.['error'], 'device_revoked_or_frozen');
+      assert.ok(
+        revokedLinkIds.includes('pl-p1-1'),
+        'Post-mint race MUST immediately revoke newly minted pairing link',
+      );
+      assert.ok(
+        mintedUrls.includes(wsEnv.primary_url),
+        'onboard.mint must call resolveControlUrl for pairing token mint',
+      );
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Probe 2 (P0-2): /mint-host rejects quarantined/decommissioning/needs_reauth/observe_only with 409 env_not_eligible; /claim skips needs_reauth; lost_host cleans device_env_links & onboard_session_hosts', async () => {
+    const tmpDir = makeTempDir('t3-hub-probe2-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const config = makeTestConfig(tmpDir, { adminSocketPath: adminSock });
+    const phoneIp = '100.64.92.10';
+    const whois = makeMockWhoIs({
+      [phoneIp]: {
+        peerIp: phoneIp,
+        nodeStableId: 'node-phone-p2',
+        nodeName: 'phone-p2.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+    });
+
+    const revokedLinkIds: string[] = [];
+    let seq = 0;
+    const mockT3 = {
+      async createPairingToken() {
+        seq += 1;
+        return {
+          id: `pl-p2-${seq}`,
+          credential: `cred-p2-${seq}`,
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        };
+      },
+      async revokePairingLink(_url: string, _auth: unknown, linkId: string) {
+        revokedLinkIds.push(linkId);
+        return { revoked: true };
+      },
+      async revokeClientSession() {
+        return { revoked: true };
+      },
+      async getAuthAccessSnapshot(): Promise<AuthAccessSnapshot> {
+        return { clientSessions: [], pairingLinks: [], connectDevices: [] };
+      },
+    } as unknown as T3Client;
+
+    const server = new HubServer({ config, whois, t3Client: mockT3 });
+    try {
+      const sock = await server.listenUnix(config.socketPath);
+      await server.listenAdminUnix(adminSock);
+
+      const envLost = await seedEnv(server.db, {
+        id: 'env-p2-lost',
+        label: 'ws-p2-lost',
+        primaryUrl: 'https://ws-p2-lost.example.ts.net',
+        trustTier: 'workstation',
+      });
+      const envDecomm = await seedEnv(server.db, {
+        id: 'env-p2-decomm',
+        label: 'ws-p2-decomm',
+        primaryUrl: 'https://ws-p2-decomm.example.ts.net',
+        trustTier: 'workstation',
+      });
+      const envReauth = await seedEnv(server.db, {
+        id: 'env-p2-reauth',
+        label: 'ws-p2-reauth',
+        primaryUrl: 'https://ws-p2-reauth.example.ts.net',
+        trustTier: 'workstation',
+      });
+      const envObs = await seedEnv(server.db, {
+        id: 'env-p2-obs',
+        label: 'ws-p2-obs',
+        primaryUrl: 'https://ws-p2-obs.example.ts.net',
+        trustTier: 'workstation',
+      });
+      const envKeep = await seedEnv(server.db, {
+        id: 'env-p2-keep',
+        label: 'ws-p2-keep',
+        primaryUrl: 'https://ws-p2-keep.example.ts.net',
+        trustTier: 'workstation',
+      });
+
+      const created = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/sessions',
+        body: {
+          label: 'Probe2 Phone',
+          surface: 'mobile',
+          scopeProfile: 'operate',
+          policyPreset: 'all-enrolled',
+        },
+      });
+      assert.equal(created.status, 201);
+      const { sessionId, ticket } = parseEnrollUrl(String(created.json?.['enrollUrl']));
+      const deviceId = String((created.json?.['device'] as Record<string, unknown>)['id']);
+
+      // Mint 1 link on envLost BEFORE triggering lost_host so onboard_session_hosts holds last_pairing_link_id
+      const preLostMint = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/onboard/sessions/${sessionId}/mint-host`,
+        headers: { 'x-forwarded-for': phoneIp, 'x-t3-hub-enroll-ticket': ticket },
+        body: { envId: envLost.id },
+      });
+      assert.equal(preLostMint.status, 200);
+      const lostLinkId = String(preLostMint.json?.['pairingLinkId']);
+
+      // Trigger lost_host on envLost -> MUST revoke device_env_links, revoke pairing link, and delete onboard_session_hosts!
+      const lostRes = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/environments/${envLost.id}/lost-host`,
+        body: {},
+      });
+      assert.equal(lostRes.status, 200);
+      assert.equal(server.db.getDeviceEnvLink(deviceId, envLost.id)?.state, 'REVOKED');
+      assert.equal(server.db.getOnboardSessionHost(sessionId, envLost.id), null);
+      assert.ok(
+        revokedLinkIds.includes(lostLinkId),
+        'lost_host must best-effort revoke unredeemed session pairing link on lost host',
+      );
+
+      // Re-insert an onboard_session_hosts row for a quarantined host to prove /mint-host itself rejects quarantined 409!
+      server.db.upsertDeviceEnvLink({
+        deviceId,
+        envId: envLost.id,
+        desiredProfile: 'operate',
+        state: 'PENDING_SYNC',
+        approvalStatus: 'approved',
+      });
+      server.db.insertOnboardSessionHost(sessionId, envLost.id);
+
+      // Transition other hosts to decommissioning, needs_reauth, and observe_only
+      server.db.updateEnvironmentPolicy(envDecomm.id, { status: 'decommissioning' });
+      server.db.updateEnvironmentPolicy(envReauth.id, { status: 'needs_reauth' });
+      server.db.updateEnvironmentPolicy(envObs.id, { status: 'observe_only' });
+
+      for (const badEnv of [envLost, envDecomm, envReauth, envObs]) {
+        const res = await unixRequest(sock, {
+          method: 'POST',
+          path: `/hub/api/v1/onboard/sessions/${sessionId}/mint-host`,
+          headers: { 'x-forwarded-for': phoneIp, 'x-t3-hub-enroll-ticket': ticket },
+          body: { envId: badEnv.id },
+        });
+        assert.equal(
+          res.status,
+          409,
+          `Expected 409 env_not_eligible on /mint-host for status=${badEnv.id}`,
+        );
+        assert.equal(res.json?.['error'], 'env_not_eligible');
+      }
+
+      // /claim MUST skip quarantined, decommissioning, needs_reauth, and observe_only, minting ONLY envKeep!
+      const claimRes = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/onboard/sessions/${sessionId}/claim`,
+        headers: { 'x-forwarded-for': phoneIp, 'x-t3-hub-enroll-ticket': ticket },
+        body: {},
+      });
+      assert.equal(claimRes.status, 200);
+      const minted = claimRes.json?.['minted'] as Array<Record<string, unknown>>;
+      const failed = claimRes.json?.['failed'] as Array<Record<string, unknown>>;
+      assert.deepEqual(
+        minted.map((m) => m['envId']),
+        [envKeep.id],
+      );
+      const failByEnv = new Map(failed.map((f) => [String(f['envId']), String(f['reason'])]));
+      assert.equal(failByEnv.get(envLost.id), 'status_quarantined');
+      assert.equal(failByEnv.get(envDecomm.id), 'status_decommissioning');
+      assert.equal(failByEnv.get(envReauth.id), 'status_needs_reauth');
+      assert.equal(failByEnv.get(envObs.id), 'status_observe_only');
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Probe 3 (P0-3): canonical IPv4-mapped/IPv6 aliases share SQLite-backed bounded rate limit, survive restart, and NEVER lock out distinct valid owner IP', async () => {
+    const tmpDir = makeTempDir('t3-hub-probe3-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const dbPath = path.join(tmpDir, 'hub.db');
+    const config = makeTestConfig(tmpDir, { dbPath, adminSocketPath: adminSock });
+    const attackerIp = '100.64.95.10';
+    const ownerIp = '100.64.95.99';
+    const ipv6Canonical = 'fd7a:115c:a1e0::1';
+    const whois = makeMockWhoIs({
+      [attackerIp]: {
+        peerIp: attackerIp,
+        nodeStableId: 'node-attacker-p3',
+        nodeName: 'attacker-p3.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+      [ownerIp]: {
+        peerIp: ownerIp,
+        nodeStableId: 'node-owner-p3',
+        nodeName: 'owner-p3.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+      [ipv6Canonical]: {
+        peerIp: ipv6Canonical,
+        nodeStableId: 'node-v6-p3',
+        nodeName: 'v6-p3.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+    });
+
+    const mockT3 = {
+      async createPairingToken() {
+        return {
+          id: 'pl-p3',
+          credential: 'cred-p3',
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        };
+      },
+      async revokePairingLink() {
+        return { revoked: true };
+      },
+      async getAuthAccessSnapshot(): Promise<AuthAccessSnapshot> {
+        return { clientSessions: [], pairingLinks: [], connectDevices: [] };
+      },
+    } as unknown as T3Client;
+
+    let nowMs = Date.now();
+    let server = new HubServer({ config, whois, t3Client: mockT3, nowFn: () => nowMs });
+    try {
+      let sock = await server.listenUnix(config.socketPath);
+      await server.listenAdminUnix(adminSock);
+      await seedEnv(server.db, {
+        id: 'env-p3-1',
+        label: 'ws-p3',
+        primaryUrl: 'https://ws-p3.example.ts.net',
+        trustTier: 'workstation',
+      });
+
+      const created = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/sessions',
+        body: { label: 'Owner Phone', surface: 'mobile', scopeProfile: 'operate' },
+      });
+      assert.equal(created.status, 201);
+      const { sessionId, ticket } = parseEnrollUrl(String(created.json?.['enrollUrl']));
+
+      // Rotate across 5 IPv4-mapped/canonical aliases (4 failures each = 20 total in ONE shared SQLite bucket!)
+      const aliases = [
+        '100.64.95.10',
+        '::ffff:100.64.95.10',
+        '::FFFF:100.64.95.10',
+        '0:0:0:0:0:ffff:100.64.95.10',
+        '::ffff:6440:5f0a',
+      ];
+      for (let i = 0; i < 20; i++) {
+        const res = await unixRequest(sock, {
+          method: 'GET',
+          path: `/hub/api/v1/onboard/sessions/nonexistent-${i}`,
+          headers: {
+            'x-forwarded-for': aliases[i % aliases.length]!,
+            'x-t3-hub-enroll-ticket': 'bad-ticket',
+          },
+        });
+        assert.equal(res.status, 401);
+      }
+
+      // 21st attempt from ANY alias hits 429 + Retry-After!
+      const throttled = await unixRequest(sock, {
+        method: 'GET',
+        path: '/hub/api/v1/onboard/sessions/nonexistent-21',
+        headers: {
+          'x-forwarded-for': '::FFFF:100.64.95.10',
+          'x-t3-hub-enroll-ticket': 'bad-ticket',
+        },
+      });
+      assert.equal(throttled.status, 429);
+      assert.ok(Number(throttled.headers['retry-after']) >= 1);
+
+      // CRITICAL (no owner lockout DoS): distinct valid owner IP with valid ticket STILL gets 200!
+      const ownerOk = await unixRequest(sock, {
+        method: 'GET',
+        path: `/hub/api/v1/onboard/sessions/${sessionId}`,
+        headers: {
+          'x-forwarded-for': ownerIp,
+          'x-t3-hub-enroll-ticket': ticket,
+        },
+      });
+      assert.equal(ownerOk.status, 200, 'Distinct valid owner IP MUST NOT be locked out by attacker IP flood');
+
+      // IPv6 compressed + expanded share the same bucket too
+      const v6Aliases = ['fd7a:115c:a1e0::1', 'fd7a:115c:a1e0:0:0:0:0:1'];
+      for (let i = 0; i < 20; i++) {
+        const r = await unixRequest(sock, {
+          method: 'GET',
+          path: `/hub/api/v1/onboard/sessions/v6-miss-${i}`,
+          headers: {
+            'x-forwarded-for': v6Aliases[i % 2]!,
+            'x-t3-hub-enroll-ticket': 'bad',
+          },
+        });
+        assert.equal(r.status, 401);
+      }
+      const v6Throttled = await unixRequest(sock, {
+        method: 'GET',
+        path: '/hub/api/v1/onboard/sessions/v6-miss-21',
+        headers: {
+          'x-forwarded-for': 'fd7a:115c:a1e0:0:0:0:0:1',
+          'x-t3-hub-enroll-ticket': 'bad',
+        },
+      });
+      assert.equal(v6Throttled.status, 429);
+
+      // Verify SQLite persistence across HubServer restart!
+      await server.close();
+      server = new HubServer({ config, whois, t3Client: mockT3, nowFn: () => nowMs });
+      sock = await server.listenUnix(config.socketPath);
+      const afterRestart = await unixRequest(sock, {
+        method: 'GET',
+        path: '/hub/api/v1/onboard/sessions/after-restart',
+        headers: {
+          'x-forwarded-for': attackerIp,
+          'x-t3-hub-enroll-ticket': 'bad',
+        },
+      });
+      assert.equal(afterRestart.status, 429, 'SQLite rate limit MUST survive HubServer restart');
+
+      // Verify bounded key cap eviction in auth_rate_limits
+      for (let i = 0; i < 10; i++) {
+        server.db.consumeAuthRateLimit(`test:flood:ip:${i}`, nowMs + i * 10, 60_000, 5, 5);
+      }
+      assert.ok(
+        server.db.countAuthRateLimits() <= 5,
+        `auth_rate_limits must stay bounded at cap (got ${server.db.countAuthRateLimits()})`,
+      );
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Probe 4 & Probe 5 (P1-1, P1-2): session.create preserves PENDING_APPROVAL & skips DENIED unless audited override; missingEnvIds respects policy_preset; device.link.approve|deny lock, state/freeze/env guards & validating dryRun', async () => {
+    const tmpDir = makeTempDir('t3-hub-probe45-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const config = makeTestConfig(tmpDir, { adminSocketPath: adminSock });
+    const whois = makeMockWhoIs({});
+    const mockT3 = {
+      async createPairingToken() {
+        return {
+          id: 'pl-p45',
+          credential: 'cred-p45',
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        };
+      },
+      async revokePairingLink() {
+        return { revoked: true };
+      },
+      async getAuthAccessSnapshot(): Promise<AuthAccessSnapshot> {
+        return { clientSessions: [], pairingLinks: [], connectDevices: [] };
+      },
+    } as unknown as T3Client;
+
+    const server = new HubServer({ config, whois, t3Client: mockT3 });
+    try {
+      await server.listenAdminUnix(adminSock);
+      const coreEnv = await seedEnv(server.db, {
+        id: 'env-p45-core',
+        label: 'core-p45',
+        primaryUrl: 'https://core-p45.example.ts.net',
+        trustTier: 'core',
+      });
+      const wsEnv = await seedEnv(server.db, {
+        id: 'env-p45-ws',
+        label: 'ws-p45',
+        primaryUrl: 'https://ws-p45.example.ts.net',
+        trustTier: 'workstation',
+      });
+      const wsDeniedEnv = await seedEnv(server.db, {
+        id: 'env-p45-denied',
+        label: 'ws-p45-denied',
+        primaryUrl: 'https://ws-p45-denied.example.ts.net',
+        trustTier: 'workstation',
+      });
+      const wsPendingEnv = await seedEnv(server.db, {
+        id: 'env-p45-pending',
+        label: 'ws-p45-pending',
+        primaryUrl: 'https://ws-p45-pending.example.ts.net',
+        trustTier: 'workstation',
+      });
+      const wsRevokedEnv = await seedEnv(server.db, {
+        id: 'env-p45-revoked',
+        label: 'ws-p45-revoked',
+        primaryUrl: 'https://ws-p45-revoked.example.ts.net',
+        trustTier: 'workstation',
+      });
+
+      const coreOnlyDev = server.db.upsertDevice({
+        id: 'cc11',
+        label: 'CoreOnly-cc11',
+        surface: 'desktop',
+        defaultProfile: 'operate',
+        policyPreset: 'core-only',
+        fanoutMode: 'continuous',
+      });
+      const allDev = server.db.upsertDevice({
+        id: 'dd22',
+        label: 'AllEnrolled-dd22',
+        surface: 'mobile',
+        defaultProfile: 'operate',
+        policyPreset: 'all-enrolled',
+        fanoutMode: 'continuous',
+      });
+      server.db.upsertDeviceEnvLink({
+        deviceId: allDev.id,
+        envId: wsDeniedEnv.id,
+        desiredProfile: 'none',
+        state: 'DENIED',
+        approvalStatus: 'denied',
+      });
+      server.db.upsertDeviceEnvLink({
+        deviceId: allDev.id,
+        envId: wsPendingEnv.id,
+        desiredProfile: 'operate',
+        state: 'PENDING_APPROVAL',
+        approvalStatus: 'pending',
+      });
+      server.db.upsertDeviceEnvLink({
+        deviceId: allDev.id,
+        envId: wsRevokedEnv.id,
+        desiredProfile: 'operate',
+        state: 'REVOKED',
+        approvalStatus: 'approved',
+      });
+
+      // P1-1: handleListDevices missingEnvIds respects policy_preset & excludes PENDING_APPROVAL/DENIED/REVOKED
+      const listRes = await unixRequest(adminSock, {
+        method: 'GET',
+        path: '/hub/api/v1/devices',
+      });
+      assert.equal(listRes.status, 200);
+      const cov = listRes.json?.['coverageMatrix'] as Array<Record<string, unknown>>;
+      const coreCov = cov.find((c) => c['deviceId'] === coreOnlyDev.id);
+      assert.deepEqual(
+        coreCov?.['missingEnvIds'],
+        [coreEnv.id],
+        'core-only device missingEnvIds must only include core hosts',
+      );
+      const allCov = cov.find((c) => c['deviceId'] === allDev.id);
+      assert.deepEqual(
+        (allCov?.['missingEnvIds'] as string[]).sort(),
+        [coreEnv.id, wsEnv.id].sort(),
+        'missingEnvIds must exclude PENDING_APPROVAL, DENIED, and REVOKED links',
+      );
+
+      // P1-1: onboard.session.create(deviceId) preserves PENDING_APPROVAL & skips DENIED by default!
+      const syncRes = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/sessions',
+        body: {
+          deviceId: allDev.id,
+          policyPreset: 'manual',
+          environmentIds: [wsEnv.id, wsPendingEnv.id, wsDeniedEnv.id],
+        },
+      });
+      assert.equal(syncRes.status, 201);
+      const syncHosts = (syncRes.json?.['hosts'] as Array<Record<string, unknown>>).map((h) => h['envId']);
+      assert.ok(syncHosts.includes(wsEnv.id));
+      assert.ok(syncHosts.includes(wsPendingEnv.id));
+      assert.ok(!syncHosts.includes(wsDeniedEnv.id), 'DENIED link must NOT be resurrected without overrideDenied');
+      assert.equal(
+        server.db.getDeviceEnvLink(allDev.id, wsPendingEnv.id)?.state,
+        'PENDING_APPROVAL',
+        'PENDING_APPROVAL link must NEVER be auto-approved by session.create',
+      );
+      assert.equal(server.db.getDeviceEnvLink(allDev.id, wsDeniedEnv.id)?.state, 'DENIED');
+
+      // Explicit audited overrideDenied: true resurrects DENIED link and writes audit entry
+      const overrideRes = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/sessions',
+        body: {
+          deviceId: allDev.id,
+          policyPreset: 'manual',
+          environmentIds: [wsDeniedEnv.id],
+          overrideDenied: true,
+        },
+      });
+      assert.equal(overrideRes.status, 201);
+      assert.equal(server.db.getDeviceEnvLink(allDev.id, wsDeniedEnv.id)?.state, 'PENDING_SYNC');
+      const overrideAudit = server.db.listAuditLog({ limit: 20 }).find((a) => a.action === 'device.link.denied_override');
+      assert.ok(overrideAudit, 'overrideDenied must record audited device.link.denied_override entry');
+
+      // P1-2: device.link.approve cannot resurrect REVOKED, deny cannot overwrite LINKED; dryRun validates!
+      server.db.upsertDeviceEnvLink({
+        deviceId: allDev.id,
+        envId: wsEnv.id,
+        desiredProfile: 'operate',
+        linkedProfile: 'operate',
+        state: 'LINKED',
+        approvalStatus: 'approved',
+      });
+
+      const approveRevoked = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${allDev.id}/links/${wsRevokedEnv.id}/approve`,
+        body: {},
+      });
+      assert.equal(approveRevoked.status, 409);
+      assert.equal(approveRevoked.json?.['error'], 'invalid_link_state');
+
+      const approveRevokedDry = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${allDev.id}/links/${wsRevokedEnv.id}/approve`,
+        body: { dryRun: true },
+      });
+      assert.equal(approveRevokedDry.status, 409);
+      assert.equal(approveRevokedDry.json?.['error'], 'invalid_link_state');
+
+      const denyLinked = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${allDev.id}/links/${wsEnv.id}/deny`,
+        body: {},
+      });
+      assert.equal(denyLinked.status, 409);
+      assert.equal(denyLinked.json?.['error'], 'invalid_link_state');
+
+      const denyLinkedDry = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${allDev.id}/links/${wsEnv.id}/deny`,
+        body: { dryRun: true },
+      });
+      assert.equal(denyLinkedDry.status, 409);
+      assert.equal(denyLinkedDry.json?.['error'], 'invalid_link_state');
+
+      // Approve rejected when deviceFanout frozen (both real and dryRun)
+      server.db.setReconcileFrozen({
+        deviceFanout: true,
+        peerLinks: false,
+        frozenAt: new Date().toISOString(),
+        frozenBy: 'test',
+      });
+      const approveFrozen = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${allDev.id}/links/${wsPendingEnv.id}/approve`,
+        body: { dryRun: true },
+      });
+      assert.equal(approveFrozen.status, 403);
+      assert.equal(approveFrozen.json?.['error'], 'device_fanout_frozen');
+
+      // Unfreeze, quarantine wsPendingEnv -> approve rejected with 409 env_not_eligible
+      server.db.setReconcileFrozen({
+        deviceFanout: false,
+        peerLinks: false,
+        frozenAt: null,
+        frozenBy: null,
+      });
+      server.db.updateEnvironmentPolicy(wsPendingEnv.id, { status: 'quarantined' });
+      const approveQuarantined = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/devices/${allDev.id}/links/${wsPendingEnv.id}/approve`,
+        body: {},
+      });
+      assert.equal(approveQuarantined.status, 409);
+      assert.equal(approveQuarantined.json?.['error'], 'env_not_eligible');
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Probe 7 (P1-3): MeshReconciler re-checks peerLinks freeze mid-cycle and post-mint, revoking newly minted orphan link and aborting peerLinks.link', async () => {
+    const tmpDir = makeTempDir('t3-hub-probe7-');
+    const config = makeTestConfig(tmpDir);
+    const whois = makeMockWhoIs({});
+
+    let linkPeerCalls = 0;
+    const revokedPairingLinks: string[] = [];
+    let freezeOnFirstMint = true;
+
+    let server!: HubServer;
+    const mockT3 = {
+      async probeWellKnown(url: string) {
+        const label = url.includes('core-a') ? 'core-a' : url.includes('core-b') ? 'core-b' : 'core-c';
+        return {
+          environmentId: `t3-env-m-${label.slice(-1)}`,
+          label,
+          serverVersion: '0.1.16',
+          orchestrationProtocolVersion: 2,
+          platform: { os: 'linux' },
+          capabilities: {},
+        };
+      },
+      async getAuthSession(url: string) {
+        const suffix = url.includes('core-a') ? 'a' : url.includes('core-b') ? 'b' : 'c';
+        return {
+          authenticated: true,
+          sessionId: `hub-sid-env-m-${suffix}`,
+          permissions: ['access:read', 'access:write'],
+        };
+      },
+      async openRpcSession() {
+        return {
+          async getSettings() {
+            return { linkedEnvironmentsEnabled: true };
+          },
+          async updateSettings() {
+            return { ok: true };
+          },
+          async listPeerLinks() {
+            return { links: [] };
+          },
+          async getAuthAccessSnapshot(): Promise<AuthAccessSnapshot> {
+            return { clientSessions: [], pairingLinks: [], connectDevices: [] };
+          },
+          async linkPeer() {
+            linkPeerCalls += 1;
+            return { ok: true };
+          },
+          async unlinkPeer() {
+            return { removed: true };
+          },
+          close() {},
+        };
+      },
+      async getAuthAccessSnapshot(): Promise<AuthAccessSnapshot> {
+        return { clientSessions: [], pairingLinks: [], connectDevices: [] };
+      },
+      async createPairingToken() {
+        if (freezeOnFirstMint) {
+          freezeOnFirstMint = false;
+          // Simulate concurrent lockdown setting peerLinks freeze while createPairingToken is in flight!
+          server.db.setReconcileFrozen({
+            deviceFanout: true,
+            peerLinks: true,
+            frozenAt: new Date().toISOString(),
+            frozenBy: 'concurrent-lockdown',
+          });
+        }
+        return {
+          id: 'pl-mesh-race-1',
+          credential: 'cred-mesh-race-1',
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        };
+      },
+      async revokePairingLink(_url: string, _auth: unknown, linkId: string) {
+        revokedPairingLinks.push(linkId);
+        return { revoked: true };
+      },
+    } as unknown as T3Client;
+
+    server = new HubServer({
+      config,
+      whois,
+      t3Client: mockT3,
+      dnsLookup: async () => [{ address: '100.64.97.10', family: 4 }],
+      pingFetchFn: async () => ({ ok: true, status: 200, latencyMs: 1 }),
+    });
+    try {
+      await seedEnv(server.db, {
+        id: 'env-m-a',
+        label: 'core-a',
+        primaryUrl: 'https://core-a.example.ts.net',
+        trustTier: 'core',
+      });
+      await seedEnv(server.db, {
+        id: 'env-m-b',
+        label: 'core-b',
+        primaryUrl: 'https://core-b.example.ts.net',
+        trustTier: 'core',
+      });
+      await seedEnv(server.db, {
+        id: 'env-m-c',
+        label: 'core-c',
+        primaryUrl: 'https://core-c.example.ts.net',
+        trustTier: 'core',
+      });
+
+      await server.reconciler.reconcileNow({ actor: 'test-probe7' });
+      assert.equal(linkPeerCalls, 0, 'peerLinks.link MUST NOT be called after mid-mint peerLinks freeze');
+      assert.deepEqual(
+        revokedPairingLinks,
+        ['pl-mesh-race-1'],
+        'Orphan pairing link minted before post-mint freeze check MUST be revoked immediately',
+      );
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Probe 8 (P1-4): continuous fan-out triggers on 2-step Lane-1 promotion, observe_only -> active, active trust_tier upgrade (with agent PENDING_APPROVAL), and persistent worker join', async () => {
+    const tmpDir = makeTempDir('t3-hub-probe8-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const config = makeTestConfig(tmpDir, { adminSocketPath: adminSock });
+    const workerIp = '100.64.98.50';
+    const whois = makeMockWhoIs({
+      [workerIp]: {
+        peerIp: workerIp,
+        nodeStableId: 'node-worker-p8',
+        nodeName: 'worker-p8.example.ts.net',
+        nodeTags: ['tag:t3-worker'],
+        userLogin: null,
+        capMap: {},
+      },
+    });
+
+    const mockT3 = {
+      async probeWellKnown() {
+        return {
+          environmentId: 't3-env-worker-p8',
+          label: 'worker-p8',
+          serverVersion: '0.1.16',
+          orchestrationProtocolVersion: 2,
+          platform: { os: 'linux' },
+          capabilities: {},
+        };
+      },
+      async exchangeBootstrap() {
+        return {
+          accessToken: 'tok-worker-p8',
+          sessionId: 'hub-sid-worker-p8',
+          tokenExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          renewalWindowExpiresAt: new Date(Date.now() + 25 * 86_400_000).toISOString(),
+        };
+      },
+      async getAuthSession() {
+        return { authenticated: true, sessionId: 'hub-sid-worker-p8', scopes: ['orchestration:read'] };
+      },
+      async getAuthAccessSnapshot(): Promise<AuthAccessSnapshot> {
+        return { clientSessions: [], pairingLinks: [], connectDevices: [] };
+      },
+    } as unknown as T3Client;
+
+    const server = new HubServer({
+      config,
+      whois,
+      t3Client: mockT3,
+      dnsLookup: async () => [{ address: workerIp, family: 4 }],
+      workerUrlResolver: () => 'https://worker-p8.example.ts.net',
+    });
+    try {
+      const sock = await server.listenUnix(config.socketPath);
+      await server.listenAdminUnix(adminSock);
+
+      // Update policy so desktop matches core + workstation + worker for testing persistent worker join!
+      const pol = server.db.getOnboardDefaultPolicy();
+      pol.surfaces.desktop.tiers = ['core', 'workstation', 'worker'];
+      server.db.setOnboardDefaultPolicy(pol);
+
+      const dev = server.db.upsertDevice({
+        id: 'f888',
+        label: 'Continuous Mac-f888',
+        surface: 'desktop',
+        defaultProfile: 'operate',
+        policyPreset: 'all-enrolled',
+        fanoutMode: 'continuous',
+      });
+      const coreOnlyDev = server.db.upsertDevice({
+        id: 'f999',
+        label: 'CoreOnly Mac-f999',
+        surface: 'desktop',
+        defaultProfile: 'operate',
+        policyPreset: 'core-only',
+        fanoutMode: 'continuous',
+      });
+
+      // 1. 2-step Lane-1 promotion: quarantined -> observe_only -> active
+      const twoStep = await seedEnv(server.db, {
+        id: 'env-p8-2step',
+        label: 'ws-2step',
+        primaryUrl: 'https://ws-2step.example.ts.net',
+        trustTier: 'workstation',
+        status: 'quarantined',
+        quarantineReason: 'lane1_pending',
+      });
+      await server.core.execute(
+        'env.update',
+        { kind: 'local-admin', id: 'local-admin' },
+        { id: twoStep.id, status: 'observe_only' },
+      );
+      assert.equal(server.db.getDeviceEnvLink(dev.id, twoStep.id), null);
+      await server.core.execute(
+        'env.update',
+        { kind: 'local-admin', id: 'local-admin' },
+        { id: twoStep.id, status: 'active' },
+      );
+      assert.equal(server.db.getDeviceEnvLink(dev.id, twoStep.id)?.state, 'PENDING_SYNC');
+
+      // 2. Active trust_tier upgrade (sandbox -> workstation) by agent-token MUST gate behind PENDING_APPROVAL for dev,
+      //    and owner upgrade (workstation -> core) triggers PENDING_SYNC for coreOnlyDev!
+      const tierUpgrade = await seedEnv(server.db, {
+        id: 'env-p8-tier',
+        label: 'sb-upgrade',
+        primaryUrl: 'https://sb-upgrade.example.ts.net',
+        trustTier: 'sandbox',
+        status: 'active',
+      });
+      assert.equal(server.db.getDeviceEnvLink(dev.id, tierUpgrade.id), null);
+      assert.equal(server.db.getDeviceEnvLink(coreOnlyDev.id, tierUpgrade.id), null);
+      await server.core.execute(
+        'env.update',
+        { kind: 'agent-token', id: 'token:bot', scopes: ['env:write'] },
+        { id: tierUpgrade.id, trustTier: 'workstation' },
+      );
+      assert.equal(
+        server.db.getDeviceEnvLink(dev.id, tierUpgrade.id)?.state,
+        'PENDING_APPROVAL',
+        'Agent-initiated trust_tier upgrade must require owner approval',
+      );
+      await server.core.execute(
+        'env.update',
+        { kind: 'local-admin', id: 'local-admin' },
+        { id: tierUpgrade.id, trustTier: 'core' },
+      );
+      assert.equal(
+        server.db.getDeviceEnvLink(coreOnlyDev.id, tierUpgrade.id)?.state,
+        'PENDING_SYNC',
+        'Owner-initiated trust_tier upgrade to core must queue PENDING_SYNC for core-only continuous device',
+      );
+
+      // 3. Persistent worker join as active triggers continuous fan-out for eligible devices!
+      const mintTok = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/workers/tokens',
+        body: {
+          allowedTag: 'tag:t3-worker',
+          trustTier: 'worker',
+          lifecycle: 'persistent',
+        },
+      });
+      assert.equal(mintTok.status, 201);
+      const joinToken = String(mintTok.json?.['token']);
+
+      const joinRes = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/workers/join',
+        headers: {
+          'x-forwarded-for': workerIp,
+        },
+        body: {
+          joinToken,
+          pairingCode: 'worker-bootstrap-code',
+          label: 'worker-p8',
+        },
+      });
+      assert.equal(joinRes.status, 201);
+      const joinedEnvId = String((joinRes.json?.['environment'] as Record<string, unknown>)['id']);
+      assert.equal(
+        server.db.getDeviceEnvLink(dev.id, joinedEnvId)?.state,
+        'PENDING_SYNC',
+        'Persistent worker joining as active must queue PENDING_SYNC for continuous devices matching worker tier',
+      );
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Probe 10 (P1-5): rejects cross-site Sec-Fetch-Site without Origin, rejects duplicate X-T3-Hub-Enroll-Ticket raw headers, rate-limits /claim, and reuses 3s snapshot cache', async () => {
+    const tmpDir = makeTempDir('t3-hub-probe10-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const config = makeTestConfig(tmpDir, { adminSocketPath: adminSock });
+    const ownerIp = '100.64.99.10';
+    const whois = makeMockWhoIs({
+      [ownerIp]: {
+        peerIp: ownerIp,
+        nodeStableId: 'node-p10',
+        nodeName: 'p10.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+    });
+
+    let snapshotCalls = 0;
+    const mockT3 = {
+      async createPairingToken() {
+        return {
+          id: 'pl-p10',
+          credential: 'cred-p10',
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        };
+      },
+      async revokePairingLink() {
+        return { revoked: true };
+      },
+      async getAuthAccessSnapshot(): Promise<AuthAccessSnapshot> {
+        snapshotCalls += 1;
+        return { clientSessions: [], pairingLinks: [], connectDevices: [] };
+      },
+    } as unknown as T3Client;
+
+    let nowMs = Date.now();
+    const server = new HubServer({ config, whois, t3Client: mockT3, nowFn: () => nowMs });
+    try {
+      const sock = await server.listenUnix(config.socketPath);
+      await server.listenAdminUnix(adminSock);
+      const env1 = await seedEnv(server.db, {
+        id: 'env-p10-1',
+        label: 'ws-p10',
+        primaryUrl: 'https://ws-p10.example.ts.net',
+        trustTier: 'workstation',
+      });
+
+      const created = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/sessions',
+        body: { label: 'Probe10 Mac', surface: 'desktop', scopeProfile: 'operate' },
+      });
+      assert.equal(created.status, 201);
+      const { sessionId, ticket } = parseEnrollUrl(String(created.json?.['enrollUrl']));
+      const deviceId = String((created.json?.['device'] as Record<string, unknown>)['id']);
+
+      // 1. Sec-Fetch-Site: cross-site WITHOUT Origin on /claim and /mint-host -> 403 csrf_check_failed!
+      for (const reqSpec of [
+        { path: `/hub/api/v1/onboard/sessions/${sessionId}/claim`, body: {} },
+        { path: `/hub/api/v1/onboard/sessions/${sessionId}/mint-host`, body: { envId: env1.id } },
+      ]) {
+        const res = await unixRequest(sock, {
+          method: 'POST',
+          path: reqSpec.path,
+          headers: {
+            'x-forwarded-for': ownerIp,
+            'x-t3-hub-enroll-ticket': ticket,
+            'sec-fetch-site': 'cross-site',
+          },
+          body: reqSpec.body,
+        });
+        assert.equal(res.status, 403);
+        assert.equal(res.json?.['error'], 'csrf_check_failed');
+        assert.equal(res.json?.['reason'], 'invalid_sec_fetch_site');
+      }
+
+      // 2. Duplicate X-T3-Hub-Enroll-Ticket raw headers -> 400 duplicate_enroll_ticket_header!
+      const rawDupStatus = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const client = net.createConnection(sock, () => {
+          client.write(
+            `GET /hub/api/v1/onboard/sessions/${sessionId} HTTP/1.1\r\n` +
+              `Host: localhost\r\n` +
+              `X-Forwarded-For: ${ownerIp}\r\n` +
+              `X-T3-Hub-Enroll-Ticket: ${ticket}\r\n` +
+              `x-t3-hub-enroll-ticket: ${ticket}\r\n` +
+              `Connection: close\r\n\r\n`,
+          );
+        });
+        let raw = '';
+        client.setEncoding('utf8');
+        client.on('data', (chunk) => {
+          raw += chunk;
+        });
+        client.on('end', () => {
+          const [head, body = ''] = raw.split('\r\n\r\n');
+          const status = Number.parseInt(head?.split(' ')[1] ?? '0', 10);
+          resolve({ status, body });
+        });
+        client.on('error', reject);
+      });
+      assert.equal(rawDupStatus.status, 400);
+      assert.match(rawDupStatus.body, /duplicate_enroll_ticket_header/);
+
+      // 3. Mark link LINKED so /claim is a no-op -> verify 3s snapshot cache prevents upstream amplification AND 11th /claim hits 429!
+      server.db.upsertDeviceEnvLink({
+        deviceId,
+        envId: env1.id,
+        desiredProfile: 'operate',
+        linkedProfile: 'operate',
+        state: 'LINKED',
+        approvalStatus: 'approved',
+      });
+      snapshotCalls = 0;
+      for (let i = 0; i < 10; i++) {
+        const cRes = await unixRequest(sock, {
+          method: 'POST',
+          path: `/hub/api/v1/onboard/sessions/${sessionId}/claim`,
+          headers: {
+            'x-forwarded-for': ownerIp,
+            'x-t3-hub-enroll-ticket': ticket,
+            'sec-fetch-site': 'same-origin',
+          },
+          body: {},
+        });
+        assert.equal(cRes.status, 200);
+      }
+      assert.equal(
+        snapshotCalls,
+        1,
+        'Repeated /claim calls within 3s must reuse poll snapshot cache instead of amplifying upstream calls',
+      );
+      const claimRateLimited = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/onboard/sessions/${sessionId}/claim`,
+        headers: {
+          'x-forwarded-for': ownerIp,
+          'x-t3-hub-enroll-ticket': ticket,
+          'sec-fetch-site': 'same-origin',
+        },
+        body: {},
+      });
+      assert.equal(claimRateLimited.status, 429);
+      assert.ok(Number(claimRateLimited.headers['retry-after']) >= 1);
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Probe 11 & P1-6/P1-7/P2-5: static UI & CSP hardening assertions for enroll.js, app.js, index.html, CSS, and form-action headers', async () => {
+    const enrollJs = fs.readFileSync(path.join(REPO_ROOT, 'src', 'ui', 'enroll.js'), 'utf8');
+    const enrollCss = fs.readFileSync(path.join(REPO_ROOT, 'src', 'ui', 'enroll.css'), 'utf8');
+    const appJs = fs.readFileSync(path.join(REPO_ROOT, 'src', 'ui', 'app.js'), 'utf8');
+    const appCss = fs.readFileSync(path.join(REPO_ROOT, 'src', 'ui', 'app.css'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'src', 'ui', 'index.html'), 'utf8');
+
+    // P1-6 enroll.js assertions
+    assert.match(enrollJs, /mobileNitroDeepLink/, 'enroll.js must use mobileNitroDeepLink for mobile surface');
+    assert.match(enrollJs, /pollInFlight/, 'enroll.js must serialize polls with pollInFlight guard');
+    assert.match(enrollJs, /scheduleNextPoll/, 'enroll.js must use setTimeout-based polling');
+    assert.match(enrollJs, /computeRenderSignature/, 'enroll.js must skip DOM replacement when rendered state unchanged');
+    assert.match(enrollJs, /Math\.max\(hostAttempts, mintedAttempts\)/, 'enroll.js must compute effective attempts from both host and minted');
+    assert.match(enrollJs, /parseRetryAfterSeconds/, 'enroll.js must parse Retry-After header');
+    assert.match(enrollJs, /err\.status === 429/, 'enroll.js must back off on 429 instead of fatally wiping UI');
+    assert.match(enrollJs, /device_fanout_frozen/, 'enroll.js must treat device_fanout_frozen as fatal');
+    assert.match(enrollJs, /session_or_device_revoked/, 'enroll.js must treat session_or_device_revoked as fatal');
+    assert.match(enrollJs, /isSafeExternalHref/, 'enroll.js must enforce https:/t3code: URL scheme allowlist');
+    assert.match(enrollJs, /aria-pressed/, 'enroll.js must set aria-pressed on route pills');
+    assert.match(enrollJs, /copyTextWithFallback/, 'enroll.js must provide clipboard fallback + Copied feedback');
+
+    // P1-7 app.js assertions
+    assert.match(appJs, /function clearActiveEnrollSessionUi\(/, 'app.js must define clearActiveEnrollSessionUi');
+    assert.match(appJs, /clearSensitiveState[\s\S]*clearActiveEnrollSessionUi/, 'clearSensitiveState must clear enroll session UI');
+    assert.match(appJs, /state\.activeTab === 'devices' && tabName !== 'devices'[\s\S]*clearActiveEnrollSessionUi/, 'switchTab leaving Devices must clear enroll session UI');
+    assert.match(appJs, /btn-enroll-close-session/, 'app.js QR card must include Close/Dismiss button');
+    assert.match(appJs, /sessionRes\.surface === 'desktop'/, 'Desktop Launch-All must render strictly for desktop surface');
+    assert.match(appJs, /enroll-mobile-bind-warning/, 'mobile sessions must warn about desktop node binding');
+    assert.match(appJs, /activeEnrollLaunchToken/, 'app.js sequential launcher must be cancellable via token');
+    assert.match(appJs, /isSafePairingHref/, 'app.js must enforce https:/t3code: allowlist');
+    assert.match(appJs, /onboardDefaultPolicy/, 'computePreviewMatchedHosts must read onboardDefaultPolicy');
+    assert.match(appJs, /syncOnboardPickerLockState/, 'app.js must lock host picker when preset !== manual');
+
+    // P2-5 a11y + responsive + touch target assertions
+    assert.match(indexHtml, /id="devices-freeze-banner"[^>]*role="alert"/);
+    assert.match(indexHtml, /id="devices-pending-approvals-banner"[^>]*role="region"/);
+    assert.match(appCss, /@media \(max-width: 720px\)[\s\S]*\.enroll-session-grid/);
+    assert.match(enrollCss, /\.route-pill\s*\{[\s\S]*min-height:\s*44px/);
+    assert.match(enrollCss, /\.btn-sm\s*\{[\s\S]*min-height:\s*44px/);
+
+    // Verify CSP form-action headers on live HTTP responses (/hub and /hub/enroll)
+    const tmpDir = makeTempDir('t3-hub-csp-');
+    const config = makeTestConfig(tmpDir);
+    const ownerIp = '100.64.97.10';
+    const whois = makeMockWhoIs({
+      [ownerIp]: {
+        peerIp: ownerIp,
+        nodeStableId: 'node-csp',
+        nodeName: 'csp.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+    });
+    const server = new HubServer({ config, whois });
+    try {
+      const sock = await server.listenUnix(config.socketPath);
+      const hubRes = await unixRequest(sock, {
+        method: 'GET',
+        path: '/hub',
+        headers: { 'x-forwarded-for': ownerIp },
+      });
+      assert.equal(hubRes.status, 200);
+      assert.match(String(hubRes.headers['content-security-policy'] ?? ''), /form-action 'self'/);
+
+      const enrollRes = await unixRequest(sock, {
+        method: 'GET',
+        path: '/hub/enroll',
+        headers: { 'x-forwarded-for': ownerIp },
+      });
+      assert.equal(enrollRes.status, 200);
+      assert.match(String(enrollRes.headers['content-security-policy'] ?? ''), /form-action 'none'/);
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P2-1, P2-2, P2-3, P2-4: mesh.unfreeze --dry-run booleans, schema v22 index & retention sweep, 0-host rejection, and CLI flags (--out-file 0600, --no-require-approval-for-core, selective unfreeze)', async () => {
+    const tmpDir = makeTempDir('t3-hub-p2-');
+    const adminSock = path.join(tmpDir, 'admin.sock');
+    const config = makeTestConfig(tmpDir, { adminSocketPath: adminSock });
+    const whois = makeMockWhoIs({});
+    const mockT3 = {
+      async getAuthAccessSnapshot(): Promise<AuthAccessSnapshot> {
+        return { clientSessions: [], pairingLinks: [], connectDevices: [] };
+      },
+    } as unknown as T3Client;
+
+    const server = new HubServer({ config, whois, t3Client: mockT3 });
+    try {
+      await server.listenAdminUnix(adminSock);
+
+      // P2-2: Schema stays at v22 AND idx_onboard_sessions_expiry exists!
+      assert.equal(CURRENT_SCHEMA_VERSION, 22);
+      const inspectDb = new DatabaseSync(config.dbPath);
+      try {
+        const idxRow = inspectDb
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_onboard_sessions_expiry'")
+          .get() as { name?: string } | undefined;
+        assert.equal(idxRow?.name, 'idx_onboard_sessions_expiry');
+      } finally {
+        inspectDb.close();
+      }
+
+      // P2-3: 0-host onboard.session.create MUST be rejected with 400 no_target_environments
+      const zeroHost = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/onboard/sessions',
+        body: { label: 'Zero Host Phone', surface: 'mobile' },
+      });
+      assert.equal(zeroHost.status, 400);
+      assert.equal(zeroHost.json?.['error'], 'no_target_environments');
+
+      // P2-1: mesh.unfreeze --dry-run reports accurate non-inverted booleans!
+      server.db.setReconcileFrozen({
+        deviceFanout: true,
+        peerLinks: true,
+        frozenAt: new Date().toISOString(),
+        frozenBy: 'test',
+      });
+      const dryPartial = await unixRequest(adminSock, {
+        method: 'POST',
+        path: '/hub/api/v1/mesh/unfreeze',
+        body: { deviceFanout: true, peerLinks: false, dryRun: true },
+      });
+      assert.equal(dryPartial.status, 200);
+      const changes = (dryPartial.json?.['plan'] as Record<string, unknown>)['changes'] as Record<string, unknown>;
+      assert.equal(changes['deviceFanout'], false, 'deviceFanout: true means unfreeze -> resulting frozen state false');
+      assert.equal(changes['peerLinks'], true, 'peerLinks: false means keep current frozen state (true)');
+
+      // P2-4 CLI: selective mesh unfreeze --device-fanout --no-peer-links
+      const cliPartialUnfreeze = await runBin(BIN_T3_HUB, [
+        '--socket',
+        adminSock,
+        'mesh',
+        'unfreeze',
+        '--device-fanout',
+        '--no-peer-links',
+        '--json',
+      ]);
+      assert.equal(cliPartialUnfreeze.code, 0, cliPartialUnfreeze.stderr);
+      const unfreezeJson = JSON.parse(cliPartialUnfreeze.stdout) as { frozen: { deviceFanout: boolean; peerLinks: boolean } };
+      assert.equal(unfreezeJson.frozen.deviceFanout, false);
+      assert.equal(unfreezeJson.frozen.peerLinks, true);
+
+      // P2-4 CLI: onboard policy set --no-require-approval-for-core + invalid JSON error
+      const polSetTrue = await runBin(BIN_T3_HUB, [
+        '--socket',
+        adminSock,
+        'onboard',
+        'policy',
+        'set',
+        '--require-approval-for-core',
+        '--json',
+      ]);
+      assert.equal(polSetTrue.code, 0, polSetTrue.stderr);
+      assert.equal(server.db.getOnboardDefaultPolicy().requireApprovalForCore, true);
+
+      const polSetFalse = await runBin(BIN_T3_HUB, [
+        '--socket',
+        adminSock,
+        'onboard',
+        'policy',
+        'set',
+        '--no-require-approval-for-core',
+        '--json',
+      ]);
+      assert.equal(polSetFalse.code, 0, polSetFalse.stderr);
+      assert.equal(server.db.getOnboardDefaultPolicy().requireApprovalForCore, false);
+
+      const badPolicyFile = path.join(tmpDir, 'bad-policy.json');
+      fs.writeFileSync(badPolicyFile, '{not-valid-json');
+      const polBadJson = await runBin(BIN_T3_HUB, [
+        '--socket',
+        adminSock,
+        'onboard',
+        'policy',
+        'set',
+        '--policy-file',
+        badPolicyFile,
+        '--json',
+      ]);
+      assert.equal(polBadJson.code, 2);
+      assert.match(polBadJson.stderr + polBadJson.stdout, /invalid_json/i);
+
+      // P2-4 CLI: onboard session create --out-file writes 0600 file and strips enrollUrl from stdout
+      await seedEnv(server.db, {
+        id: 'env-p2-cli',
+        label: 'ws-p2-cli',
+        primaryUrl: 'https://ws-p2-cli.example.ts.net',
+        trustTier: 'workstation',
+      });
+      const outPath = path.join(tmpDir, 'enroll-url.txt');
+      const cliOutFile = await runBin(BIN_T3_HUB, [
+        '--socket',
+        adminSock,
+        'onboard',
+        'session',
+        'create',
+        '--label',
+        'OutFile Phone',
+        '--out-file',
+        outPath,
+        '--json',
+      ]);
+      assert.equal(cliOutFile.code, 0, cliOutFile.stderr);
+      const outJson = JSON.parse(cliOutFile.stdout) as Record<string, unknown>;
+      assert.equal(outJson['enrollUrl'], undefined, 'stdout must strip enrollUrl when --out-file used');
+      assert.equal(outJson['enrollUrlWrittenTo'], outPath);
+      const stat = fs.statSync(outPath);
+      assert.equal(stat.mode & 0o777, 0o600, '--out-file must be mode 0600');
+      assert.match(fs.readFileSync(outPath, 'utf8'), /\/hub\/enroll\?s=.*#t=/);
+
+      // P2-4 CLI: device coverage --table displays PAIRED and MISSING columns
+      const covTable = await runBin(BIN_T3_HUB, [
+        '--socket',
+        adminSock,
+        'device',
+        'coverage',
+        '--table',
+      ]);
+      assert.equal(covTable.code, 0, covTable.stderr);
+      assert.match(covTable.stdout, /PAIRED/);
+      assert.match(covTable.stdout, /MISSING/);
+
+      // P2-2: runRetentionSweep prunes expired & revoked onboard_sessions
+      const activeSid = String(outJson['sessionId']);
+      const expiredDev = server.db.upsertDevice({
+        id: 'e123',
+        label: 'Sweep Dev-e123',
+        surface: 'mobile',
+        defaultProfile: 'operate',
+      });
+      const pastIso = new Date(Date.now() - 60_000).toISOString();
+      const futureIso = new Date(Date.now() + 300_000).toISOString();
+      server.db.insertOnboardSession({
+        id: 'sess-expired-sweep',
+        deviceId: expiredDev.id,
+        ticketHash: sha256Hex('exp'),
+        scopeProfile: 'operate',
+        surface: 'mobile',
+        mode: 'jit',
+        createdBy: 'owner',
+        expiresAt: pastIso,
+      });
+      server.db.insertOnboardSession({
+        id: 'sess-revoked-sweep',
+        deviceId: expiredDev.id,
+        ticketHash: sha256Hex('rev'),
+        scopeProfile: 'operate',
+        surface: 'mobile',
+        mode: 'jit',
+        createdBy: 'owner',
+        expiresAt: futureIso,
+      });
+      server.db.revokeOnboardSession('sess-revoked-sweep');
+
+      const sweep = server.db.runRetentionSweep();
+      assert.equal(sweep.prunedOnboardSessions, 2);
+      assert.equal(server.db.getOnboardSessionById('sess-expired-sweep'), null);
+      assert.equal(server.db.getOnboardSessionById('sess-revoked-sweep'), null);
+      assert.ok(server.db.getOnboardSessionById(activeSid), 'Active unrevoked session must remain');
     } finally {
       await server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

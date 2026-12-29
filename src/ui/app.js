@@ -76,6 +76,8 @@
     activeEnrollSession: null,
     activeEnrollSessionPollTimer: null,
     activeEnrollSessionTickTimer: null,
+    activeEnrollLaunchTimer: null,
+    activeEnrollLaunchToken: 0,
     workers: null,
     recipes: [],
     pools: [],
@@ -1272,6 +1274,7 @@
     state.sessions = [];
     state.passkeys = [];
     state.lastMintedLinks = [];
+    if (typeof clearActiveEnrollSessionUi === 'function') clearActiveEnrollSessionUi();
     if (typeof clearTokenReveal === 'function') clearTokenReveal();
   }
 
@@ -5835,6 +5838,26 @@
     );
   }
 
+  function isSafePairingHref(rawUrl, allowT3Code) {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'https:') return true;
+      if (allowT3Code && parsed.protocol === 't3code:') return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function stopEnrollLaunchTimers() {
+    state.activeEnrollLaunchToken += 1;
+    if (state.activeEnrollLaunchTimer) {
+      clearTimeout(state.activeEnrollLaunchTimer);
+      state.activeEnrollLaunchTimer = null;
+    }
+  }
+
   function stopEnrollSessionPolling() {
     if (state.activeEnrollSessionPollTimer) {
       clearInterval(state.activeEnrollSessionPollTimer);
@@ -5843,6 +5866,17 @@
     if (state.activeEnrollSessionTickTimer) {
       clearInterval(state.activeEnrollSessionTickTimer);
       state.activeEnrollSessionTickTimer = null;
+    }
+  }
+
+  function clearActiveEnrollSessionUi() {
+    stopEnrollSessionPolling();
+    stopEnrollLaunchTimers();
+    state.activeEnrollSession = null;
+    const box = $('onboard-result');
+    if (box) {
+      box.replaceChildren();
+      box.classList.add('hidden');
     }
   }
 
@@ -5972,22 +6006,65 @@
 
   function computePreviewMatchedHosts() {
     const hosts = (state.devices && state.devices.hosts) || [];
+    const policy = (state.devices && state.devices.onboardDefaultPolicy) || null;
+    const surfaceEl = $('onboard-surface');
+    const surface = (surfaceEl && surfaceEl.value) || 'mobile';
+    const surfacePolicy =
+      (policy && policy.surfaces && policy.surfaces[surface]) || {
+        tiers: ['core', 'workstation'],
+        includeObserveOnly: false,
+      };
     const presetEl = $('onboard-policy-preset');
     const preset = (presetEl && presetEl.value) || 'all-enrolled';
-    const eligible = hosts.filter(isOnboardHostEligible);
+
+    const statusEligible = hosts.filter((h) => {
+      if (
+        h.status === 'quarantined' ||
+        h.status === 'decommissioning' ||
+        h.status === 'needs_reauth'
+      ) {
+        return false;
+      }
+      if (h.status === 'observe_only' && !surfacePolicy.includeObserveOnly) {
+        return false;
+      }
+      return true;
+    });
+
     if (preset === 'manual') {
-      return eligible.filter((h) => state.onboardSelectedIds.has(h.id));
+      return statusEligible.filter((h) => state.onboardSelectedIds.has(h.id));
     }
     if (preset === 'core-only') {
-      return eligible.filter((h) => h.trustTier === 'core');
+      return statusEligible.filter((h) => h.trustTier === 'core');
     }
-    // all-enrolled default: core + workstation
-    return eligible.filter((h) => h.trustTier === 'core' || h.trustTier === 'workstation');
+    const allowedTiers = Array.isArray(surfacePolicy.tiers)
+      ? surfacePolicy.tiers
+      : ['core', 'workstation'];
+    return statusEligible.filter((h) => allowedTiers.includes(h.trustTier));
+  }
+
+  function syncOnboardPickerLockState() {
+    const presetEl = $('onboard-policy-preset');
+    const preset = (presetEl && presetEl.value) || 'all-enrolled';
+    const locked = preset !== 'manual';
+    const picker = $('onboard-host-picker');
+    if (picker) {
+      picker.classList.toggle('onboard-picker-locked', locked);
+      picker.setAttribute('aria-disabled', locked ? 'true' : 'false');
+      for (const ctrl of picker.querySelectorAll('input, button')) {
+        if (locked) {
+          ctrl.disabled = true;
+        } else if (ctrl.type !== 'checkbox') {
+          ctrl.disabled = false;
+        }
+      }
+    }
   }
 
   function renderOnboardBlastRadiusBanner() {
     const banner = $('onboard-blast-radius-banner');
     if (!banner) return;
+    const policy = (state.devices && state.devices.onboardDefaultPolicy) || null;
     const profileEl = $('onboard-profile');
     const fanoutEl = $('onboard-fanout-mode');
     const presetEl = $('onboard-policy-preset');
@@ -5995,6 +6072,11 @@
     const fanout = (fanoutEl && fanoutEl.value) || 'continuous';
     const preset = (presetEl && presetEl.value) || 'all-enrolled';
     const matched = computePreviewMatchedHosts();
+    const requireApprovalForCore = Boolean(policy && policy.requireApprovalForCore);
+    const approvalRequiredCount = requireApprovalForCore
+      ? matched.filter((h) => h.trustTier === 'core').length
+      : 0;
+    const offlineCount = matched.filter((h) => !h.online).length;
 
     const tierRank = { core: 4, workstation: 3, worker: 2, sandbox: 1 };
     let highestTier = null;
@@ -6032,6 +6114,12 @@
           highestTier
             ? el('span', { class: blastTierBadgeClass(highestTier), text: `Highest: ${highestTier.toUpperCase()}` })
             : el('span', { class: 'badge badge-muted', text: 'No matched hosts' }),
+          approvalRequiredCount > 0
+            ? el('span', { class: 'badge badge-warn', text: `${approvalRequiredCount} require approval` })
+            : null,
+          offlineCount > 0
+            ? el('span', { class: 'badge badge-muted', text: `${offlineCount} offline (queued)` })
+            : null,
           el('span', { class: 'badge badge-muted', text: preset }),
           el('span', { class: 'badge badge-info', text: fanout }),
         ]),
@@ -6039,13 +6127,24 @@
       el('p', { class: 'onboard-blast-warning', text: shellMsg }),
       el('p', { class: 'hint', text: fanoutMsg }),
       matched.length > 0
-        ? el('div', { class: 'onboard-blast-hosts' }, matched.map((h) => el('span', { class: 'badge badge-muted', text: h.label })))
+        ? el(
+            'div',
+            { class: 'onboard-blast-hosts' },
+            matched.map((h) =>
+              el('span', {
+                class: h.online ? 'badge badge-muted' : 'badge badge-warn',
+                text: h.online ? h.label : `${h.label} (offline)`,
+              }),
+            ),
+          )
         : null,
     );
+    syncOnboardPickerLockState();
   }
 
   function renderEnrollOnceSessionCard(sessionRes) {
     stopEnrollSessionPolling();
+    stopEnrollLaunchTimers();
     state.activeEnrollSession = sessionRes;
     const box = $('onboard-result');
     box.classList.remove('hidden');
@@ -6102,7 +6201,12 @@
     const updateTimer = () => {
       const expMs = Date.parse(sessionRes.expiresAt);
       const rem = Number.isNaN(expMs) ? 0 : Math.max(0, Math.floor((expMs - Date.now()) / 1000));
-      countdownSpan.textContent = rem > 0 ? `Expires in ${formatMmSs(rem)}` : 'Expired';
+      if (rem <= 0) {
+        clearActiveEnrollSessionUi();
+        showToast('Enroll-Once session expired.');
+        return;
+      }
+      countdownSpan.textContent = `Expires in ${formatMmSs(rem)}`;
     };
     updateTimer();
 
@@ -6113,6 +6217,10 @@
       onclick: async () => {
         try {
           await navigator.clipboard.writeText(sessionRes.enrollUrl);
+          copyLinkBtn.textContent = 'Copied ✓';
+          setTimeout(() => {
+            if (copyLinkBtn.isConnected) copyLinkBtn.textContent = 'Copy Enroll Link';
+          }, 2000);
           showToast('Copied one-time Enroll-Once link.');
         } catch {
           showToast('Clipboard copy failed.', true);
@@ -6120,88 +6228,217 @@
       },
     });
 
-    const openLaunchpadLink = el('a', {
-      class: 'btn btn-ghost btn-sm',
-      href: sessionRes.enrollUrl,
-      target: '_blank',
-      rel: 'noopener noreferrer',
-      text: 'Open Launchpad',
-    });
+    const enrollHrefSafe = isSafePairingHref(sessionRes.enrollUrl, false);
+    const openLaunchpadLink = enrollHrefSafe
+      ? el('a', {
+          class: 'btn btn-ghost btn-sm',
+          href: sessionRes.enrollUrl,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          text: 'Open Launchpad',
+        })
+      : el('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
+          disabled: true,
+          text: 'Open Launchpad',
+        });
 
-    const desktopLaunchBtn = el('button', {
-      type: 'button',
-      class: 'btn btn-primary btn-sm',
-      id: 'btn-enroll-desktop-launch-all',
-      text: 'Desktop Launch-All',
-      onclick: async () => {
-        try {
-          // Extract one-time ticket from local sessionRes.enrollUrl fragment solely to call /claim
-          const parsed = new URL(sessionRes.enrollUrl);
-          const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
-          const ticket = hashParams.get('t') || '';
-          const claimRes = await fetch(
-            `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionRes.sessionId)}/claim`,
-            {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-T3-Hub-Enroll-Ticket': ticket,
-              },
-              credentials: 'omit',
-              referrerPolicy: 'no-referrer',
-              body: JSON.stringify({}),
+    const mobileBindWarning =
+      sessionRes.surface === 'mobile'
+        ? el('p', {
+            class: 'enroll-mobile-bind-warning',
+            text: 'Warning: opening Open Launchpad on this desktop will bind and lock the enrollment session to this desktop node.',
+          })
+        : null;
+
+    let desktopLaunchInFlight = false;
+    const desktopLaunchBtn =
+      sessionRes.surface === 'desktop'
+        ? el('button', {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            id: 'btn-enroll-desktop-launch-all',
+            text: 'Desktop Launch-All',
+            onclick: async () => {
+              if (desktopLaunchInFlight) return;
+              desktopLaunchInFlight = true;
+              desktopLaunchBtn.disabled = true;
+              stopEnrollLaunchTimers();
+              const launchToken = state.activeEnrollLaunchToken;
+              try {
+                // Extract one-time ticket from local sessionRes.enrollUrl fragment solely to call /claim
+                const parsed = new URL(sessionRes.enrollUrl);
+                const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
+                const ticket = hashParams.get('t') || '';
+                const claimRes = await fetch(
+                  `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionRes.sessionId)}/claim`,
+                  {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'X-T3-Hub-Enroll-Ticket': ticket,
+                    },
+                    credentials: 'omit',
+                    referrerPolicy: 'no-referrer',
+                    body: JSON.stringify({}),
+                  },
+                );
+                const rawText = await claimRes.text();
+                let claimJson = null;
+                try {
+                  claimJson = rawText ? JSON.parse(rawText) : null;
+                } catch {
+                  claimJson = null;
+                }
+                if (!claimRes.ok) {
+                  throw new Error(
+                    (claimJson && (claimJson.message || claimJson.error)) ||
+                      rawText.slice(0, 160) ||
+                      `HTTP ${claimRes.status}`,
+                  );
+                }
+                if (state.activeEnrollLaunchToken !== launchToken) return;
+
+                const minted = Array.isArray(claimJson && claimJson.minted) ? claimJson.minted : [];
+                const pendingApproval = Array.isArray(claimJson && claimJson.pendingApproval)
+                  ? claimJson.pendingApproval
+                  : [];
+                const failed = Array.isArray(claimJson && claimJson.failed) ? claimJson.failed : [];
+
+                const statusNodes = [];
+                if (minted.length > 0) {
+                  const cancelLaunchBtn = el('button', {
+                    type: 'button',
+                    class: 'btn btn-ghost btn-sm',
+                    id: 'btn-enroll-cancel-launch',
+                    text: 'Cancel Launch',
+                    onclick: () => {
+                      stopEnrollLaunchTimers();
+                      cancelLaunchBtn.disabled = true;
+                      showToast('Cancelled remaining sequential desktop launches.');
+                    },
+                  });
+                  statusNodes.push(
+                    el('div', { class: 'card-header-row' }, [
+                      el('div', {
+                        class: 'hint',
+                        text: `Sequential Desktop Deep-Links (${minted.length} host(s) minted):`,
+                      }),
+                      cancelLaunchBtn,
+                    ]),
+                  );
+                  for (const m of minted) {
+                    const best = (m.routes && m.routes[0]) || null;
+                    const deepSafe = best && isSafePairingHref(best.deepLink, true);
+                    const pairSafe = best && isSafePairingHref(best.pairUrl, false);
+                    statusNodes.push(
+                      el('div', { class: 'enroll-desktop-link-row' }, [
+                        el('strong', { text: m.label }),
+                        deepSafe
+                          ? el('a', {
+                              class: 'btn btn-primary btn-sm',
+                              href: best.deepLink,
+                              text: 'Open in T3 Desktop',
+                            })
+                          : null,
+                        pairSafe
+                          ? el('a', {
+                              class: 'btn btn-secondary btn-sm',
+                              href: best.pairUrl,
+                              target: '_blank',
+                              rel: 'noopener noreferrer',
+                              text: 'Browser /pair',
+                            })
+                          : null,
+                      ]),
+                    );
+                  }
+                }
+                if (pendingApproval.length > 0) {
+                  statusNodes.push(
+                    el('div', { class: 'hint' }, [
+                      el('span', { class: 'badge badge-warn', text: 'Pending Approval' }),
+                      document.createTextNode(
+                        ` ${pendingApproval.map((p) => p.label || p.envId).join(', ')}`,
+                      ),
+                    ]),
+                  );
+                }
+                if (failed.length > 0) {
+                  statusNodes.push(
+                    el('div', { class: 'hint' }, [
+                      el('span', { class: 'badge badge-danger', text: 'Skipped / Failed' }),
+                      document.createTextNode(
+                        ` ${failed.map((f) => `${f.label || f.envId} (${f.reason || 'error'})`).join(', ')}`,
+                      ),
+                    ]),
+                  );
+                }
+
+                if (statusNodes.length > 0) {
+                  desktopLinksWrap.classList.remove('hidden');
+                  desktopLinksWrap.replaceChildren(...statusNodes);
+                }
+
+                if (minted.length === 0) {
+                  showToast(
+                    pendingApproval.length > 0 || failed.length > 0
+                      ? 'No hosts minted; see pending approval / skipped details.'
+                      : 'No additional online hosts require pairing.',
+                    failed.length > 0,
+                  );
+                  return;
+                }
+
+                // Cancellable step-through launcher with strict t3code: / https: allowlist
+                const launchQueue = minted
+                  .map((m) => (m.routes && m.routes[0] ? m.routes[0].deepLink : null))
+                  .filter((href) => isSafePairingHref(href, true));
+
+                const stepLaunch = (index) => {
+                  if (state.activeEnrollLaunchToken !== launchToken) return;
+                  if (index >= launchQueue.length) {
+                    state.activeEnrollLaunchTimer = null;
+                    return;
+                  }
+                  const href = launchQueue[index];
+                  if (isSafePairingHref(href, true)) {
+                    const a = document.createElement('a');
+                    a.href = href;
+                    a.rel = 'noopener noreferrer';
+                    a.click();
+                  }
+                  if (index + 1 < launchQueue.length) {
+                    state.activeEnrollLaunchTimer = setTimeout(
+                      () => stepLaunch(index + 1),
+                      900,
+                    );
+                  } else {
+                    state.activeEnrollLaunchTimer = null;
+                  }
+                };
+                stepLaunch(0);
+                showToast(`Launched sequential pairing for ${launchQueue.length} host(s).`);
+              } catch (err) {
+                showToast(err.message, true);
+              } finally {
+                desktopLaunchInFlight = false;
+                if (desktopLaunchBtn.isConnected) {
+                  desktopLaunchBtn.disabled = false;
+                }
+              }
             },
-          );
-          const claimJson = await claimRes.json();
-          if (!claimRes.ok) {
-            throw new Error(claimJson.message || claimJson.error || `HTTP ${claimRes.status}`);
-          }
-          const minted = Array.isArray(claimJson.minted) ? claimJson.minted : [];
-          if (minted.length === 0) {
-            showToast('No additional online hosts require pairing.');
-            return;
-          }
-          desktopLinksWrap.classList.remove('hidden');
-          desktopLinksWrap.replaceChildren(
-            el('div', { class: 'hint', text: `Sequential Desktop Deep-Links (${minted.length} host(s) minted):` }),
-            ...minted.map((m) => {
-              const best = (m.routes && m.routes[0]) || null;
-              return el('div', { class: 'enroll-desktop-link-row' }, [
-                el('strong', { text: m.label }),
-                best
-                  ? el('a', {
-                      class: 'btn btn-primary btn-sm',
-                      href: best.deepLink,
-                      text: 'Open in T3 Desktop',
-                    })
-                  : null,
-                best
-                  ? el('a', {
-                      class: 'btn btn-secondary btn-sm',
-                      href: best.pairUrl,
-                      target: '_blank',
-                      rel: 'noopener noreferrer',
-                      text: 'Browser /pair',
-                    })
-                  : null,
-              ]);
-            }),
-          );
-          // Trigger sequential deep-link launch for first host, staggered for remaining hosts
-          minted.forEach((m, idx) => {
-            const best = m.routes && m.routes[0];
-            if (!best || !best.deepLink) return;
-            setTimeout(() => {
-              const a = document.createElement('a');
-              a.href = best.deepLink;
-              a.rel = 'noopener noreferrer';
-              a.click();
-            }, idx * 900);
-          });
-          showToast(`Launched sequential pairing for ${minted.length} host(s).`);
-        } catch (err) {
-          showToast(err.message, true);
-        }
+          })
+        : null;
+
+    const closeCardBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      id: 'btn-enroll-close-session',
+      text: 'Close',
+      onclick: () => {
+        clearActiveEnrollSessionUi();
       },
     });
 
@@ -6216,9 +6453,7 @@
             `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionRes.sessionId)}/revoke`,
             { method: 'POST', body: {} },
           );
-          stopEnrollSessionPolling();
-          state.activeEnrollSession = null;
-          box.classList.add('hidden');
+          clearActiveEnrollSessionUi();
           showToast('Revoked Enroll-Once session and unredeemed links.');
           await loadDevices();
         } catch (err) {
@@ -6241,7 +6476,7 @@
               progressText,
             ]),
           ]),
-          el('div', { class: 'actions' }, [desktopLaunchBtn, revokeBtn]),
+          el('div', { class: 'actions' }, [desktopLaunchBtn, revokeBtn, closeCardBtn]),
         ]),
         summary
           ? el('div', { class: 'onboard-blast-banner onboard-blast-warn' }, [
@@ -6257,6 +6492,7 @@
               alt: `Single Enroll-Once QR code for ${sessionRes.device.label}`,
             }),
             el('div', { class: 'actions' }, [copyLinkBtn, openLaunchpadLink]),
+            mobileBindWarning,
           ]),
           el('div', { class: 'enroll-hosts-col' }, [
             el('h4', { text: 'Live Pairing Progress' }),
@@ -6289,16 +6525,18 @@
 
   async function syncMissingHostsEnrollOnce(row, regRec) {
     try {
+      const preset = (regRec && regRec.policy_preset) || 'manual';
+      const body = {
+        deviceId: row.deviceId,
+        surface: row.surface,
+        scopeProfile: row.defaultProfile,
+        policyPreset: preset,
+        fanoutMode: (regRec && regRec.fanout_mode) || 'manual',
+        environmentIds: row.missingEnvIds,
+      };
       const res = await api('/hub/api/v1/onboard/sessions', {
         method: 'POST',
-        body: {
-          deviceId: row.deviceId,
-          surface: row.surface,
-          scopeProfile: row.defaultProfile,
-          policyPreset: 'manual',
-          fanoutMode: (regRec && regRec.fanout_mode) || 'manual',
-          environmentIds: row.missingEnvIds,
-        },
+        body,
       });
       renderEnrollOnceSessionCard(res);
       showToast(`Created Enroll-Once sync session for ${row.missingEnvIds.length} missing host(s).`);
@@ -6386,7 +6624,13 @@
   }
 
   function isOnboardHostEligible(host) {
-    return Boolean(host.online) && host.status !== 'quarantined' && host.status !== 'decommissioning';
+    return (
+      Boolean(host.online) &&
+      host.status !== 'quarantined' &&
+      host.status !== 'decommissioning' &&
+      host.status !== 'needs_reauth' &&
+      host.status !== 'observe_only'
+    );
   }
 
   function syncOnboardHostSelection(hosts) {
@@ -7619,6 +7863,9 @@
     }
     if (state.activeTab === 'audit' && tabName !== 'audit') {
       stopAuditLive();
+    }
+    if (state.activeTab === 'devices' && tabName !== 'devices') {
+      clearActiveEnrollSessionUi();
     }
     state.activeTab = tabName;
 

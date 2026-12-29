@@ -236,6 +236,10 @@ export async function runCli(argv: string[]): Promise<number> {
       access: { type: 'string' },
       for: { type: 'string' },
       'expires-at': { type: 'string' },
+      'device-fanout': { type: 'boolean' },
+      'no-device-fanout': { type: 'boolean' },
+      'peer-links': { type: 'boolean' },
+      'no-peer-links': { type: 'boolean' },
 
       // Onboard / Device / Session flags
       'device-name': { type: 'string' },
@@ -246,6 +250,7 @@ export async function runCli(argv: string[]): Promise<number> {
       'policy-file': { type: 'string' },
       'policy-stdin': { type: 'boolean' },
       'require-approval-for-core': { type: 'boolean' },
+      'no-require-approval-for-core': { type: 'boolean' },
       env: { type: 'string', multiple: true },
       'links-stdin': { type: 'boolean' },
       'links-file': { type: 'string' },
@@ -1658,12 +1663,17 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (sub === 'unfreeze') {
+      const body: Record<string, unknown> = {
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+      if (v['device-fanout'] === true) body['deviceFanout'] = true;
+      else if (v['no-device-fanout'] === true) body['deviceFanout'] = false;
+      if (v['peer-links'] === true) body['peerLinks'] = true;
+      else if (v['no-peer-links'] === true) body['peerLinks'] = false;
       const res = await client.request<Record<string, unknown>>({
         method: 'POST',
         path: '/hub/api/v1/mesh/unfreeze',
-        body: {
-          ...(dryRun ? { dryRun: true } : {}),
-        },
+        body,
       });
       outputResult(res, outOpts);
       return 0;
@@ -1682,29 +1692,75 @@ export async function runCli(argv: string[]): Promise<number> {
         if (!label && !deviceId) {
           throw new HubClientError(
             'missing_argument',
-            'Usage: t3-hub onboard session create (--label <name> | --device-id <id>) [--surface mobile|desktop|browser] [--profile operate|read-only|full] [--preset all-enrolled|core-only|manual] [--fanout continuous|snapshot|manual] [--mode jit|bundle] [--ttl-seconds <60..900>] [--env <id>...] [--dry-run]',
+            'Usage: t3-hub onboard session create (--label <name> | --device-id <id>) [--surface mobile|desktop|browser] [--profile operate|read-only|full] [--preset all-enrolled|core-only|manual] [--fanout continuous|snapshot|manual] [--mode jit|bundle] [--ttl-seconds <60..900>] [--env <id>...] [--out-file <0600-path>] [--dry-run]',
             2,
           );
         }
         const envIds = asStringList(v['env']);
         const ttlSec = asInt(v['ttl-seconds'] ?? v['ttl'], 'ttl-seconds');
-        const res = await client.request<Record<string, unknown>>({
-          method: 'POST',
-          path: '/hub/api/v1/onboard/sessions',
-          body: {
-            ...(label ? { label } : {}),
-            ...(deviceId ? { deviceId } : {}),
-            ...(asString(v['surface']) ? { surface: asString(v['surface']) } : {}),
-            ...(asString(v['profile']) ? { scopeProfile: asString(v['profile']) } : {}),
-            ...(asString(v['preset']) ? { policyPreset: asString(v['preset']) } : {}),
-            ...(asString(v['fanout']) ? { fanoutMode: asString(v['fanout']) } : {}),
-            ...(asString(v['mode']) ? { mode: asString(v['mode']) } : {}),
-            ...(ttlSec !== undefined ? { ttlSeconds: ttlSec } : {}),
-            ...(envIds.length > 0 ? { environmentIds: envIds } : {}),
-            ...(dryRun ? { dryRun: true } : {}),
-          },
+        const outFile = asString(v['out-file']);
+        const reservedOut = outFile && !dryRun ? reserveSecretFileExclusive(outFile) : null;
+        let res: Record<string, unknown>;
+        try {
+          res = await client.request<Record<string, unknown>>({
+            method: 'POST',
+            path: '/hub/api/v1/onboard/sessions',
+            body: {
+              ...(label ? { label } : {}),
+              ...(deviceId ? { deviceId } : {}),
+              ...(asString(v['surface']) ? { surface: asString(v['surface']) } : {}),
+              ...(asString(v['profile']) ? { scopeProfile: asString(v['profile']) } : {}),
+              ...(asString(v['preset']) ? { policyPreset: asString(v['preset']) } : {}),
+              ...(asString(v['fanout']) ? { fanoutMode: asString(v['fanout']) } : {}),
+              ...(asString(v['mode']) ? { mode: asString(v['mode']) } : {}),
+              ...(ttlSec !== undefined ? { ttlSeconds: ttlSec } : {}),
+              ...(envIds.length > 0 ? { environmentIds: envIds } : {}),
+              ...(dryRun ? { dryRun: true } : {}),
+            },
+          });
+        } catch (err) {
+          reservedOut?.abortAndCleanup();
+          throw err;
+        }
+        if (reservedOut) {
+          if (typeof res['enrollUrl'] === 'string') {
+            try {
+              reservedOut.writeAndClose(res['enrollUrl']);
+            } catch (writeErr) {
+              reservedOut.abortAndCleanup();
+              const createdSessionId = typeof res['sessionId'] === 'string' ? res['sessionId'] : '';
+              if (createdSessionId) {
+                await client
+                  .request({
+                    method: 'POST',
+                    path: `/hub/api/v1/onboard/sessions/${encodeURIComponent(createdSessionId)}/revoke`,
+                    body: {},
+                  })
+                  .catch(() => {});
+              }
+              throw writeErr;
+            }
+            const safeOut: Record<string, unknown> = { ...res, enrollUrlWrittenTo: outFile };
+            delete safeOut['enrollUrl'];
+            delete safeOut['qrSvg'];
+            delete safeOut['qrDataUrl'];
+            outputResult(safeOut, {
+              ...outOpts,
+              quietValues: typeof res['sessionId'] === 'string' ? [res['sessionId']] : undefined,
+            });
+            return 0;
+          }
+          reservedOut.abortAndCleanup();
+        }
+        outputResult(res, {
+          ...outOpts,
+          quietValues:
+            typeof res['enrollUrl'] === 'string'
+              ? [res['enrollUrl']]
+              : typeof res['sessionId'] === 'string'
+                ? [res['sessionId']]
+                : undefined,
         });
-        outputResult(res, outOpts);
         return 0;
       }
 
@@ -1724,8 +1780,9 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sessSub === 'revoke') {
         const sid = pos[3];
         if (!sid) {
-          throw new HubClientError('missing_argument', 'Usage: t3-hub onboard session revoke <sessionId>', 2);
+          throw new HubClientError('missing_argument', 'Usage: t3-hub onboard session revoke <sessionId> --yes', 2);
         }
+        requireYes(yes, dryRun, `onboard session revoke ${sid}`);
         const res = await client.request<Record<string, unknown>>({
           method: 'POST',
           path: `/hub/api/v1/onboard/sessions/${encodeURIComponent(sid)}/revoke`,
@@ -1755,11 +1812,34 @@ export async function runCli(argv: string[]): Promise<number> {
       if (polSub === 'set') {
         let policyBody: Record<string, unknown> = {};
         if (v['policy-stdin'] === true) {
-          policyBody = JSON.parse(await readStdinAll()) as Record<string, unknown>;
+          try {
+            const parsedJson = JSON.parse(await readStdinAll()) as unknown;
+            if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+              throw new Error('Policy JSON must be an object');
+            }
+            policyBody = parsedJson as Record<string, unknown>;
+          } catch (err) {
+            throw new HubClientError(
+              'invalid_json',
+              `Invalid JSON on --policy-stdin: ${err instanceof Error ? err.message : String(err)}`,
+              2,
+            );
+          }
         } else if (asString(v['policy-file'])) {
-          policyBody = JSON.parse(
-            fs.readFileSync(asString(v['policy-file'])!, 'utf8'),
-          ) as Record<string, unknown>;
+          const policyFilePath = asString(v['policy-file'])!;
+          try {
+            const parsedJson = JSON.parse(fs.readFileSync(policyFilePath, 'utf8')) as unknown;
+            if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+              throw new Error('Policy JSON must be an object');
+            }
+            policyBody = parsedJson as Record<string, unknown>;
+          } catch (err) {
+            throw new HubClientError(
+              'invalid_json',
+              `Invalid policy file "${policyFilePath}": ${err instanceof Error ? err.message : String(err)}`,
+              2,
+            );
+          }
         } else {
           const current = await client.request<{ policy: Record<string, unknown> }>({
             method: 'GET',
@@ -1769,6 +1849,8 @@ export async function runCli(argv: string[]): Promise<number> {
           if (asString(v['fanout'])) policyBody['fanoutMode'] = asString(v['fanout']);
           if (v['require-approval-for-core'] === true) {
             policyBody['requireApprovalForCore'] = true;
+          } else if (v['no-require-approval-for-core'] === true) {
+            policyBody['requireApprovalForCore'] = false;
           }
         }
         const res = await client.request<Record<string, unknown>>({
@@ -1861,22 +1943,42 @@ export async function runCli(argv: string[]): Promise<number> {
         path: '/hub/api/v1/devices',
       });
       const devices = Array.isArray(res['devices']) ? (res['devices'] as Array<Record<string, unknown>>) : [];
-      const payload =
+      const coverage = Array.isArray(res['coverageMatrix'])
+        ? (res['coverageMatrix'] as Array<Record<string, unknown>>)
+        : Array.isArray(res['coverage'])
+          ? (res['coverage'] as Array<Record<string, unknown>>)
+          : [];
+      const payload = sub === 'coverage' ? { devices, coverage } : res;
+      const tableLines =
         sub === 'coverage'
-          ? { devices, coverage: res['coverageMatrix'] ?? res['coverage'] ?? [] }
-          : res;
+          ? formatTable(
+              ['DEVICE', 'SURFACE', 'PROFILE', 'PAIRED', 'MISSING'],
+              coverage.map((row) => {
+                const missing = Array.isArray(row['missingEnvIds'])
+                  ? (row['missingEnvIds'] as unknown[]).map(String)
+                  : [];
+                return [
+                  String(row['deviceLabel'] ?? row['deviceId'] ?? ''),
+                  String(row['surface'] ?? ''),
+                  String(row['defaultProfile'] ?? ''),
+                  `${String(row['pairedCount'] ?? 0)}/${String(row['totalEligibleHosts'] ?? 0)}`,
+                  missing.length > 0 ? missing.join(',') : '-',
+                ];
+              }),
+            )
+          : formatTable(
+              ['ID', 'LABEL', 'SURFACE', 'PROFILE'],
+              devices.map((d) => [
+                String(d['id']),
+                String(d['label']),
+                String(d['surface']),
+                String(d['default_profile'] ?? d['defaultProfile'] ?? ''),
+              ]),
+            );
       outputResult(payload, {
         ...outOpts,
         quietValues: devices.map((d) => String(d['id'])),
-        tableLines: formatTable(
-          ['ID', 'LABEL', 'SURFACE', 'PROFILE'],
-          devices.map((d) => [
-            String(d['id']),
-            String(d['label']),
-            String(d['surface']),
-            String(d['default_profile'] ?? d['defaultProfile'] ?? ''),
-          ]),
-        ),
+        tableLines,
       });
       return 0;
     }
