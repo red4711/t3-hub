@@ -675,6 +675,9 @@ CREATE TABLE IF NOT EXISTS auth_rate_limits (
   updated_at             TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_window_updated
+  ON auth_rate_limits(window_start_ms, updated_at);
+
 CREATE TABLE IF NOT EXISTS environments (
   id                     TEXT PRIMARY KEY,
   environment_id         TEXT UNIQUE NOT NULL,
@@ -1205,20 +1208,33 @@ export function toWorkerPoolDto(row: WorkerPoolRecord): WorkerPoolDto {
 }
 
 export const CURRENT_SCHEMA_VERSION = 22;
+export const DEFAULT_MAX_AUTH_RATE_LIMIT_BUCKETS = 5000;
 
 export class HubDatabase {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
   private readonly masterKey: Buffer;
+  private readonly maxAuthRateLimitBuckets: number;
+  private authRateLimitWrites = 0;
+  private authRateLimitRowEstimate = 0;
   private txDepth = 0;
   private closed = false;
 
-  constructor(dbPath: string, masterKey: Buffer) {
+  constructor(
+    dbPath: string,
+    masterKey: Buffer,
+    opts?: { maxAuthRateLimitBuckets?: number },
+  ) {
     if (masterKey.length !== 32) {
       throw new Error('HubDatabase requires a 32-byte master key');
     }
     this.dbPath = dbPath;
     this.masterKey = Buffer.from(masterKey);
+    const rawMaxBuckets = opts?.maxAuthRateLimitBuckets ?? DEFAULT_MAX_AUTH_RATE_LIMIT_BUCKETS;
+    this.maxAuthRateLimitBuckets =
+      Number.isFinite(rawMaxBuckets) && rawMaxBuckets >= 10
+        ? Math.floor(rawMaxBuckets)
+        : DEFAULT_MAX_AUTH_RATE_LIMIT_BUCKETS;
 
     if (dbPath !== ':memory:') {
       const dir = path.dirname(dbPath);
@@ -1233,6 +1249,7 @@ export class HubDatabase {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA_SQL);
     this.runMigrations();
+    this.authRateLimitRowEstimate = this.countAuthRateLimits();
 
     this.enforcePermissions();
   }
@@ -3226,14 +3243,18 @@ export class HubDatabase {
 
   // ---- Durable DB-Backed Auth Rate Limits ----
 
-  public static readonly DEFAULT_MAX_AUTH_RATE_LIMIT_KEYS = 10_000;
+  public static readonly DEFAULT_MAX_AUTH_RATE_LIMIT_KEYS = DEFAULT_MAX_AUTH_RATE_LIMIT_BUCKETS;
+
+  public getMaxAuthRateLimitBuckets(): number {
+    return this.maxAuthRateLimitBuckets;
+  }
 
   public consumeAuthRateLimit(
     bucketKey: string,
     nowMs: number,
     windowMs: number,
     limit: number,
-    maxKeys = HubDatabase.DEFAULT_MAX_AUTH_RATE_LIMIT_KEYS,
+    maxKeys = this.maxAuthRateLimitBuckets,
   ): { allowed: boolean; count: number; retryAfterSeconds: number } {
     return this.transaction(() => {
       const nowIso = new Date(nowMs).toISOString();
@@ -3242,6 +3263,7 @@ export class HubDatabase {
         .get(bucketKey) as unknown as { window_start_ms: number; count: number } | undefined;
 
       if (!row || nowMs - Number(row.window_start_ms) >= windowMs) {
+        const isNewRow = !row;
         this.db
           .prepare(`
             INSERT INTO auth_rate_limits (bucket_key, window_start_ms, count, updated_at)
@@ -3252,8 +3274,25 @@ export class HubDatabase {
               updated_at = excluded.updated_at
           `)
           .run(bucketKey, nowMs, nowIso);
-        if (!row) {
-          this.enforceAuthRateLimitCap(nowMs, maxKeys);
+
+        if (isNewRow) {
+          this.authRateLimitRowEstimate += 1;
+        }
+        this.authRateLimitWrites += 1;
+
+        const effectiveCap = Math.max(1, Math.floor(maxKeys));
+        const pruneInterval = Math.max(1, Math.min(250, Math.floor(effectiveCap / 4)));
+        if (
+          this.authRateLimitRowEstimate > effectiveCap ||
+          this.authRateLimitWrites >= pruneInterval
+        ) {
+          this.authRateLimitWrites = 0;
+          this.enforceAuthRateLimitCap(
+            nowMs,
+            effectiveCap,
+            Math.max(1000, windowMs),
+            bucketKey,
+          );
         }
         return { allowed: true, count: 1, retryAfterSeconds: 0 };
       }
@@ -3299,7 +3338,7 @@ export class HubDatabase {
     bucketKey: string,
     nowMs: number,
     windowMs: number,
-    maxKeys = HubDatabase.DEFAULT_MAX_AUTH_RATE_LIMIT_KEYS,
+    maxKeys = this.maxAuthRateLimitBuckets,
   ): void {
     this.consumeAuthRateLimit(bucketKey, nowMs, windowMs, Number.MAX_SAFE_INTEGER, maxKeys);
   }
@@ -3313,29 +3352,56 @@ export class HubDatabase {
 
   public enforceAuthRateLimitCap(
     nowMs: number,
-    maxKeys = HubDatabase.DEFAULT_MAX_AUTH_RATE_LIMIT_KEYS,
+    maxKeys = this.maxAuthRateLimitBuckets,
     staleAgeMs = 3_600_000,
+    protectedBucketKey?: string,
   ): number {
     const cap = Math.max(1, Math.floor(maxKeys));
-    let total = this.countAuthRateLimits();
-    if (total <= cap) return 0;
+    // Opportunistically prune strictly expired windows first
+    const cutoff = nowMs - Math.max(1000, staleAgeMs);
+    const pruneRes = protectedBucketKey
+      ? this.db
+          .prepare('DELETE FROM auth_rate_limits WHERE window_start_ms <= ? AND bucket_key != ?')
+          .run(cutoff, protectedBucketKey)
+      : this.db
+          .prepare('DELETE FROM auth_rate_limits WHERE window_start_ms <= ?')
+          .run(cutoff);
+    let evicted = Number(pruneRes.changes);
 
-    let evicted = this.pruneAuthRateLimits(nowMs, staleAgeMs);
-    total = this.countAuthRateLimits();
+    let total = this.countAuthRateLimits();
     if (total > cap) {
       const overflow = total - cap;
-      const res = this.db
-        .prepare(`
-          DELETE FROM auth_rate_limits
-          WHERE bucket_key IN (
-            SELECT bucket_key FROM auth_rate_limits
-            ORDER BY window_start_ms ASC, updated_at ASC
-            LIMIT ?
-          )
-        `)
-        .run(overflow);
-      evicted += Number(res.changes);
+      // Hard row cap: evict oldest lowest-count non-global rows first so single-hit
+      // rotating-IP floods cannot evict active attackers or global buckets.
+      const res = protectedBucketKey
+        ? this.db
+            .prepare(`
+              DELETE FROM auth_rate_limits
+              WHERE bucket_key IN (
+                SELECT bucket_key FROM auth_rate_limits
+                WHERE bucket_key NOT LIKE '%:global'
+                  AND bucket_key != ?
+                ORDER BY count ASC, updated_at ASC, window_start_ms ASC
+                LIMIT ?
+              )
+            `)
+            .run(protectedBucketKey, overflow)
+        : this.db
+            .prepare(`
+              DELETE FROM auth_rate_limits
+              WHERE bucket_key IN (
+                SELECT bucket_key FROM auth_rate_limits
+                WHERE bucket_key NOT LIKE '%:global'
+                ORDER BY count ASC, updated_at ASC, window_start_ms ASC
+                LIMIT ?
+              )
+            `)
+            .run(overflow);
+      const removed = Number(res.changes);
+      evicted += removed;
+      total = Math.max(0, total - removed);
     }
+    this.authRateLimitRowEstimate = total;
     return evicted;
   }
 
@@ -3344,7 +3410,9 @@ export class HubDatabase {
     const res = this.db
       .prepare('DELETE FROM auth_rate_limits WHERE window_start_ms < ?')
       .run(cutoff);
-    return Number(res.changes);
+    const deleted = Number(res.changes);
+    this.authRateLimitRowEstimate = this.countAuthRateLimits();
+    return deleted;
   }
 
   // ---- Audit Log ----

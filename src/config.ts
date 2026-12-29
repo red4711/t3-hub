@@ -22,6 +22,8 @@ export interface HubConfig {
   sessionBindNode?: boolean;
   authRateLimitPerMin?: number;
   authFailLimitPerMin?: number;
+  maxAuthRateLimitBuckets?: number;
+  maxAgentAuthFailBuckets?: number;
   cliLoginTtlSeconds?: number;
   auditWebhookUrl: string | null;
   allowLoopbackForTests: boolean;

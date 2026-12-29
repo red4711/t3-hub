@@ -399,7 +399,7 @@ async function seedEnv(
   });
 }
 
-const OWNER_ACTOR: Actor = { kind: 'passkey', id: 'owner@example.com', authenticated: true };
+const OWNER_ACTOR: Actor = { kind: 'passkey', id: 'owner@example.com', authenticated: true, isElevated: true };
 const ORCH_AGENT: Actor = {
   kind: 'agent-token',
   id: 'token:orch@agent',

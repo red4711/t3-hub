@@ -28,6 +28,7 @@ const HKDF_INFO = Buffer.from('t3-hub:v1:agent_tokens:hmac', 'utf8');
 const DUMMY_HASH = Buffer.alloc(32, 0);
 const DEFAULT_TTL_SECONDS = 90 * 24 * 60 * 60; // 90d
 const USAGE_TOUCH_INTERVAL_MS = 60_000;
+export const DEFAULT_MAX_AGENT_AUTH_FAIL_BUCKETS = 5000;
 
 export interface VerifiedAgentTokenResult {
   actor: Actor;
@@ -82,6 +83,8 @@ export class AgentTokenService {
   private readonly readLimitPerMin: number;
   private readonly writeLimitPerMin: number;
   private readonly authFailLimitPerMin: number;
+  private readonly maxAuthFailBuckets: number;
+  private authFailPruneCounter = 0;
 
   private readonly authFailBuckets = new Map<string, RateWindow>();
   private readonly tokenReadBuckets = new Map<string, RateWindow>();
@@ -93,6 +96,7 @@ export class AgentTokenService {
     db: HubDatabase;
     audit: AuditLogger;
     nowFn?: () => number;
+    maxAuthFailBuckets?: number;
   }) {
     this.db = deps.db;
     this.audit = deps.audit;
@@ -100,6 +104,14 @@ export class AgentTokenService {
     this.readLimitPerMin = deps.config.agentRateLimitReadPerMin ?? 120;
     this.writeLimitPerMin = deps.config.agentRateLimitWritePerMin ?? 30;
     this.authFailLimitPerMin = deps.config.agentAuthFailLimitPerMin ?? 20;
+    const rawMaxFailBuckets =
+      deps.maxAuthFailBuckets ??
+      deps.config.maxAgentAuthFailBuckets ??
+      DEFAULT_MAX_AGENT_AUTH_FAIL_BUCKETS;
+    this.maxAuthFailBuckets =
+      Number.isFinite(rawMaxFailBuckets) && rawMaxFailBuckets >= 10
+        ? Math.floor(rawMaxFailBuckets)
+        : DEFAULT_MAX_AGENT_AUTH_FAIL_BUCKETS;
 
     if (deps.config.masterKey.length !== 32) {
       throw new Error('AgentTokenService requires a 32-byte masterKey');
@@ -111,6 +123,18 @@ export class AgentTokenService {
 
   public close(): void {
     this.tokenAuthKey.fill(0);
+    this.authFailBuckets.clear();
+    this.tokenReadBuckets.clear();
+    this.tokenWriteBuckets.clear();
+    this.lastTouchedByToken.clear();
+  }
+
+  public getAuthFailBucketCount(): number {
+    return this.authFailBuckets.size;
+  }
+
+  public getMaxAuthFailBuckets(): number {
+    return this.maxAuthFailBuckets;
   }
 
   private computeSecretHash(salt: string, id: string, secret: string): string {
@@ -128,15 +152,50 @@ export class AgentTokenService {
     const now = this.nowFn();
     const existing = map.get(key);
     if (!existing || now - existing.windowStartMs >= 60_000) {
+      map.delete(key);
       map.set(key, { windowStartMs: now, count: 1 });
       return { allowed: true, retryAfterSeconds: 0 };
     }
     if (existing.count >= limit) {
+      map.delete(key);
+      map.set(key, existing);
       const remainingMs = Math.max(1000, 60_000 - (now - existing.windowStartMs));
       return { allowed: false, retryAfterSeconds: Math.ceil(remainingMs / 1000) };
     }
     existing.count += 1;
+    map.delete(key);
+    map.set(key, existing);
     return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  private pruneAndCapAuthFailBuckets(now: number, protectedKey?: string): void {
+    for (const [k, win] of this.authFailBuckets) {
+      if (now - win.windowStartMs >= 60_000 && k !== protectedKey) {
+        this.authFailBuckets.delete(k);
+      }
+    }
+
+    while (this.authFailBuckets.size > this.maxAuthFailBuckets) {
+      // Prefer evicting oldest single-hit rotating-IP entries before active repeated attackers
+      let victimKey: string | undefined;
+      for (const [k, win] of this.authFailBuckets) {
+        if (k === protectedKey) continue;
+        if (win.count <= 1) {
+          victimKey = k;
+          break;
+        }
+      }
+      if (victimKey === undefined) {
+        for (const k of this.authFailBuckets.keys()) {
+          if (k !== protectedKey) {
+            victimKey = k;
+            break;
+          }
+        }
+      }
+      if (victimKey === undefined) break;
+      this.authFailBuckets.delete(victimKey);
+    }
   }
 
   private canonicalIpKey(peerIp: string): string {
@@ -157,6 +216,9 @@ export class AgentTokenService {
     const now = this.nowFn();
     const existing = this.authFailBuckets.get(ipKey);
     if (existing && now - existing.windowStartMs < 60_000 && existing.count >= this.authFailLimitPerMin) {
+      // Keep active limited attacker fresh in LRU order
+      this.authFailBuckets.delete(ipKey);
+      this.authFailBuckets.set(ipKey, existing);
       const remainingMs = Math.max(1000, 60_000 - (now - existing.windowStartMs));
       return {
         ok: false,
@@ -169,6 +231,15 @@ export class AgentTokenService {
       };
     }
     this.consumeRateBucket(this.authFailBuckets, ipKey, this.authFailLimitPerMin + 1000);
+    this.authFailPruneCounter += 1;
+    const pruneInterval = Math.max(1, Math.min(250, Math.floor(this.maxAuthFailBuckets / 4)));
+    if (
+      this.authFailPruneCounter >= pruneInterval ||
+      this.authFailBuckets.size > this.maxAuthFailBuckets
+    ) {
+      this.authFailPruneCounter = 0;
+      this.pruneAndCapAuthFailBuckets(now, ipKey);
+    }
     return { ok: false, failure };
   }
 
@@ -621,6 +692,11 @@ export class AgentTokenService {
 
     const nowIso = new Date(this.nowFn()).toISOString();
     const cascade = this.db.revokeAgentTokenCascade(existing.id, actor.id, nowIso);
+    for (const revokedId of [existing.id, ...cascade.cascadedRevokedIds]) {
+      this.tokenReadBuckets.delete(revokedId);
+      this.tokenWriteBuckets.delete(revokedId);
+      this.lastTouchedByToken.delete(revokedId);
+    }
     const updated = this.db.getAgentTokenById(existing.id) ?? existing;
 
     this.audit.record({

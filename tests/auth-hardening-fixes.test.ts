@@ -958,8 +958,10 @@ describe('auth-hardening-fixes: P1-1..P1-5 and P2-1..P2-6 regression suite', () 
     try {
       const STEP_UP_OPS = new Set<string>([
         'env.delete',
+        'env.endpoint.add',
         'env.endpoint.approve',
         'env.endpoint.promote',
+        'env.endpoint.remove',
         'env.lost_host',
         'mesh.policy.set',
         'mesh.edge.set',
@@ -988,17 +990,15 @@ describe('auth-hardening-fixes: P1-1..P1-5 and P2-1..P2-6 regression suite', () 
 
       const CONDITIONAL_STEP_UP_OPS = new Set<string>([
         'env.update', // step-up required when mutating trustTier, status, meshEnabled, or egressZones
+        'env.reconcile', // step-up required when forceRelink=true or non-empty forceEdges
+        'mesh.reconcile', // step-up required when forceRelink=true or non-empty forceEdges
         'pool.scale', // step-up required when raising maxTotal
       ]);
 
       const NON_STEP_UP_MUTATIONS = new Set<string>([
         'env.enroll',
         'env.renew',
-        'env.endpoint.add',
         'env.endpoint.probe',
-        'env.endpoint.remove',
-        'env.reconcile',
-        'mesh.reconcile',
         'onboard.revoke_batch',
         'pool.heartbeat',
         'canary.run',
@@ -2226,6 +2226,584 @@ describe('auth-hardening-fixes: P1-1..P1-5 and P2-1..P2-6 regression suite', () 
       } finally {
         await new Promise<void>((resolve) => proxy.close(() => resolve()));
       }
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('endpoint step-up & adjacent-op guard: stale browser/CLI sessions cannot add/remove endpoints or force-relink mesh; elevated sessions, local-admin, and scoped t3h_ agent tokens behave safely', async () => {
+    const tmpDir = makeTempDir('t3-hub-ep-stepup-');
+    let nowMs = Date.parse('2026-12-29T00:00:00.000Z');
+    const config = makeTestConfig(tmpDir, {
+      adminSocketPath: path.join(tmpDir, 'admin.sock'),
+      sessionAbsoluteTtlSeconds: 7 * 86400,
+      sessionIdleTtlSeconds: 86400,
+      stepUpTtlSeconds: 600,
+      allowLoopbackForTests: false,
+      allowedPublicHosts: ['alt-browser.example.dev', 'alt-cli.example.dev', 'alt-admin.example.dev'],
+    });
+    const ownerIp = '100.64.31.10';
+    const agentIp = '100.64.31.20';
+    const hostIp = '100.64.31.50';
+
+    const whois = makeMockWhoIs({
+      [ownerIp]: {
+        peerIp: ownerIp,
+        nodeStableId: 'owner-node-ep-stepup',
+        nodeName: 'owner.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: { [config.adminCapability!]: [{}] },
+      },
+      [agentIp]: {
+        peerIp: agentIp,
+        nodeStableId: 'agent-node-ep-stepup',
+        nodeName: 'agent.example.ts.net',
+        nodeTags: ['tag:orchestrator'],
+        userLogin: null,
+        capMap: {},
+      },
+      [hostIp]: {
+        peerIp: hostIp,
+        nodeStableId: 'host-a-stable-id',
+        nodeName: 'host-a.example.ts.net',
+        nodeTags: [],
+        userLogin: config.ownerLogin,
+        capMap: {},
+      },
+    });
+
+    const dnsLookup = async (hostname: string) => {
+      if (hostname === 'host-a.example.ts.net' || hostname === 'host-a-alt.example.ts.net') {
+        return [{ address: hostIp, family: 4 }];
+      }
+      if (hostname === 'host-b.example.ts.net') {
+        return [{ address: '100.64.31.51', family: 4 }];
+      }
+      if (hostname.endsWith('.example.dev')) {
+        return [{ address: '203.0.114.50', family: 4 }];
+      }
+      throw new Error(`ENOTFOUND ${hostname}`);
+    };
+
+    const server = new HubServer({ config, whois, dnsLookup, nowFn: () => nowMs });
+    const passkey = new VirtualPasskey();
+
+    try {
+      const sock = await server.listenUnix(config.socketPath);
+      const adminSock = await server.listenAdminUnix(config.adminSocketPath!);
+      assert.ok(adminSock);
+
+      const reg = await registerPasskey(sock, config, passkey, ownerIp);
+      const staleCliSess = server.webauthn.createCliSession({
+        ownerLogin: config.ownerLogin,
+        credentialId: passkey.credentialId,
+        nodeStableId: 'owner-node-ep-stepup',
+        nodeName: 'owner.example.ts.net',
+        peerIp: ownerIp,
+      });
+
+      // Seed offline environment (avoids upstream DPoP probe noise while verifying approval semantics)
+      const kp1 = await generateDpopKeyPair();
+      const envA = server.db.insertEnvironment({
+        id: 'env-stepup-a',
+        environmentId: 't3-env-stepup-a',
+        label: 'host-a',
+        primaryUrl: 'https://host-a.example.ts.net',
+        transportClass: 'tailnet',
+        tailscaleStableId: 'host-a-stable-id',
+        serverVersion: '0.1.17',
+        orchestrationProto: 2,
+        lifecycle: 'persistent',
+        trustTier: 'workstation',
+        meshEnabled: true,
+        status: 'active',
+        dpopThumbprint: kp1.jkt,
+        dpopPrivateJwk: kp1.privateJwk as unknown as Record<string, unknown>,
+        dpopAccessToken: 'tok-stepup-a',
+        dpopTokenExpiresAt: new Date(nowMs + 3600_000).toISOString(),
+        dpopWindowExpiresAt: new Date(nowMs + 7 * 86400_000).toISOString(),
+        online: false,
+      });
+
+      const existingApprovedEp = server.db.insertEnvironmentEndpoint({
+        id: 'ep-approved-existing',
+        envId: envA.id,
+        url: 'https://alt-admin.example.dev',
+        label: 'existing-approved',
+        purpose: 'human',
+        transportClass: 'public-https',
+        priority: 30,
+        approvalStatus: 'approved',
+        approvedBy: config.ownerLogin,
+      });
+
+      // Mint scoped t3h_ agent token with env:write + read
+      const adminClient = new HubApiClient({ kind: 'unix', socketPath: adminSock });
+      const mintedAgent = await adminClient.request<{ token: string }>({
+        method: 'POST',
+        path: '/hub/api/v1/tokens',
+        body: {
+          label: 'ep-stepup-agent',
+          bindingType: 'stable_id',
+          bindingValue: 'agent-node-ep-stepup',
+          scopes: ['read', 'env:write'],
+        },
+      });
+
+      // Advance clock 15m (> 10m stepUpTtlSeconds) -> browser & CLI sessions become stale
+      nowMs += 15 * 60 * 1000;
+
+      const staleBrowserHeaders = {
+        'x-forwarded-for': ownerIp,
+        origin: config.origin,
+        'sec-fetch-site': 'same-origin',
+        'x-t3-hub-csrf': reg.csrfToken,
+        cookie: reg.cookie,
+      };
+      const staleCliHeaders = {
+        'x-forwarded-for': ownerIp,
+        authorization: `Bearer ${staleCliSess.rawToken}`,
+      };
+
+      const endpointsBefore = server.db.listEnvironmentEndpoints(envA.id).length;
+
+      // 1. Stale browser & CLI sessions MUST get 403 step_up_required on env.endpoint.add
+      for (const [label, headers] of [
+        ['browser', staleBrowserHeaders],
+        ['cli', staleCliHeaders],
+      ] as const) {
+        const addRes = await unixRequest(sock, {
+          method: 'POST',
+          path: `/hub/api/v1/environments/${envA.id}/endpoints`,
+          headers,
+          body: { url: 'https://alt-browser.example.dev', purpose: 'human' },
+        });
+        assert.equal(addRes.status, 403, `Stale ${label} session must be blocked on env.endpoint.add: ${addRes.text}`);
+        assert.equal(addRes.json?.['error'], 'step_up_required');
+
+        // Adjacent op: env.endpoint.remove must also require step-up
+        const remRes = await unixRequest(sock, {
+          method: 'DELETE',
+          path: `/hub/api/v1/environments/${envA.id}/endpoints/${existingApprovedEp.id}`,
+          headers,
+          body: {},
+        });
+        assert.equal(remRes.status, 403, `Stale ${label} session must be blocked on env.endpoint.remove: ${remRes.text}`);
+        assert.equal(remRes.json?.['error'], 'step_up_required');
+
+        // Adjacent ops: forceRelink / forceEdges on mesh.reconcile & env.reconcile require step-up
+        for (const recCase of [
+          { path: '/hub/api/v1/mesh/reconcile', body: { forceRelink: true } },
+          { path: '/hub/api/v1/mesh/reconcile', body: { forceEdges: [{ sourceEnvId: envA.id, targetEnvId: 'env-other' }] } },
+          { path: `/hub/api/v1/environments/${envA.id}/reconcile`, body: { forceRelink: true } },
+          { path: `/hub/api/v1/environments/${envA.id}/reconcile`, body: { forceEdges: [{ sourceEnvId: envA.id, targetEnvId: 'env-other' }] } },
+        ]) {
+          const recRes = await unixRequest(sock, {
+            method: 'POST',
+            path: recCase.path,
+            headers,
+            body: recCase.body,
+          });
+          assert.equal(
+            recRes.status,
+            403,
+            `Stale ${label} session must be blocked on ${recCase.path} with force flags: ${recRes.text}`,
+          );
+          assert.equal(recRes.json?.['error'], 'step_up_required');
+        }
+      }
+
+      // Zero endpoints were added or removed by stale sessions
+      assert.equal(server.db.listEnvironmentEndpoints(envA.id).length, endpointsBefore);
+
+      // Non-mutating dryRun preview on env.endpoint.add and non-force mesh.reconcile still succeed for stale sessions
+      const dryRunAdd = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/environments/${envA.id}/endpoints`,
+        headers: staleBrowserHeaders,
+        body: { url: 'https://alt-browser.example.dev', purpose: 'human', dryRun: true },
+      });
+      assert.equal(dryRunAdd.status, 200, `dryRun env.endpoint.add should succeed: ${dryRunAdd.text}`);
+      assert.equal(dryRunAdd.json?.['dryRun'], true);
+
+      const normalReconcile = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/mesh/reconcile',
+        headers: staleBrowserHeaders,
+        body: {},
+      });
+      assert.equal(normalReconcile.status, 200, `Non-force mesh.reconcile should succeed: ${normalReconcile.text}`);
+
+      // 2. Defense-in-depth in HubCore.planAddEndpoint: even if called directly bypassing
+      // OperationRegistry with an un-elevated passkey actor (isElevated: undefined), it NEVER approves!
+      const directUnElevated = await server.core.execute<{
+        endpoint: { id: string; approvalStatus: string; approvedBy: string | null };
+      }>(
+        'env.endpoint.add',
+        { kind: 'passkey', id: config.ownerLogin, authenticated: true },
+        { id: envA.id, url: 'https://alt-browser.example.dev', purpose: 'human' },
+      );
+      assert.equal(
+        directUnElevated.endpoint.approvalStatus,
+        'pending',
+        'Direct HubCore call with missing isElevated must fail closed to pending',
+      );
+      assert.equal(directUnElevated.endpoint.approvedBy, null);
+      server.db.deleteEnvironmentEndpoint(envA.id, directUnElevated.endpoint.id);
+
+      // 3. Elevated browser session succeeds on env.endpoint.add with approvalStatus: 'approved',
+      // and succeeds on env.endpoint.remove and forceRelink reconcile
+      const stepOpt = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/step-up/options',
+        headers: staleBrowserHeaders,
+        body: {},
+      });
+      assert.equal(stepOpt.status, 200);
+      const stepVer = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/step-up/verify',
+        headers: staleBrowserHeaders,
+        body: {
+          challengeId: stepOpt.json?.['challengeId'],
+          response: passkey.createAuthenticationResponse({
+            challenge: (stepOpt.json?.['options'] as { challenge: string }).challenge,
+            origin: config.origin,
+            rpId: config.rpId,
+          }),
+        },
+      });
+      assert.equal(stepVer.status, 200);
+      const elevatedBrowserHeaders = {
+        'x-forwarded-for': ownerIp,
+        origin: config.origin,
+        'sec-fetch-site': 'same-origin',
+        'x-t3-hub-csrf': String(stepVer.json?.['csrfToken'] ?? ''),
+        cookie: extractCookiePair(stepVer.headers['set-cookie']),
+      };
+
+      const browserAddOk = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/environments/${envA.id}/endpoints`,
+        headers: elevatedBrowserHeaders,
+        body: { url: 'https://alt-browser.example.dev', purpose: 'human' },
+      });
+      assert.equal(browserAddOk.status, 201, `Elevated browser add must succeed: ${browserAddOk.text}`);
+      const browserEp = browserAddOk.json?.['endpoint'] as Record<string, unknown>;
+      assert.equal(browserEp['approvalStatus'], 'approved');
+      assert.equal(browserEp['approvedBy'], config.ownerLogin);
+
+      const browserForceRecOk = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/mesh/reconcile',
+        headers: elevatedBrowserHeaders,
+        body: { forceRelink: true },
+      });
+      assert.equal(browserForceRecOk.status, 200, `Elevated browser forceRelink must succeed: ${browserForceRecOk.text}`);
+
+      const browserRemoveOk = await unixRequest(sock, {
+        method: 'DELETE',
+        path: `/hub/api/v1/environments/${envA.id}/endpoints/${String(browserEp['id'])}`,
+        headers: elevatedBrowserHeaders,
+        body: {},
+      });
+      assert.equal(browserRemoveOk.status, 200, `Elevated browser remove must succeed: ${browserRemoveOk.text}`);
+
+      // 4. Freshly elevated t3s_ CLI session succeeds on env.endpoint.add with approvalStatus: 'approved'
+      const freshCliSess = server.webauthn.createCliSession({
+        ownerLogin: config.ownerLogin,
+        credentialId: passkey.credentialId,
+        nodeStableId: 'owner-node-ep-stepup',
+        nodeName: 'owner.example.ts.net',
+        peerIp: ownerIp,
+      });
+      const elevatedCliHeaders = {
+        'x-forwarded-for': ownerIp,
+        authorization: `Bearer ${freshCliSess.rawToken}`,
+      };
+      const cliAddOk = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/environments/${envA.id}/endpoints`,
+        headers: elevatedCliHeaders,
+        body: { url: 'https://alt-cli.example.dev', purpose: 'human' },
+      });
+      assert.equal(cliAddOk.status, 201, `Elevated CLI add must succeed: ${cliAddOk.text}`);
+      const cliEp = cliAddOk.json?.['endpoint'] as Record<string, unknown>;
+      assert.equal(cliEp['approvalStatus'], 'approved');
+      assert.equal(cliEp['approvedBy'], config.ownerLogin);
+
+      // 5. Scoped t3h_ agent token succeeds on env.endpoint.add with approvalStatus: 'pending',
+      // and calling env.endpoint.approve fails with 403
+      const agentHeaders = {
+        'x-forwarded-for': agentIp,
+        authorization: `Bearer ${mintedAgent.token}`,
+      };
+      const agentAddOk = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/environments/${envA.id}/endpoints`,
+        headers: agentHeaders,
+        body: { url: 'https://host-a-alt.example.ts.net', purpose: 'mesh' },
+      });
+      assert.equal(agentAddOk.status, 201, `Agent token add must succeed: ${agentAddOk.text}`);
+      const agentEp = agentAddOk.json?.['endpoint'] as Record<string, unknown>;
+      assert.equal(agentEp['approvalStatus'], 'pending');
+      assert.equal(agentEp['approvedBy'], null);
+
+      const agentApproveDenied = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/environments/${envA.id}/endpoints/${String(agentEp['id'])}/approve`,
+        headers: agentHeaders,
+        body: {},
+      });
+      assert.equal(agentApproveDenied.status, 403);
+      assert.equal(agentApproveDenied.json?.['error'], 'endpoint_approve_requires_owner_auth');
+
+      // 6. local-admin (admin.sock) continues to work and creates approved endpoints
+      const adminAddOk = await unixRequest(adminSock, {
+        method: 'POST',
+        path: `/hub/api/v1/environments/${envA.id}/endpoints`,
+        body: { url: 'https://alt-browser.example.dev', purpose: 'mesh' },
+      });
+      assert.equal(adminAddOk.status, 201, `local-admin add must succeed: ${adminAddOk.text}`);
+      assert.equal((adminAddOk.json?.['endpoint'] as Record<string, unknown>)['approvalStatus'], 'approved');
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('bounded rate-limit storage: rotating-IP floods strictly bound auth_rate_limits table and AgentTokenService.authFailBuckets while preserving active-attacker 429s, global buckets, and valid requests', async () => {
+    const tmpDir = makeTempDir('t3-hub-bounded-rl-');
+    let nowMs = Date.parse('2026-12-29T00:00:00.000Z');
+    const maxDbBuckets = 40;
+    const maxAgentBuckets = 40;
+    const config = makeTestConfig(tmpDir, {
+      adminSocketPath: path.join(tmpDir, 'admin.sock'),
+      authRateLimitPerMin: 4,
+      authFailLimitPerMin: 4,
+      agentAuthFailLimitPerMin: 4,
+      maxAuthRateLimitBuckets: maxDbBuckets,
+      maxAgentAuthFailBuckets: maxAgentBuckets,
+    });
+
+    const ownerIp = '100.64.41.10';
+    const legitAgentIp = '100.64.41.20';
+    const activeWhoIsAttackerIp = '203.0.113.250';
+    const activeAgentAttackerIp = '100.64.41.250';
+
+    const whois = {
+      async lookup(peerIp: string) {
+        if (peerIp === ownerIp) {
+          return {
+            peerIp,
+            nodeStableId: 'owner-node-bounded',
+            nodeName: 'owner.example.ts.net',
+            nodeTags: [],
+            userLogin: config.ownerLogin,
+            capMap: { [config.adminCapability!]: [{}] },
+          };
+        }
+        if (peerIp === legitAgentIp) {
+          return {
+            peerIp,
+            nodeStableId: 'agent-legit-bounded',
+            nodeName: 'agent-legit.example.ts.net',
+            nodeTags: ['tag:orchestrator'],
+            userLogin: null,
+            capMap: {},
+          };
+        }
+        if (peerIp === activeAgentAttackerIp || peerIp.startsWith('100.64.88.')) {
+          return {
+            peerIp,
+            nodeStableId: `agent-flood-${peerIp}`,
+            nodeName: 'agent-flood.example.ts.net',
+            nodeTags: ['tag:orchestrator'],
+            userLogin: null,
+            capMap: {},
+          };
+        }
+        return null;
+      },
+    };
+
+    const server = new HubServer({ config, whois, nowFn: () => nowMs });
+    const passkey = new VirtualPasskey();
+
+    try {
+      const sock = await server.listenUnix(config.socketPath);
+      const adminSock = await server.listenAdminUnix(config.adminSocketPath!);
+      assert.ok(adminSock);
+
+      const ownerReg = await registerPasskey(sock, config, passkey, ownerIp);
+      const adminClient = new HubApiClient({ kind: 'unix', socketPath: adminSock });
+      const minted = await adminClient.request<{ token: string }>({
+        method: 'POST',
+        path: '/hub/api/v1/tokens',
+        body: {
+          label: 'bounded-legit-agent',
+          bindingType: 'stable_id',
+          bindingValue: 'agent-legit-bounded',
+          preset: 'readonly',
+        },
+      });
+      const validAgentToken = minted.token;
+
+      // Seed a global bucket to verify eviction NEVER drops :global buckets
+      server.db.consumeAuthRateLimit('auth:worker_join:global', nowMs, 60_000, 100);
+
+      // 1. Prime an active WhoIs-denied attacker IP to reach its per-IP limit (4/min)
+      for (let i = 0; i < 4; i++) {
+        const r = await unixRequest(sock, {
+          path: '/hub/api/v1/overview',
+          headers: { 'x-forwarded-for': activeWhoIsAttackerIp },
+        });
+        assert.equal(r.status, 403);
+      }
+      const preFlood429 = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: { 'x-forwarded-for': activeWhoIsAttackerIp },
+      });
+      assert.equal(preFlood429.status, 429, 'Active WhoIs attacker must hit 429 before flood');
+
+      // 2. Flood 150 distinct rotating public IPs against WhoIs-denied & unauth /workers/join
+      for (let i = 1; i <= 150; i++) {
+        const floodIp = `198.51.100.${(i % 250) + 1}`;
+        const floodIp2 = `203.0.113.${(i % 240) + 1}`;
+        const r1 = await unixRequest(sock, {
+          path: '/hub/api/v1/overview',
+          headers: { 'x-forwarded-for': floodIp },
+        });
+        assert.equal(r1.status, 403);
+        const r2 = await unixRequest(sock, {
+          method: 'POST',
+          path: '/hub/api/v1/workers/join',
+          headers: { 'x-forwarded-for': floodIp2 },
+          body: {},
+        });
+        assert.equal(r2.status, 403);
+      }
+
+      // Row count in auth_rate_limits MUST stay strictly <= maxDbBuckets!
+      const dbRowCount = server.db.countAuthRateLimits();
+      assert.ok(
+        dbRowCount <= maxDbBuckets,
+        `auth_rate_limits row count (${dbRowCount}) must stay strictly <= ${maxDbBuckets}`,
+      );
+
+      // Global bucket MUST still exist (never evicted by per-IP flood)
+      const globalCheck = server.db.db
+        .prepare('SELECT count FROM auth_rate_limits WHERE bucket_key = ?')
+        .get('auth:worker_join:global') as unknown as { count?: number } | undefined;
+      assert.equal(Number(globalCheck?.count ?? 0), 1, 'Global bucket must never be evicted');
+
+      // Active WhoIs attacker MUST STILL hit 429 after rotating-IP flood!
+      const postFlood429 = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: { 'x-forwarded-for': activeWhoIsAttackerIp },
+      });
+      assert.equal(
+        postFlood429.status,
+        429,
+        'Active WhoIs attacker must still hit 429 after rotating-IP flood',
+      );
+
+      // Legitimate owner request MUST STILL return 200!
+      const ownerOk = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: { 'x-forwarded-for': ownerIp, cookie: ownerReg.cookie },
+      });
+      assert.equal(ownerOk.status, 200, `Legitimate owner must still return 200: ${ownerOk.text}`);
+
+      // 3. Prime an active invalid-t3h_ attacker IP to hit 429 (limit = 4)
+      for (let i = 0; i < 4; i++) {
+        const r = await unixRequest(sock, {
+          path: '/hub/api/v1/overview',
+          headers: {
+            'x-forwarded-for': activeAgentAttackerIp,
+            authorization: `Bearer t3h_0123456789abcdef.${'x'.repeat(43)}`,
+          },
+        });
+        assert.equal(r.status, 401);
+      }
+      const agentPreFlood429 = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: {
+          'x-forwarded-for': activeAgentAttackerIp,
+          authorization: `Bearer t3h_0123456789abcdef.${'x'.repeat(43)}`,
+        },
+      });
+      assert.equal(agentPreFlood429.status, 429, 'Active agent attacker must hit 429 before flood');
+
+      // 4. Flood 150 distinct rotating IPs with invalid t3h_ tokens
+      for (let i = 1; i <= 150; i++) {
+        const rotIp = `100.64.88.${i}`;
+        const r = await unixRequest(sock, {
+          path: '/hub/api/v1/overview',
+          headers: {
+            'x-forwarded-for': rotIp,
+            authorization: `Bearer t3h_fedcba9876543210.${'y'.repeat(43)}`,
+          },
+        });
+        assert.equal(r.status, 401);
+      }
+
+      // AgentTokenService.authFailBuckets MUST stay strictly <= maxAgentBuckets!
+      const mapCount = server.core.agentTokens.getAuthFailBucketCount();
+      assert.ok(
+        mapCount <= maxAgentBuckets,
+        `AgentTokenService.authFailBuckets size (${mapCount}) must stay strictly <= ${maxAgentBuckets}`,
+      );
+
+      // Active single agent attacker MUST STILL hit 429 (including via IPv4-mapped IPv6 alias)!
+      const agentPostFlood429 = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: {
+          'x-forwarded-for': `::ffff:${activeAgentAttackerIp}`,
+          authorization: `Bearer t3h_0123456789abcdef.${'x'.repeat(43)}`,
+        },
+      });
+      assert.equal(
+        agentPostFlood429.status,
+        429,
+        'Active agent attacker must still hit 429 after rotating-IP flood',
+      );
+
+      // Valid t3h_ agent token MUST STILL succeed (200)!
+      const validAgentOk = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: {
+          'x-forwarded-for': legitAgentIp,
+          authorization: `Bearer ${validAgentToken}`,
+        },
+      });
+      assert.equal(validAgentOk.status, 200, `Valid t3h_ token must still return 200: ${validAgentOk.text}`);
+
+      // 5. Advance clock > 60s -> opportunistic pruning clears expired rows/entries on subsequent writes
+      nowMs += 65_000;
+      for (let i = 1; i <= 15; i++) {
+        await unixRequest(sock, {
+          path: '/hub/api/v1/overview',
+          headers: { 'x-forwarded-for': `198.51.100.${i}` },
+        });
+        await unixRequest(sock, {
+          path: '/hub/api/v1/overview',
+          headers: {
+            'x-forwarded-for': `100.64.88.${i}`,
+            authorization: `Bearer t3h_fedcba9876543210.${'z'.repeat(43)}`,
+          },
+        });
+      }
+      assert.ok(
+        server.db.countAuthRateLimits() <= 20,
+        `Expired DB rate-limit rows should be opportunistically pruned (got ${server.db.countAuthRateLimits()})`,
+      );
+      assert.ok(
+        server.core.agentTokens.getAuthFailBucketCount() <= 20,
+        `Expired agent fail buckets should be opportunistically pruned (got ${server.core.agentTokens.getAuthFailBucketCount()})`,
+      );
     } finally {
       await server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
