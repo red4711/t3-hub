@@ -111,6 +111,7 @@ export function unixRequest(
         path: opts.path,
         method: opts.method ?? 'GET',
         headers,
+        agent: false,
       },
       (res) => {
         const chunks: Buffer[] = [];

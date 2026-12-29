@@ -48,9 +48,21 @@ const UI_ROUTE_PATHS = new Set<string>([
   '/hub/',
   '/hub/assets/app.js',
   '/hub/assets/app.css',
+  // SOLE ENUMERATED TICKET-AUTHED HUMAN EXCEPTION (Track B Launchpad static shell — zero fleet data):
+  // Safe even if publicly exposed without tailnet (public-exposure battle-test bar).
+  '/hub/enroll',
+  '/hub/enroll/',
+  '/hub/assets/enroll.js',
+  '/hub/assets/enroll.css',
 ]);
 
 const ALLOWED_HTTP_METHODS = new Set<string>(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
+const ONBOARD_SESSION_TICKET_HEADER = 'x-t3-hub-enroll-ticket';
+const ONBOARD_SESSION_ROUTE_RE = /^\/hub\/api\/v1\/onboard\/sessions(?:\/|$)/;
+const ONBOARD_SESSION_TICKET_API_RE =
+  /^\/hub\/api\/v1\/onboard\/sessions\/([^/]+)(?:\/(claim|mint-host))?$/;
+const ONBOARD_SESSION_TICKET_ONLY_SUB_RE =
+  /^\/hub\/api\/v1\/onboard\/sessions\/[^/]+\/(?:claim|mint-host)$/;
 const BEARER_HEADER_RE = /^Bearer\s+(\S+)$/i;
 const SESSION_COOKIE_PRESENT_RE = /(?:^|;\s*)__Host-t3hub_session=/;
 
@@ -730,7 +742,12 @@ export class HubServer {
 
       // ---- Path 1A: Human CLI Passkey Session Bearer Token (`t3s_...`) ----
       if (rawBearer.startsWith(CLI_SESSION_TOKEN_PREFIX)) {
-        if (isWebAuthnRoute(pathname) && !isCliSessionAllowedAuthRoute(pathname)) {
+        // CLI session tokens may use owner APIs (including onboard session create/get/revoke
+        // subject to stepUpRequired), but NEVER ticket-only /claim or /mint-host endpoints.
+        if (
+          (isWebAuthnRoute(pathname) && !isCliSessionAllowedAuthRoute(pathname)) ||
+          ONBOARD_SESSION_TICKET_ONLY_SUB_RE.test(pathname)
+        ) {
           this.audit.record({
             actor: whoisRes.nodeName || peerIp,
             action: 'auth.cli_session',
@@ -928,7 +945,8 @@ export class HubServer {
       }
 
       // ---- Path 1B: Scoped Agent API Token (`t3h_...`) ----
-      if (isWebAuthnRoute(pathname)) {
+      // Strictly reject t3h_ Bearer tokens on WebAuthn routes AND ALL /hub/api/v1/onboard/sessions* routes!
+      if (isWebAuthnRoute(pathname) || ONBOARD_SESSION_ROUTE_RE.test(pathname)) {
         this.audit.record({
           actor: whoisRes.nodeName || peerIp,
           action: 'auth.agent_token',
@@ -937,7 +955,9 @@ export class HubServer {
           detail: { reason: 'bearer_not_allowed_on_route', peerIp },
         });
         this.sendJson(res, 403, {
-          error: 'bearer_not_allowed_on_route',
+          error: ONBOARD_SESSION_ROUTE_RE.test(pathname)
+            ? 'owner_auth_required'
+            : 'bearer_not_allowed_on_route',
           coreCode: 'FORBIDDEN',
           message: 'Bearer authentication is not allowed on this route',
         });
@@ -1002,12 +1022,110 @@ export class HubServer {
     }
     const ownerActor = decision.actor;
 
-    // ---- Optional Static Strict-CSP Web UI Shell (/hub) ----
-    // Note: UI shell contains zero fleet data; all API data is strictly gated behind a valid passkey session.
+    // ---- Optional Static Strict-CSP Web UI Shell (/hub and /hub/enroll) ----
+    // Note: Both UI shells contain zero fleet data; /hub API data is gated behind a passkey session,
+    // and /hub/enroll uses the sole enumerated ticket-authed human exception below.
     if (isUiRoute) {
       const uiAdapter = await this.getUiAdapter();
       if (uiAdapter.serve(pathname, res)) {
         return;
+      }
+    }
+
+    // =========================================================================
+    // SOLE ENUMERATED TICKET-AUTHED HUMAN EXCEPTION TO PASSKEY DOOR GATE
+    // Routes:
+    //   - GET  /hub/enroll (+ /hub/assets/enroll.{js,css}) -> static empty shell, zero fleet data
+    //   - GET  /hub/api/v1/onboard/sessions/:id             (when X-T3-Hub-Enroll-Ticket header present)
+    //   - POST /hub/api/v1/onboard/sessions/:id/claim       (ticket-authed)
+    //   - POST /hub/api/v1/onboard/sessions/:id/mint-host   (ticket-authed)
+    //
+    // Security bar (public-exposure battle-test compliant):
+    //   1. WhoIs owner + admin capability verified above (tailnet gate).
+    //   2. 256-bit ticket in X-T3-Hub-Enroll-Ticket header ONLY (never query string),
+    //      constant-time SHA-256 verification, 5-attempt auto-lockout, uniform 401.
+    //   3. Per-peer-IP sliding-window rate limit (429 + Retry-After), ignoring spoofed XFF.
+    //   4. Atomic first-call bound_stable_id Tailscale node lock across GET /claim /mint-host.
+    //   5. Same-origin Origin check when Origin header is present on POST.
+    //   6. Referrer-Policy: no-referrer + Cache-Control: no-store on every response.
+    //   7. t3h_ agent Bearer tokens strictly rejected (403) above and excluded from MCP;
+    //      t3s_ CLI session tokens cannot access /claim or /mint-host.
+    //   8. All other Enroll-Once routes (POST /sessions, POST /sessions/:id/revoke, GET/PUT /policy,
+    //      GET/POST /devices/:id/links*, POST /mesh/unfreeze) strictly hit the passkey door gate
+    //      (401 session_required) and stepUpRequired (403 step_up_required) below!
+    // =========================================================================
+    const ticketApiMatch = ONBOARD_SESSION_TICKET_API_RE.exec(pathname);
+    if (ticketApiMatch?.[1]) {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      const rawTicketHeader = req.headers[ONBOARD_SESSION_TICKET_HEADER];
+      const ticketHeader = Array.isArray(rawTicketHeader)
+        ? rawTicketHeader[0]
+        : rawTicketHeader;
+      const actionSub = ticketApiMatch[2] ?? null;
+      const isTicketEndpoint =
+        (method === 'POST' && (actionSub === 'claim' || actionSub === 'mint-host')) ||
+        (method === 'GET' && actionSub === null && ticketHeader !== undefined);
+
+      if (isTicketEndpoint) {
+        try {
+          if (method === 'POST') {
+            const originHeader = req.headers['origin'];
+            if (originHeader !== undefined && originHeader !== this.config.origin) {
+              this.audit.record({
+                actor: ownerActor,
+                action: 'onboard.session.origin_check',
+                target: pathname,
+                outcome: 'denied',
+                detail: { reason: 'invalid_origin', peerIp },
+              });
+              this.sendJson(res, 403, { error: 'csrf_check_failed', reason: 'invalid_origin' });
+              return;
+            }
+          }
+
+          const sessionId = decodePathParam(ticketApiMatch[1]);
+          const callerStableId = whoisRes?.nodeStableId ?? null;
+          if (method === 'GET') {
+            const payload = await this.onboardRoutes.handleGetOnboardSession(sessionId, {
+              authMode: 'ticket',
+              ticket: ticketHeader,
+              peerKey: peerIp,
+              callerStableId,
+            });
+            this.sendJson(res, 200, payload);
+            return;
+          }
+          if (method === 'POST' && actionSub === 'claim') {
+            const payload = await this.onboardRoutes.handleClaimOnboardSession(sessionId, {
+              ticket: ticketHeader,
+              peerKey: peerIp,
+              callerStableId,
+              actorId: ownerActor,
+            });
+            this.sendJson(res, 200, payload);
+            return;
+          }
+          if (method === 'POST' && actionSub === 'mint-host') {
+            const body = await this.readJsonBody(req);
+            const envId = typeof body['envId'] === 'string' ? body['envId'] : '';
+            const payload = await this.onboardRoutes.handleMintOnboardSessionHost(
+              sessionId,
+              envId,
+              {
+                ticket: ticketHeader,
+                peerKey: peerIp,
+                callerStableId,
+                actorId: ownerActor,
+              },
+            );
+            this.sendJson(res, 200, payload);
+            return;
+          }
+        } catch (err) {
+          this.handleRouteError(res, ownerActor, method, pathname, err);
+          return;
+        }
       }
     }
 
@@ -1826,6 +1944,11 @@ export class HubServer {
       return;
     }
 
+    if (method === 'POST' && pathname === '/hub/api/v1/mesh/unfreeze') {
+      await runOp('mesh.unfreeze', await mergeBody());
+      return;
+    }
+
     const edgePatchMatch = /^\/hub\/api\/v1\/mesh\/edges\/([^/]+)\/([^/]+)$/.exec(pathname);
     if ((method === 'PATCH' || method === 'PUT') && edgePatchMatch?.[1] && edgePatchMatch[2]) {
       await runOp(
@@ -1835,6 +1958,43 @@ export class HubServer {
           dst: decodePathParam(edgePatchMatch[2]),
         }),
       );
+      return;
+    }
+
+    // ---- Enroll-Once Sessions, Policy & Device Links Routes ----
+    if (method === 'GET' && pathname === '/hub/api/v1/onboard/policy') {
+      await runOp('onboard.policy.get');
+      return;
+    }
+
+    if (method === 'PUT' && pathname === '/hub/api/v1/onboard/policy') {
+      await runOp('onboard.policy.set', await mergeBody());
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/hub/api/v1/onboard/sessions') {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      await runOp('onboard.session.create', await mergeBody(), 201);
+      return;
+    }
+
+    const onboardSessRevokeMatch = /^\/hub\/api\/v1\/onboard\/sessions\/([^/]+)\/revoke$/.exec(pathname);
+    if (method === 'POST' && onboardSessRevokeMatch?.[1]) {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      await runOp(
+        'onboard.session.revoke',
+        await mergeBody({ id: decodePathParam(onboardSessRevokeMatch[1]) }),
+      );
+      return;
+    }
+
+    const onboardSessGetMatch = /^\/hub\/api\/v1\/onboard\/sessions\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && onboardSessGetMatch?.[1]) {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      await runOp('onboard.session.get', { id: decodePathParam(onboardSessGetMatch[1]) });
       return;
     }
 
@@ -1862,6 +2022,38 @@ export class HubServer {
 
     if (method === 'POST' && pathname === '/hub/api/v1/devices/panic-revoke') {
       await runOp('device.panic_revoke', await mergeBody());
+      return;
+    }
+
+    const devLinksMatch = /^\/hub\/api\/v1\/devices\/([^/]+)\/links$/.exec(pathname);
+    if (method === 'GET' && devLinksMatch?.[1]) {
+      await runOp('device.link.list', { id: decodePathParam(devLinksMatch[1]) });
+      return;
+    }
+
+    const devLinkApproveMatch =
+      /^\/hub\/api\/v1\/devices\/([^/]+)\/links\/([^/]+)\/approve$/.exec(pathname);
+    if (method === 'POST' && devLinkApproveMatch?.[1] && devLinkApproveMatch[2]) {
+      await runOp(
+        'device.link.approve',
+        await mergeBody({
+          id: decodePathParam(devLinkApproveMatch[1]),
+          envId: decodePathParam(devLinkApproveMatch[2]),
+        }),
+      );
+      return;
+    }
+
+    const devLinkDenyMatch =
+      /^\/hub\/api\/v1\/devices\/([^/]+)\/links\/([^/]+)\/deny$/.exec(pathname);
+    if (method === 'POST' && devLinkDenyMatch?.[1] && devLinkDenyMatch[2]) {
+      await runOp(
+        'device.link.deny',
+        await mergeBody({
+          id: decodePathParam(devLinkDenyMatch[1]),
+          envId: decodePathParam(devLinkDenyMatch[2]),
+        }),
+      );
       return;
     }
 
@@ -2087,6 +2279,9 @@ export class HubServer {
         outcome: err.statusCode === 403 || err.statusCode === 401 ? 'denied' : 'error',
         detail: { code: err.code, coreCode: err.coreCode, message: err.message, ...actorDetail },
       });
+      if (err.retryAfterSeconds !== undefined) {
+        res.setHeader('Retry-After', String(err.retryAfterSeconds));
+      }
       this.sendJson(res, err.statusCode, {
         error: err.code,
         coreCode: err.coreCode,

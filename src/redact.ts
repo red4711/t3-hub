@@ -1,5 +1,5 @@
 const SENSITIVE_KEY_RE =
-  /^(?:access[_-]?token|refresh[_-]?token|subject[_-]?token|id[_-]?token|pairing[_-]?code|credential|dpop|dpop[_-]?proof|authorization|cookie|set-cookie|ticket|ws[_-]?ticket|join[_-]?token|leave[_-]?token|agent[_-]?token|session[_-]?token|csrf[_-]?token|verifier|raw[_-]?token|bootstrap[_-]?token|master[_-]?key(?:[_-]?base64)?|private[_-]?jwk|dpop_private_jwk(?:_enc)?|dpop_access_token(?:_enc)?|password|passphrase|backup[_-]?passphrase|wrapping[_-]?key|secret|token|d)$/i;
+  /^(?:access[_-]?token|refresh[_-]?token|subject[_-]?token|id[_-]?token|pairing[_-]?code|credential|dpop|dpop[_-]?proof|authorization|cookie|set-cookie|ticket|enroll[_-]?ticket|x-t3-hub-enroll-ticket|ws[_-]?ticket|join[_-]?token|leave[_-]?token|agent[_-]?token|session[_-]?token|csrf[_-]?token|verifier|raw[_-]?token|bootstrap[_-]?token|master[_-]?key(?:[_-]?base64)?|private[_-]?jwk|dpop_private_jwk(?:_enc)?|dpop_access_token(?:_enc)?|password|passphrase|backup[_-]?passphrase|wrapping[_-]?key|secret|token|d)$/i;
 
 // Matches 3-part JWS/JWTs (e.g. DPoP proofs) or 2-part T3 HMAC tokens starting with base64url JSON ("eyJ...")
 const JWT_OR_HMAC_TOKEN_RE =
@@ -15,13 +15,18 @@ const WORKER_TOKEN_RE = /\bt3w_[A-Za-z0-9_-]{16,}\b/g;
 const AUTH_HEADER_VALUE_RE =
   /\b(DPoP|Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi;
 
+// Matches Enroll-Once ticket header values and #t= URL fragments
+const ENROLL_TICKET_HEADER_RE =
+  /\b(x-t3-hub-enroll-ticket)\s*[:=]\s*[^\s,"'\}]+/gi;
+const ENROLL_FRAGMENT_RE = /([#&]t=)[^&\s"'#]+/gi;
+
 // Matches query params carrying credentials
 const SENSITIVE_QUERY_RE =
-  /([?&](?:wsTicket|dpop|token|code|credential|pairingCode)=)[^&\s"']+/gi;
+  /([?&](?:wsTicket|dpop|token|code|credential|pairingCode|ticket)=)[^&\s"']+/gi;
 
 // Matches JSON key/value fragments for secret keys inside raw error strings
 const JSON_SECRET_FIELD_RE =
-  /("(?:access_token|subject_token|pairingCode|credential|ticket|dpop|joinToken|agentToken|rawToken|d)"\s*:\s*")[^"]+(")/gi;
+  /("(?:access_token|subject_token|pairingCode|credential|ticket|enrollTicket|dpop|joinToken|agentToken|rawToken|d)"\s*:\s*")[^"]+(")/gi;
 
 export function redactString(input: string): string {
   return input
@@ -31,6 +36,8 @@ export function redactString(input: string): string {
     .replace(WORKER_TOKEN_RE, '[REDACTED_WORKER_TOKEN]')
     .replace(JWT_OR_HMAC_TOKEN_RE, '[REDACTED_TOKEN]')
     .replace(AUTH_HEADER_VALUE_RE, '$1 [REDACTED]')
+    .replace(ENROLL_TICKET_HEADER_RE, '$1: [REDACTED]')
+    .replace(ENROLL_FRAGMENT_RE, '$1[REDACTED]')
     .replace(SENSITIVE_QUERY_RE, '$1[REDACTED]')
     .replace(JSON_SECRET_FIELD_RE, '$1[REDACTED]$2');
 }
