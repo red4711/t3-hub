@@ -15,6 +15,7 @@ import {
   WebAuthnService,
   buildClearSessionCookie,
   hasDuplicateSessionCookie,
+  hasSessionCookie,
   sanitizeUserAgent,
   verifyCsrfAndOrigin,
 } from './auth/webauthn.ts';
@@ -48,11 +49,35 @@ const UI_ROUTE_PATHS = new Set<string>([
   '/hub/',
   '/hub/assets/app.js',
   '/hub/assets/app.css',
+  // SOLE ENUMERATED TICKET-AUTHED HUMAN EXCEPTION (Track B Launchpad static shell — zero fleet data):
+  // Safe even if publicly exposed without tailnet (public-exposure battle-test bar).
+  '/hub/enroll',
+  '/hub/enroll/',
+  '/hub/assets/enroll.js',
+  '/hub/assets/enroll.css',
 ]);
 
 const ALLOWED_HTTP_METHODS = new Set<string>(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
+const ONBOARD_SESSION_TICKET_HEADER = 'x-t3-hub-enroll-ticket';
+const ONBOARD_SESSION_ROUTE_RE = /^\/hub\/api\/v1\/onboard\/sessions(?:\/|$)/;
+const ONBOARD_SESSION_TICKET_API_RE =
+  /^\/hub\/api\/v1\/onboard\/sessions\/([^/]+)(?:\/(claim|mint-host))?$/;
+const ONBOARD_SESSION_TICKET_ONLY_SUB_RE =
+  /^\/hub\/api\/v1\/onboard\/sessions\/[^/]+\/(?:claim|mint-host)$/;
 const BEARER_HEADER_RE = /^Bearer\s+(\S+)$/i;
-const SESSION_COOKIE_PRESENT_RE = /(?:^|;\s*)__Host-t3hub_session=/;
+const WORKER_LEAVE_TOKEN_FORMAT_RE = /^t3wl_[A-Za-z0-9_-]{43}$/;
+
+function countRawHeader(req: http.IncomingMessage, headerNameLower: string): number {
+  const raw = req.rawHeaders;
+  if (!Array.isArray(raw)) return 0;
+  let count = 0;
+  for (let i = 0; i < raw.length; i += 2) {
+    if (raw[i]?.toLowerCase() === headerNameLower) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 interface MountedUiAdapter {
   serve(pathname: string, res: http.ServerResponse): boolean;
@@ -120,13 +145,6 @@ function isLane2WorkerProtocolRoute(pathname: string): boolean {
   );
 }
 
-function hasSessionCookie(req: http.IncomingMessage): boolean {
-  const cookieHeader = req.headers['cookie'];
-  if (!cookieHeader) return false;
-  const combined = Array.isArray(cookieHeader) ? cookieHeader.join('; ') : cookieHeader;
-  return SESSION_COOKIE_PRESENT_RE.test(combined);
-}
-
 function hasForbiddenAdminForwardHeaders(req: http.IncomingMessage): boolean {
   return (
     req.headers['x-forwarded-for'] !== undefined ||
@@ -162,7 +180,11 @@ export class HubServer {
   private readonly ownsCore: boolean;
   private readonly activeSseClients = new Set<{
     res: http.ServerResponse;
+    kind: Actor['kind'];
+    sessionId: string | null;
+    tokenId: string | null;
     cleanup: (closingServer?: boolean) => void;
+    verifyCredentialActive: () => boolean;
   }>();
   private uiAdapterPromise: Promise<MountedUiAdapter> | null = null;
   private boundSocketPath: string | null = null;
@@ -199,7 +221,8 @@ export class HubServer {
     this.onboardRoutes = this.core.onboardRoutes;
     this.meshRoutes = this.core.meshRoutes;
     this.workerRoutes = this.core.workerRoutes;
-    this.webauthn = deps.webauthn ?? new WebAuthnService(this.db, deps.config, deps.nowFn);
+    this.webauthn =
+      deps.webauthn ?? new WebAuthnService(this.db, deps.config, deps.nowFn, this.audit);
 
     this.httpServer = http.createServer((req, res) => {
       void this.handleRequest(req, res);
@@ -376,6 +399,44 @@ export class HubServer {
   public closeAllConnections(): void {
     this.adminHttpServer.closeAllConnections?.();
     this.httpServer.closeAllConnections?.();
+  }
+
+  private closeSseClientsBySessionId(sessionId: string | null | undefined): void {
+    if (!sessionId) return;
+    for (const client of [...this.activeSseClients]) {
+      if (client.kind === 'passkey' && client.sessionId === sessionId) {
+        client.cleanup(false);
+      }
+    }
+  }
+
+  private closeSseClientsExceptSessionId(keepSessionId: string): void {
+    for (const client of [...this.activeSseClients]) {
+      if (client.kind === 'passkey' && client.sessionId !== keepSessionId) {
+        client.cleanup(false);
+      }
+    }
+  }
+
+  private closeSseClientsByTokenIds(tokenIds: Iterable<string>): void {
+    const idSet = new Set<string>();
+    for (const id of tokenIds) {
+      if (id) idSet.add(id);
+    }
+    if (idSet.size === 0) return;
+    for (const client of [...this.activeSseClients]) {
+      if (client.kind === 'agent-token' && client.tokenId && idSet.has(client.tokenId)) {
+        client.cleanup(false);
+      }
+    }
+  }
+
+  private pruneInvalidSseClients(): void {
+    for (const client of [...this.activeSseClients]) {
+      if (!client.verifyCredentialActive()) {
+        client.cleanup(false);
+      }
+    }
   }
 
   public async close(): Promise<void> {
@@ -560,7 +621,48 @@ export class HubServer {
     if (method === 'POST' && pathname === '/hub/api/v1/workers/join') {
       const peerIp = extractRightmostForwardedIp(req.headers['x-forwarded-for']);
       if (!peerIp) {
-        this.sendJson(res, 403, { error: 'forbidden', reason: 'missing_peer_identity' });
+        this.sendJson(res, 403, { error: 'forbidden', message: 'Forbidden' });
+        return;
+      }
+      // P1-2: Verify Tailscale WhoIs BEFORE charging shared worker_join global quota so
+      // public-internet probes cannot exhaust quota for legitimate Tailscale workers.
+      let joinWhois: WhoIsResult | null;
+      try {
+        joinWhois = await this.whois.lookup(peerIp);
+      } catch (err) {
+        this.sendJson(res, 502, {
+          error: 'whois_unavailable',
+          message: sanitizeErrorMessage(err),
+        });
+        return;
+      }
+      if (
+        !joinWhois ||
+        !joinWhois.nodeStableId ||
+        !joinWhois.nodeName ||
+        joinWhois.nodeTags.length === 0
+      ) {
+        const unauthRl = this.webauthn.consumeRateLimit('worker_join_unauth', peerIp, undefined, {
+          useGlobal: false,
+        });
+        if (!unauthRl.allowed) {
+          res.setHeader('Retry-After', String(unauthRl.retryAfterSeconds));
+          this.sendJson(res, 429, { error: 'rate_limited', coreCode: 'UPSTREAM_ERROR' });
+          return;
+        }
+        this.audit.record({
+          actor: joinWhois?.nodeName || joinWhois?.userLogin || peerIp,
+          action: 'worker.join.denied',
+          outcome: 'denied',
+          detail: {
+            reason: !joinWhois ? 'whois_not_found' : 'missing_required_worker_tag',
+            peerIp,
+          },
+        });
+        this.sendJson(res, 403, {
+          error: 'worker_whois_forbidden',
+          message: 'Worker join requires a tagged Tailscale node identity',
+        });
         return;
       }
       const rl = this.webauthn.consumeRateLimit('worker_join', peerIp);
@@ -583,13 +685,41 @@ export class HubServer {
     if (method === 'POST' && workerLeaveMatch?.[1]) {
       const peerIp = extractRightmostForwardedIp(req.headers['x-forwarded-for']);
       if (!peerIp) {
-        this.sendJson(res, 403, { error: 'forbidden', reason: 'missing_peer_identity' });
+        this.sendJson(res, 403, { error: 'forbidden', message: 'Forbidden' });
         return;
       }
-      const rl = this.webauthn.consumeRateLimit('worker_leave', peerIp);
-      if (!rl.allowed) {
-        res.setHeader('Retry-After', String(rl.retryAfterSeconds));
-        this.sendJson(res, 429, { error: 'rate_limited', coreCode: 'UPSTREAM_ERROR' });
+      // P1-2: Verify Tailscale WhoIs & leaveToken format BEFORE charging shared worker_leave quota.
+      // Always preserve the uniform 403 response body (no existence oracle).
+      let leaveWhois: WhoIsResult | null;
+      try {
+        leaveWhois = await this.whois.lookup(peerIp);
+      } catch (err) {
+        this.sendJson(res, 502, {
+          error: 'whois_unavailable',
+          message: sanitizeErrorMessage(err),
+        });
+        return;
+      }
+      if (!leaveWhois || !leaveWhois.nodeStableId) {
+        const unauthRl = this.webauthn.consumeRateLimit('worker_leave_unauth', peerIp, undefined, {
+          useGlobal: false,
+        });
+        if (!unauthRl.allowed) {
+          res.setHeader('Retry-After', String(unauthRl.retryAfterSeconds));
+          this.sendJson(res, 429, { error: 'rate_limited', coreCode: 'UPSTREAM_ERROR' });
+          return;
+        }
+        this.audit.record({
+          actor: peerIp,
+          action: 'worker.leave.denied',
+          target: workerLeaveMatch[1],
+          outcome: 'denied',
+          detail: { reason: 'whois_not_found', peerIp },
+        });
+        this.sendJson(res, 403, {
+          error: 'worker_leave_forbidden',
+          message: 'Worker leave denied',
+        });
         return;
       }
       try {
@@ -601,6 +731,34 @@ export class HubServer {
             : typeof body['leaveToken'] === 'string'
               ? body['leaveToken'].trim()
               : undefined;
+        if (!leaveToken || !WORKER_LEAVE_TOKEN_FORMAT_RE.test(leaveToken)) {
+          const unauthRl = this.webauthn.consumeRateLimit('worker_leave_unauth', peerIp, undefined, {
+            useGlobal: false,
+          });
+          if (!unauthRl.allowed) {
+            res.setHeader('Retry-After', String(unauthRl.retryAfterSeconds));
+            this.sendJson(res, 429, { error: 'rate_limited', coreCode: 'UPSTREAM_ERROR' });
+            return;
+          }
+          this.audit.record({
+            actor: leaveWhois.nodeName || peerIp,
+            action: 'worker.leave.denied',
+            target: workerLeaveMatch[1],
+            outcome: 'denied',
+            detail: { reason: 'invalid_leave_token', peerIp },
+          });
+          this.sendJson(res, 403, {
+            error: 'worker_leave_forbidden',
+            message: 'Worker leave denied',
+          });
+          return;
+        }
+        const rl = this.webauthn.consumeRateLimit('worker_leave', peerIp);
+        if (!rl.allowed) {
+          res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+          this.sendJson(res, 429, { error: 'rate_limited', coreCode: 'UPSTREAM_ERROR' });
+          return;
+        }
         const result = await this.core.handleWorkerLeave(peerIp, workerLeaveMatch[1], leaveToken);
         this.sendJson(res, 200, result);
       } catch (err) {
@@ -627,9 +785,34 @@ export class HubServer {
         outcome: 'denied',
         detail: { reason: 'missing_or_invalid_forwarded_ip' },
       });
-      this.sendJson(res, 403, { error: 'forbidden', reason: 'missing_peer_identity' });
+      this.sendJson(res, 403, { error: 'forbidden', message: 'Forbidden' });
       return;
     }
+
+    // P2-5: Uniform WhoIs denial response (zero enumeration oracle in HTTP body; detailed
+    // reason preserved in audit_log + separate per-IP denial throttle that never impacts owner).
+    const sendWhoIsDenied = (actorLabel: string, action: string, reason: string): void => {
+      this.audit.record({
+        actor: actorLabel,
+        action,
+        target: pathname,
+        outcome: 'denied',
+        detail: { reason, peerIp },
+      });
+      const rl = this.webauthn.consumeRateLimit('whois_denied', peerIp, undefined, {
+        useGlobal: false,
+      });
+      if (!rl.allowed) {
+        res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+        this.sendJson(res, 429, {
+          error: 'rate_limited',
+          coreCode: 'UPSTREAM_ERROR',
+          message: 'Too many denied requests; retry shortly',
+        });
+        return;
+      }
+      this.sendJson(res, 403, { error: 'forbidden', message: 'Forbidden' });
+    };
 
     let whoisRes: WhoIsResult | null;
     try {
@@ -646,8 +829,9 @@ export class HubServer {
       method === 'POST' || method === 'PATCH' || method === 'PUT' || method === 'DELETE';
 
     // ---- Path 1 Auth: Scoped, Tailscale-WhoIs-Bound `Authorization: Bearer t3h_...` or `t3s_...` ----
+    // P2-2: Count Authorization headers in req.rawHeaders because Node joins duplicate headers into a string.
     const rawAuthHeader = req.headers['authorization'];
-    if (Array.isArray(rawAuthHeader)) {
+    if (Array.isArray(rawAuthHeader) || countRawHeader(req, 'authorization') > 1) {
       this.sendJson(res, 400, {
         error: 'ambiguous_auth_credentials',
         coreCode: 'VALIDATION',
@@ -657,8 +841,8 @@ export class HubServer {
     }
     const authHeader = rawAuthHeader;
     if (authHeader !== undefined && authHeader.trim() !== '') {
-      // Security Invariant: reject mixed cookie + Bearer auth with 400
-      if (hasSessionCookie(req)) {
+      // Security Invariant (P2-4): reject mixed cookie + Bearer auth with 400 using canonical cookie parser
+      if (hasSessionCookie(req.headers['cookie'])) {
         this.audit.record({
           actor: whoisRes?.nodeName || peerIp,
           action: 'auth.agent_token',
@@ -692,19 +876,7 @@ export class HubServer {
       }
 
       if (!whoisRes) {
-        this.audit.record({
-          actor: peerIp,
-          action: 'auth.bearer',
-          target: pathname,
-          outcome: 'denied',
-          detail: { reason: 'whois_not_found', peerIp },
-        });
-        this.sendJson(res, 403, {
-          error: 'forbidden',
-          coreCode: 'FORBIDDEN',
-          reason: 'whois_not_found',
-          message: 'Tailscale WhoIs identity is required for bearer authentication',
-        });
+        sendWhoIsDenied(peerIp, 'auth.bearer', 'whois_not_found');
         return;
       }
 
@@ -730,7 +902,12 @@ export class HubServer {
 
       // ---- Path 1A: Human CLI Passkey Session Bearer Token (`t3s_...`) ----
       if (rawBearer.startsWith(CLI_SESSION_TOKEN_PREFIX)) {
-        if (isWebAuthnRoute(pathname) && !isCliSessionAllowedAuthRoute(pathname)) {
+        // CLI session tokens may use owner APIs (including onboard session create/get/revoke
+        // subject to stepUpRequired), but NEVER ticket-only /claim or /mint-host endpoints.
+        if (
+          (isWebAuthnRoute(pathname) && !isCliSessionAllowedAuthRoute(pathname)) ||
+          ONBOARD_SESSION_TICKET_ONLY_SUB_RE.test(pathname)
+        ) {
           this.audit.record({
             actor: whoisRes.nodeName || peerIp,
             action: 'auth.cli_session',
@@ -748,46 +925,45 @@ export class HubServer {
 
         const ownerDecision = authorizeOwnerWhoIs(whoisRes, this.config);
         if (!ownerDecision.authorized || !ownerDecision.actor) {
-          this.audit.record({
-            actor: ownerDecision.actor ?? peerIp,
-            action: 'auth.cli_session',
-            target: pathname,
-            outcome: 'denied',
-            detail: { reason: ownerDecision.reason ?? 'whois_denied', peerIp },
-          });
-          this.sendJson(res, 403, {
-            error: 'forbidden',
-            coreCode: 'FORBIDDEN',
-            reason: ownerDecision.reason ?? 'whois_denied',
-          });
+          sendWhoIsDenied(
+            ownerDecision.actor ?? peerIp,
+            'auth.cli_session',
+            ownerDecision.reason ?? 'whois_denied',
+          );
           return;
         }
         const ownerActor = ownerDecision.actor;
 
-        const failLimited = this.webauthn.isAuthFailureRateLimited(peerIp);
-        if (failLimited.limited) {
-          res.setHeader('Retry-After', String(failLimited.retryAfterSeconds));
-          this.audit.record({
-            actor: ownerActor,
-            action: 'auth.rate_limited',
-            target: pathname,
-            outcome: 'denied',
-            detail: { bucket: 'cli_session_fail', peerIp, retryAfterSeconds: failLimited.retryAfterSeconds },
-          });
-          this.sendJson(res, 429, {
-            error: 'rate_limited',
-            coreCode: 'UPSTREAM_ERROR',
-            message: 'Too many failed authentication attempts',
-          });
-          return;
-        }
-
+        // P1-1: Verify cryptographic CLI session token against SQLite FIRST so valid t3s_
+        // sessions are NEVER locked out by failure-bucket exhaustion. Only enforce per-IP
+        // failure throttling when validation actually fails.
         const cliCheck = this.webauthn.validateCliSessionTokenDetailed(rawBearer, ownerActor, {
           nodeStableId: whoisRes.nodeStableId,
           peerIp,
         });
         if (!cliCheck.session) {
-          this.webauthn.recordAuthFailure(peerIp);
+          const failLimited = this.webauthn.isScopedFailureRateLimited('cli_session', peerIp);
+          if (failLimited.limited) {
+            res.setHeader('Retry-After', String(failLimited.retryAfterSeconds));
+            this.audit.record({
+              actor: ownerActor,
+              action: 'auth.rate_limited',
+              target: pathname,
+              outcome: 'denied',
+              detail: {
+                bucket: 'cli_session_fail',
+                peerIp,
+                retryAfterSeconds: failLimited.retryAfterSeconds,
+              },
+            });
+            this.sendJson(res, 429, {
+              error: 'rate_limited',
+              coreCode: 'UPSTREAM_ERROR',
+              message: 'Too many failed authentication attempts',
+            });
+            return;
+          }
+          this.webauthn.recordScopedFailure('cli_session', peerIp);
           this.audit.record({
             actor: ownerActor,
             action: 'auth.session.denied',
@@ -848,6 +1024,8 @@ export class HubServer {
 
           if (method === 'POST' && pathname === '/hub/api/v1/auth/logout') {
             const revoked = this.webauthn.revokeSessionByRawToken(rawBearer, 'logout');
+            // P1-4: Immediately terminate any live SSE streams bound to this CLI session
+            this.closeSseClientsBySessionId(revoked.sessionId ?? cliSession.id);
             this.audit.record({
               actor: ownerActor,
               action: 'auth.logout',
@@ -872,6 +1050,7 @@ export class HubServer {
               cliSession.id,
               'revoke_others',
             );
+            this.closeSseClientsExceptSessionId(cliSession.id);
             this.audit.record({
               actor: ownerActor,
               action: 'auth.session.revoke_others',
@@ -887,6 +1066,9 @@ export class HubServer {
           if (method === 'DELETE' && cliSessDelMatch?.[1]) {
             const targetId = decodePathParam(cliSessDelMatch[1]);
             const revoked = this.webauthn.revokeSessionById(targetId, ownerActor, 'user_revoked');
+            if (revoked) {
+              this.closeSseClientsBySessionId(targetId);
+            }
             this.audit.record({
               actor: ownerActor,
               action: 'auth.session.revoke',
@@ -928,7 +1110,8 @@ export class HubServer {
       }
 
       // ---- Path 1B: Scoped Agent API Token (`t3h_...`) ----
-      if (isWebAuthnRoute(pathname)) {
+      // Strictly reject t3h_ Bearer tokens on WebAuthn routes AND ALL /hub/api/v1/onboard/sessions* routes!
+      if (isWebAuthnRoute(pathname) || ONBOARD_SESSION_ROUTE_RE.test(pathname)) {
         this.audit.record({
           actor: whoisRes.nodeName || peerIp,
           action: 'auth.agent_token',
@@ -937,7 +1120,9 @@ export class HubServer {
           detail: { reason: 'bearer_not_allowed_on_route', peerIp },
         });
         this.sendJson(res, 403, {
-          error: 'bearer_not_allowed_on_route',
+          error: ONBOARD_SESSION_ROUTE_RE.test(pathname)
+            ? 'owner_auth_required'
+            : 'bearer_not_allowed_on_route',
           coreCode: 'FORBIDDEN',
           message: 'Bearer authentication is not allowed on this route',
         });
@@ -990,20 +1175,18 @@ export class HubServer {
     // ---- Owner WhoIs + WebAuthn Passkey Branch ----
     const decision = authorizeOwnerWhoIs(whoisRes, this.config);
     if (!decision.authorized || !decision.actor) {
-      this.audit.record({
-        actor: decision.actor ?? peerIp,
-        action: `http.${method.toLowerCase()}`,
-        target: pathname,
-        outcome: 'denied',
-        detail: { reason: decision.reason ?? 'whois_denied', peerIp },
-      });
-      this.sendJson(res, 403, { error: 'forbidden', reason: decision.reason ?? 'whois_denied' });
+      sendWhoIsDenied(
+        decision.actor ?? peerIp,
+        `http.${method.toLowerCase()}`,
+        decision.reason ?? 'whois_denied',
+      );
       return;
     }
     const ownerActor = decision.actor;
 
-    // ---- Optional Static Strict-CSP Web UI Shell (/hub) ----
-    // Note: UI shell contains zero fleet data; all API data is strictly gated behind a valid passkey session.
+    // ---- Optional Static Strict-CSP Web UI Shell (/hub and /hub/enroll) ----
+    // Note: Both UI shells contain zero fleet data; /hub API data is gated behind a passkey session,
+    // and /hub/enroll uses the sole enumerated ticket-authed human exception below.
     if (isUiRoute) {
       const uiAdapter = await this.getUiAdapter();
       if (uiAdapter.serve(pathname, res)) {
@@ -1011,9 +1194,106 @@ export class HubServer {
       }
     }
 
+    // =========================================================================
+    // SOLE ENUMERATED TICKET-AUTHED HUMAN EXCEPTION TO PASSKEY DOOR GATE
+    // Routes:
+    //   - GET  /hub/enroll (+ /hub/assets/enroll.{js,css}) -> static empty shell, zero fleet data
+    //   - GET  /hub/api/v1/onboard/sessions/:id             (when X-T3-Hub-Enroll-Ticket header present)
+    //   - POST /hub/api/v1/onboard/sessions/:id/claim       (ticket-authed)
+    //   - POST /hub/api/v1/onboard/sessions/:id/mint-host   (ticket-authed)
+    //
+    // Security bar (public-exposure battle-test compliant):
+    //   1. WhoIs owner + admin capability verified above (tailnet gate).
+    //   2. 256-bit ticket in X-T3-Hub-Enroll-Ticket header ONLY (never query string),
+    //      constant-time SHA-256 verification, 5-attempt auto-lockout, uniform 401.
+    //   3. Per-peer-IP sliding-window rate limit (429 + Retry-After), ignoring spoofed XFF.
+    //   4. Atomic first-call bound_stable_id Tailscale node lock across GET /claim /mint-host.
+    //   5. Same-origin Origin check when Origin header is present on POST.
+    //   6. Referrer-Policy: no-referrer + Cache-Control: no-store on every response.
+    //   7. t3h_ agent Bearer tokens strictly rejected (403) above and excluded from MCP;
+    //      t3s_ CLI session tokens cannot access /claim or /mint-host.
+    //   8. All other Enroll-Once routes (POST /sessions, POST /sessions/:id/revoke, GET/PUT /policy,
+    //      GET/POST /devices/:id/links*, POST /mesh/unfreeze) strictly hit the passkey door gate
+    //      (401 session_required) and stepUpRequired (403 step_up_required) below!
+    // =========================================================================
+    const ticketApiMatch = ONBOARD_SESSION_TICKET_API_RE.exec(pathname);
+    if (ticketApiMatch?.[1]) {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      const rawTicketHeader = req.headers[ONBOARD_SESSION_TICKET_HEADER];
+      const ticketHeader = Array.isArray(rawTicketHeader)
+        ? rawTicketHeader[0]
+        : rawTicketHeader;
+      const actionSub = ticketApiMatch[2] ?? null;
+      const isTicketEndpoint =
+        (method === 'POST' && (actionSub === 'claim' || actionSub === 'mint-host')) ||
+        (method === 'GET' && actionSub === null && ticketHeader !== undefined);
+
+      if (isTicketEndpoint) {
+        try {
+          if (method === 'POST') {
+            const originHeader = req.headers['origin'];
+            if (originHeader !== undefined && originHeader !== this.config.origin) {
+              this.audit.record({
+                actor: ownerActor,
+                action: 'onboard.session.origin_check',
+                target: pathname,
+                outcome: 'denied',
+                detail: { reason: 'invalid_origin', peerIp },
+              });
+              this.sendJson(res, 403, { error: 'csrf_check_failed', reason: 'invalid_origin' });
+              return;
+            }
+          }
+
+          const sessionId = decodePathParam(ticketApiMatch[1]);
+          const callerStableId = whoisRes?.nodeStableId ?? null;
+          if (method === 'GET') {
+            const payload = await this.onboardRoutes.handleGetOnboardSession(sessionId, {
+              authMode: 'ticket',
+              ticket: ticketHeader,
+              peerKey: peerIp,
+              callerStableId,
+            });
+            this.sendJson(res, 200, payload);
+            return;
+          }
+          if (method === 'POST' && actionSub === 'claim') {
+            const payload = await this.onboardRoutes.handleClaimOnboardSession(sessionId, {
+              ticket: ticketHeader,
+              peerKey: peerIp,
+              callerStableId,
+              actorId: ownerActor,
+            });
+            this.sendJson(res, 200, payload);
+            return;
+          }
+          if (method === 'POST' && actionSub === 'mint-host') {
+            const body = await this.readJsonBody(req);
+            const envId = typeof body['envId'] === 'string' ? body['envId'] : '';
+            const payload = await this.onboardRoutes.handleMintOnboardSessionHost(
+              sessionId,
+              envId,
+              {
+                ticket: ticketHeader,
+                peerKey: peerIp,
+                callerStableId,
+                actorId: ownerActor,
+              },
+            );
+            this.sendJson(res, 200, payload);
+            return;
+          }
+        } catch (err) {
+          this.handleRouteError(res, ownerActor, method, pathname, err);
+          return;
+        }
+      }
+    }
+
     // ---- Non-Browser CLI Passkey Login Ceremony Endpoints (start / poll) ----
     if (isCliPreAuthCeremonyRoute(method, pathname)) {
-      if (hasSessionCookie(req)) {
+      if (hasSessionCookie(req.headers['cookie'])) {
         this.sendJson(res, 400, {
           error: 'cookie_forbidden_on_cli_ceremony',
           coreCode: 'VALIDATION',
@@ -1040,10 +1320,12 @@ export class HubServer {
       }
 
       const isPoll = pathname === '/hub/api/v1/auth/cli/poll';
+      // P1-1: Per-IP ONLY (useGlobal: false) so attacker IPs cannot starve legitimate owner CLI login
       const rl = this.webauthn.consumeRateLimit(
         isPoll ? 'cli_poll' : 'cli_start',
         peerIp,
         isPoll ? Math.max(60, this.webauthn.authRateLimitPerMin * 3) : this.webauthn.authRateLimitPerMin,
+        { useGlobal: false },
       );
       if (!rl.allowed) {
         res.setHeader('Retry-After', String(rl.retryAfterSeconds));
@@ -1091,7 +1373,7 @@ export class HubServer {
         if (typeof body['requestId'] !== 'string' || typeof body['verifier'] !== 'string') {
           throw new RedactedError('invalid_payload', 'requestId and verifier are required', 400);
         }
-        const failLimited = this.webauthn.isAuthFailureRateLimited(peerIp);
+        const failLimited = this.webauthn.isScopedFailureRateLimited('cli_poll', peerIp);
         if (failLimited.limited) {
           res.setHeader('Retry-After', String(failLimited.retryAfterSeconds));
           this.sendJson(res, 429, { error: 'rate_limited', coreCode: 'UPSTREAM_ERROR' });
@@ -1106,7 +1388,7 @@ export class HubServer {
             nodeStableId: whoisRes?.nodeStableId || '',
           });
         } catch (err) {
-          this.webauthn.recordAuthFailure(peerIp);
+          this.webauthn.recordScopedFailure('cli_poll', peerIp);
           throw err;
         }
         if (pollRes.status === 'approved') {
@@ -1158,8 +1440,9 @@ export class HubServer {
       }
     }
 
-    const enforceAuthRateLimit = (bucket: string): boolean => {
-      const rl = this.webauthn.consumeRateLimit(bucket, peerIp);
+    // P1-1: Per-IP ceremony limiter (useGlobal: false) — never locks out a distinct owner IP
+    const enforcePerIpAuthRateLimit = (bucket: string): boolean => {
+      const rl = this.webauthn.consumeRateLimit(bucket, peerIp, undefined, { useGlobal: false });
       if (!rl.allowed) {
         res.setHeader('Retry-After', String(rl.retryAfterSeconds));
         this.audit.record({
@@ -1179,8 +1462,35 @@ export class HubServer {
       return true;
     };
 
-    const enforceAuthFailLimit = (): boolean => {
-      const fl = this.webauthn.isAuthFailureRateLimited(peerIp);
+    // P1-1: Per-session limiter for authenticated browser ceremonies (step-up, backup passkey, CLI approve)
+    const enforceSessionAuthRateLimit = (bucket: string, sessionId: string): boolean => {
+      const rl = this.webauthn.consumeSessionRateLimit(bucket, sessionId);
+      if (!rl.allowed) {
+        res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+        this.audit.record({
+          actor: ownerActor,
+          action: 'auth.rate_limited',
+          target: pathname,
+          outcome: 'denied',
+          detail: { bucket, sessionId, peerIp, retryAfterSeconds: rl.retryAfterSeconds },
+        });
+        this.sendJson(res, 429, {
+          error: 'rate_limited',
+          coreCode: 'UPSTREAM_ERROR',
+          message: 'Too many authentication requests; retry shortly',
+        });
+        return false;
+      }
+      return true;
+    };
+
+    // P1-1: Scoped failure limiter (isolated per endpoint scope + per-IP or per-session)
+    const enforceScopedFailLimit = (
+      scope: string,
+      subject: string,
+      isIp = true,
+    ): boolean => {
+      const fl = this.webauthn.isScopedFailureRateLimited(scope, subject, { isIp });
       if (fl.limited) {
         res.setHeader('Retry-After', String(fl.retryAfterSeconds));
         this.audit.record({
@@ -1188,7 +1498,7 @@ export class HubServer {
           action: 'auth.rate_limited',
           target: pathname,
           outcome: 'denied',
-          detail: { bucket: 'auth_fail', peerIp, retryAfterSeconds: fl.retryAfterSeconds },
+          detail: { bucket: `fail:${scope}`, peerIp, retryAfterSeconds: fl.retryAfterSeconds },
         });
         this.sendJson(res, 429, {
           error: 'rate_limited',
@@ -1208,7 +1518,7 @@ export class HubServer {
       ) {
         const hasPasskeys = this.webauthn.hasRegisteredPasskeys();
         if (!activeSession) {
-          if (hasSessionCookie(req)) {
+          if (hasSessionCookie(req.headers['cookie'])) {
             res.setHeader('Set-Cookie', buildClearSessionCookie());
           }
           this.sendJson(res, 200, {
@@ -1260,7 +1570,13 @@ export class HubServer {
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/register/options') {
-        if (!enforceAuthRateLimit('register_options')) return;
+        if (activeSession) {
+          if (!enforceSessionAuthRateLimit('register_options', activeSession.id)) return;
+        } else {
+          if (!enforcePerIpAuthRateLimit('register_options')) return;
+        }
+        const isBootstrap = !this.webauthn.hasRegisteredPasskeys();
+        if (isBootstrap && !enforceScopedFailLimit('bootstrap_register', peerIp, true)) return;
         const body = await this.readJsonBody(req);
         try {
           const result = await this.webauthn.startRegistration({
@@ -1269,18 +1585,29 @@ export class HubServer {
             bootstrapToken:
               typeof body['bootstrapToken'] === 'string' ? body['bootstrapToken'] : undefined,
             activeSession,
+            peerIp,
           });
           this.sendJson(res, 200, result);
         } catch (err) {
-          this.webauthn.recordAuthFailure(peerIp);
+          // P1-1: Only charge bootstrap failure bucket during count===0 bootstrap mode;
+          // post-bootstrap unauth 401s must NEVER poison login/auth failure buckets.
+          if (isBootstrap) {
+            this.webauthn.recordScopedFailure('bootstrap_register', peerIp, { isIp: true });
+          }
           throw err;
         }
         return;
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/register/verify') {
-        if (!enforceAuthRateLimit('register_verify')) return;
-        if (!enforceAuthFailLimit()) return;
+        const isBootstrap = !this.webauthn.hasRegisteredPasskeys();
+        if (activeSession) {
+          if (!enforceSessionAuthRateLimit('register_verify', activeSession.id)) return;
+          if (!enforceScopedFailLimit('register_verify_session', activeSession.id, false)) return;
+        } else {
+          if (!enforcePerIpAuthRateLimit('register_verify')) return;
+          if (isBootstrap && !enforceScopedFailLimit('bootstrap_register', peerIp, true)) return;
+        }
         const body = await this.readJsonBody(req);
         if (typeof body['challengeId'] !== 'string' || !body['response']) {
           throw new RedactedError('invalid_payload', 'challengeId and response are required', 400);
@@ -1292,8 +1619,12 @@ export class HubServer {
             response: body['response'] as RegistrationResponseJSON,
             label: typeof body['label'] === 'string' ? body['label'] : undefined,
             previousSessionId: activeSession?.id ?? null,
+            activeSession,
             context: sessionContext,
           });
+          if (activeSession) {
+            this.closeSseClientsBySessionId(activeSession.id);
+          }
           this.audit.record({
             actor: ownerActor,
             action: 'auth.webauthn.register',
@@ -1318,22 +1649,28 @@ export class HubServer {
             csrfToken: result.session.csrfToken,
           });
         } catch (err) {
-          this.webauthn.recordAuthFailure(peerIp);
+          if (activeSession) {
+            this.webauthn.recordScopedFailure('register_verify_session', activeSession.id, {
+              isIp: false,
+            });
+          } else if (isBootstrap) {
+            this.webauthn.recordScopedFailure('bootstrap_register', peerIp, { isIp: true });
+          }
           throw err;
         }
         return;
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/login/options') {
-        if (!enforceAuthRateLimit('login_options')) return;
-        const result = await this.webauthn.startAuthentication(ownerActor);
+        if (!enforcePerIpAuthRateLimit('login_options')) return;
+        const result = await this.webauthn.startAuthentication(ownerActor, peerIp);
         this.sendJson(res, 200, result);
         return;
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/login/verify') {
-        if (!enforceAuthRateLimit('login_verify')) return;
-        if (!enforceAuthFailLimit()) return;
+        if (!enforcePerIpAuthRateLimit('login_verify')) return;
+        if (!enforceScopedFailLimit('login_verify', peerIp, true)) return;
         const body = await this.readJsonBody(req);
         if (typeof body['challengeId'] !== 'string' || !body['response']) {
           throw new RedactedError('invalid_payload', 'challengeId and response are required', 400);
@@ -1346,6 +1683,9 @@ export class HubServer {
             previousSessionId: activeSession?.id ?? null,
             context: sessionContext,
           });
+          if (activeSession) {
+            this.closeSseClientsBySessionId(activeSession.id);
+          }
           this.audit.record({
             actor: ownerActor,
             action: 'auth.webauthn.login',
@@ -1370,7 +1710,7 @@ export class HubServer {
             csrfToken: result.session.csrfToken,
           });
         } catch (err) {
-          this.webauthn.recordAuthFailure(peerIp);
+          this.webauthn.recordScopedFailure('login_verify', peerIp, { isIp: true });
           throw err;
         }
         return;
@@ -1378,6 +1718,8 @@ export class HubServer {
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/logout') {
         const revoked = this.webauthn.revokeSessionFromRequest(req, 'logout');
+        // P1-4: Immediately terminate any live SSE streams bound to this browser session
+        this.closeSseClientsBySessionId(revoked.sessionId ?? activeSession?.id);
         this.audit.record({
           actor: ownerActor,
           action: 'auth.logout',
@@ -1392,7 +1734,7 @@ export class HubServer {
 
       // ---- HARD DOOR GATE: Mandatory Authenticated Passkey Session for ALL Remaining API Routes (GET + Mutating!) ----
       if (!activeSession) {
-        if (hasSessionCookie(req)) {
+        if (hasSessionCookie(req.headers['cookie'])) {
           res.setHeader('Set-Cookie', buildClearSessionCookie());
         }
         const reason = sessionCheck.reason ?? 'missing';
@@ -1426,15 +1768,16 @@ export class HubServer {
 
       // ---- Authenticated-Only Step-Up, Session Management & CLI Approval Routes ----
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/step-up/options') {
-        if (!enforceAuthRateLimit('step_up_options')) return;
+        // P1-1: Gate step-up strictly per-session (never starved by unauth/global buckets)
+        if (!enforceSessionAuthRateLimit('step_up_options', activeSession.id)) return;
         const result = await this.webauthn.startStepUp(ownerActor, activeSession);
         this.sendJson(res, 200, result);
         return;
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/step-up/verify') {
-        if (!enforceAuthRateLimit('step_up_verify')) return;
-        if (!enforceAuthFailLimit()) return;
+        if (!enforceSessionAuthRateLimit('step_up_verify', activeSession.id)) return;
+        if (!enforceScopedFailLimit('step_up_verify_session', activeSession.id, false)) return;
         const body = await this.readJsonBody(req);
         if (typeof body['challengeId'] !== 'string' || !body['response']) {
           throw new RedactedError('invalid_payload', 'challengeId and response are required', 400);
@@ -1447,6 +1790,8 @@ export class HubServer {
             response: body['response'] as AuthenticationResponseJSON,
             context: sessionContext,
           });
+          // P1-4: Close SSE streams bound to the rotated-out session ID
+          this.closeSseClientsBySessionId(result.oldSessionId);
           this.audit.record({
             actor: ownerActor,
             action: 'auth.webauthn.step_up',
@@ -1471,7 +1816,9 @@ export class HubServer {
             csrfToken: result.session.csrfToken,
           });
         } catch (err) {
-          this.webauthn.recordAuthFailure(peerIp);
+          this.webauthn.recordScopedFailure('step_up_verify_session', activeSession.id, {
+            isIp: false,
+          });
           throw err;
         }
         return;
@@ -1490,6 +1837,7 @@ export class HubServer {
           activeSession.id,
           'revoke_others',
         );
+        this.closeSseClientsExceptSessionId(activeSession.id);
         this.audit.record({
           actor: ownerActor,
           action: 'auth.session.revoke_others',
@@ -1505,6 +1853,9 @@ export class HubServer {
       if (method === 'DELETE' && sessDelMatch?.[1]) {
         const targetId = decodePathParam(sessDelMatch[1]);
         const revoked = this.webauthn.revokeSessionById(targetId, ownerActor, 'user_revoked');
+        if (revoked) {
+          this.closeSseClientsBySessionId(targetId);
+        }
         this.audit.record({
           actor: ownerActor,
           action: 'auth.session.revoke',
@@ -1537,7 +1888,7 @@ export class HubServer {
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/cli/approve') {
-        if (!enforceAuthRateLimit('cli_approve')) return;
+        if (!enforceSessionAuthRateLimit('cli_approve', activeSession.id)) return;
         const body = await this.readJsonBody(req);
         if (typeof body['requestId'] !== 'string') {
           throw new RedactedError('invalid_payload', 'requestId is required', 400);
@@ -1565,7 +1916,7 @@ export class HubServer {
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/cli/deny') {
-        if (!enforceAuthRateLimit('cli_deny')) return;
+        if (!enforceSessionAuthRateLimit('cli_deny', activeSession.id)) return;
         const body = await this.readJsonBody(req);
         if (typeof body['requestId'] !== 'string') {
           throw new RedactedError('invalid_payload', 'requestId is required', 400);
@@ -1633,6 +1984,29 @@ export class HubServer {
         actor,
         input,
       );
+      // P1-4: Immediately terminate live SSE clients whose backing token/session was revoked
+      if (!dryRunExecuted) {
+        if (opName === 'token.revoke' && result && typeof result === 'object') {
+          const revObj = result as {
+            token?: { id?: string };
+            cascadedRevokedIds?: string[];
+          };
+          const revokedIds: string[] = [];
+          if (typeof revObj.token?.id === 'string') revokedIds.push(revObj.token.id);
+          if (Array.isArray(revObj.cascadedRevokedIds)) {
+            for (const cid of revObj.cascadedRevokedIds) {
+              if (typeof cid === 'string') revokedIds.push(cid);
+            }
+          }
+          this.closeSseClientsByTokenIds(revokedIds);
+        } else if (
+          opName === 'env.lost_host' ||
+          opName === 'device.panic_revoke' ||
+          opName === 'session.lockdown'
+        ) {
+          this.pruneInvalidSseClients();
+        }
+      }
       if (
         actor.kind === 'agent-token' &&
         !dryRunExecuted &&
@@ -1826,6 +2200,11 @@ export class HubServer {
       return;
     }
 
+    if (method === 'POST' && pathname === '/hub/api/v1/mesh/unfreeze') {
+      await runOp('mesh.unfreeze', await mergeBody());
+      return;
+    }
+
     const edgePatchMatch = /^\/hub\/api\/v1\/mesh\/edges\/([^/]+)\/([^/]+)$/.exec(pathname);
     if ((method === 'PATCH' || method === 'PUT') && edgePatchMatch?.[1] && edgePatchMatch[2]) {
       await runOp(
@@ -1835,6 +2214,43 @@ export class HubServer {
           dst: decodePathParam(edgePatchMatch[2]),
         }),
       );
+      return;
+    }
+
+    // ---- Enroll-Once Sessions, Policy & Device Links Routes ----
+    if (method === 'GET' && pathname === '/hub/api/v1/onboard/policy') {
+      await runOp('onboard.policy.get');
+      return;
+    }
+
+    if (method === 'PUT' && pathname === '/hub/api/v1/onboard/policy') {
+      await runOp('onboard.policy.set', await mergeBody());
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/hub/api/v1/onboard/sessions') {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      await runOp('onboard.session.create', await mergeBody(), 201);
+      return;
+    }
+
+    const onboardSessRevokeMatch = /^\/hub\/api\/v1\/onboard\/sessions\/([^/]+)\/revoke$/.exec(pathname);
+    if (method === 'POST' && onboardSessRevokeMatch?.[1]) {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      await runOp(
+        'onboard.session.revoke',
+        await mergeBody({ id: decodePathParam(onboardSessRevokeMatch[1]) }),
+      );
+      return;
+    }
+
+    const onboardSessGetMatch = /^\/hub\/api\/v1\/onboard\/sessions\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && onboardSessGetMatch?.[1]) {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      await runOp('onboard.session.get', { id: decodePathParam(onboardSessGetMatch[1]) });
       return;
     }
 
@@ -1862,6 +2278,38 @@ export class HubServer {
 
     if (method === 'POST' && pathname === '/hub/api/v1/devices/panic-revoke') {
       await runOp('device.panic_revoke', await mergeBody());
+      return;
+    }
+
+    const devLinksMatch = /^\/hub\/api\/v1\/devices\/([^/]+)\/links$/.exec(pathname);
+    if (method === 'GET' && devLinksMatch?.[1]) {
+      await runOp('device.link.list', { id: decodePathParam(devLinksMatch[1]) });
+      return;
+    }
+
+    const devLinkApproveMatch =
+      /^\/hub\/api\/v1\/devices\/([^/]+)\/links\/([^/]+)\/approve$/.exec(pathname);
+    if (method === 'POST' && devLinkApproveMatch?.[1] && devLinkApproveMatch[2]) {
+      await runOp(
+        'device.link.approve',
+        await mergeBody({
+          id: decodePathParam(devLinkApproveMatch[1]),
+          envId: decodePathParam(devLinkApproveMatch[2]),
+        }),
+      );
+      return;
+    }
+
+    const devLinkDenyMatch =
+      /^\/hub\/api\/v1\/devices\/([^/]+)\/links\/([^/]+)\/deny$/.exec(pathname);
+    if (method === 'POST' && devLinkDenyMatch?.[1] && devLinkDenyMatch[2]) {
+      await runOp(
+        'device.link.deny',
+        await mergeBody({
+          id: decodePathParam(devLinkDenyMatch[1]),
+          envId: decodePathParam(devLinkDenyMatch[2]),
+        }),
+      );
       return;
     }
 
@@ -2087,6 +2535,9 @@ export class HubServer {
         outcome: err.statusCode === 403 || err.statusCode === 401 ? 'denied' : 'error',
         detail: { code: err.code, coreCode: err.coreCode, message: err.message, ...actorDetail },
       });
+      if (err.retryAfterSeconds !== undefined) {
+        res.setHeader('Retry-After', String(err.retryAfterSeconds));
+      }
       this.sendJson(res, err.statusCode, {
         error: err.code,
         coreCode: err.coreCode,
@@ -2176,9 +2627,46 @@ export class HubServer {
     let replaying = true;
     let lastSentId = sinceId ?? 0;
     const buffered: AuditLogRecord[] = [];
+    const clientSessionId = actor.kind === 'passkey' ? (actor.sessionId ?? null) : null;
+    const clientTokenId = actor.kind === 'agent-token' ? (actor.tokenId ?? null) : null;
+
+    // P1-4: Re-verify credential validity (unrevoked + unexpired) before every write & heartbeat
+    const verifyCredentialActive = (): boolean => {
+      if (actor.kind === 'local-admin') return true;
+      if (actor.kind === 'passkey') {
+        if (!clientSessionId) return false;
+        return this.webauthn.isSessionActiveById(clientSessionId);
+      }
+      if (actor.kind === 'agent-token') {
+        if (!clientTokenId) return false;
+        const row = this.db.getAgentTokenById(clientTokenId);
+        if (!row || row.revoked_at !== null) return false;
+        if (row.parent_token_id !== null && this.db.hasRevokedAncestorAgentToken(row.id)) {
+          return false;
+        }
+        if (row.expires_at !== null && Date.parse(row.expires_at) <= this.webauthn.nowMs()) {
+          return false;
+        }
+        return true;
+      }
+      return false;
+    };
+
+    let clientEntry!: {
+      res: http.ServerResponse;
+      kind: Actor['kind'];
+      sessionId: string | null;
+      tokenId: string | null;
+      cleanup: (closingServer?: boolean) => void;
+      verifyCredentialActive: () => boolean;
+    };
 
     const writeAuditEvent = (entry: AuditLogRecord) => {
       if (closed || res.writableEnded || res.destroyed) return;
+      if (!verifyCredentialActive()) {
+        clientEntry.cleanup(false);
+        return;
+      }
       if (entry.id <= lastSentId) return;
       lastSentId = entry.id;
       res.write(`id: ${entry.id}\nevent: audit\ndata: ${JSON.stringify(entry)}\n\n`);
@@ -2195,12 +2683,20 @@ export class HubServer {
 
     const heartbeat = setInterval(() => {
       if (closed || res.writableEnded || res.destroyed) return;
+      if (!verifyCredentialActive()) {
+        clientEntry.cleanup(false);
+        return;
+      }
       res.write(': keepalive\n\n');
     }, SSE_HEARTBEAT_INTERVAL_MS);
     heartbeat.unref();
 
-    const clientEntry = {
+    clientEntry = {
       res,
+      kind: actor.kind,
+      sessionId: clientSessionId,
+      tokenId: clientTokenId,
+      verifyCredentialActive,
       cleanup: (closingServer = false) => {
         if (closed) return;
         closed = true;

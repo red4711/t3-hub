@@ -57,6 +57,10 @@ import {
 } from '../ops/types.ts';
 import { MeshRoutes } from '../routes/mesh.ts';
 import { OnboardRoutes } from '../routes/onboard.ts';
+import {
+  reconcileDeviceFanoutForEnv,
+  validateOnboardDefaultPolicy,
+} from '../routes/onboard-scope.ts';
 import { WorkerRoutes, type WorkerUrlResolverFn } from '../routes/workers.ts';
 import { T3Client } from '../t3/client.ts';
 import {
@@ -187,6 +191,7 @@ export class HubCore {
       t3Client: this.t3Client,
       reconciler: this.reconciler,
       dnsLookup: this.dnsLookup,
+      nowFn: this.nowFn,
     });
     this.meshRoutes = new MeshRoutes({
       db: this.db,
@@ -422,7 +427,8 @@ export class HubCore {
           sessionKind: actor.sessionKind ?? null,
           elevatedUntil: actor.elevatedUntil ?? null,
           isElevated: actor.kind === 'passkey' ? actor.isElevated === true : null,
-          ownerLogin: this.config.ownerLogin,
+          ownerLogin:
+            actor.kind === 'agent-token' || !authenticated ? null : this.config.ownerLogin,
           hasPasskeys: this.db.listWebAuthnCredentials().length > 0,
           sessionExpiresAt: null,
         };
@@ -879,6 +885,121 @@ export class HubCore {
     });
 
     this.registry.register({
+      descriptor: this.getRequiredDescriptor('mesh.unfreeze'),
+      handler: (actor, input) => this.onboardRoutes.handleUnfreezeMesh(actor, input),
+      dryRunHandler: (_actor, input) => {
+        const current = this.db.getReconcileFrozen();
+        return {
+          dryRun: true,
+          operationId: 'mesh.unfreeze',
+          valid: true,
+          target: 'reconcile_frozen',
+          plan: {
+            summary: 'Clear reconciliation freeze flags',
+            changes: {
+              previous: current,
+              deviceFanout: input['deviceFanout'] === undefined ? false : !input['deviceFanout'],
+              peerLinks: input['peerLinks'] === undefined ? false : !input['peerLinks'],
+            },
+            warnings: [],
+          },
+        };
+      },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('onboard.session.create'),
+      handler: (actor, input) => this.onboardRoutes.handleCreateOnboardSession(actor, input),
+      dryRunHandler: (actor, input) => {
+        const plan = this.onboardRoutes.planCreateOnboardSession(actor, input);
+        return {
+          dryRun: true,
+          operationId: 'onboard.session.create',
+          valid: true,
+          target: plan.existingDevice?.id ?? plan.rawLabel,
+          surface: plan.surface,
+          scopeProfile: plan.scopeProfile,
+          policyPreset: plan.policyPreset,
+          fanoutMode: plan.fanoutMode,
+          mode: plan.mode,
+          ttlSeconds: plan.ttlSeconds,
+          blastRadiusSummary: plan.blastRadiusSummary,
+          decisions: plan.decisions,
+          plan: {
+            summary: `Create Enroll-Once session for ${plan.existingDevice?.label ?? plan.rawLabel} (${plan.blastRadiusSummary.matchedHostCount} matched host(s))`,
+            changes: {
+              surface: plan.surface,
+              scopeProfile: plan.scopeProfile,
+              policyPreset: plan.policyPreset,
+              fanoutMode: plan.fanoutMode,
+              matchedHostCount: plan.blastRadiusSummary.matchedHostCount,
+              highestTrustTier: plan.blastRadiusSummary.highestTrustTier,
+            },
+            warnings: [plan.blastRadiusSummary.warning, plan.blastRadiusSummary.fanoutDisclosure],
+          },
+        };
+      },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('onboard.session.get'),
+      handler: (actor, input) =>
+        this.onboardRoutes.handleGetOnboardSession(String(input['id']), {
+          authMode: 'owner',
+          actor,
+        }),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('onboard.session.revoke'),
+      handler: (actor, input) =>
+        this.onboardRoutes.handleRevokeOnboardSession(actor, String(input['id'])),
+      dryRunHandler: (_actor, input) => {
+        const id = String(input['id']);
+        const existing = this.db.getOnboardSessionById(id);
+        if (!existing) {
+          throw new CoreError('NOT_FOUND', 'session_not_found', 'Enrollment session not found', 404);
+        }
+        return {
+          dryRun: true,
+          operationId: 'onboard.session.revoke',
+          valid: true,
+          target: existing.id,
+          plan: {
+            summary: `Revoke enrollment session ${existing.id} and unredeemed pairing links`,
+            warnings: ['Destructive operation: immediately invalidates enrollment ticket and links'],
+          },
+        };
+      },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('onboard.policy.get'),
+      handler: () => this.onboardRoutes.handleGetOnboardPolicy(),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('onboard.policy.set'),
+      handler: (actor, input) => this.onboardRoutes.handleSetOnboardPolicy(actor, input),
+      dryRunHandler: (_actor, input) => {
+        const candidate =
+          input['policy'] && typeof input['policy'] === 'object' ? input['policy'] : input;
+        const validated = validateOnboardDefaultPolicy(candidate);
+        return {
+          dryRun: true,
+          operationId: 'onboard.policy.set',
+          valid: true,
+          target: 'onboard_default_policy_json',
+          plan: {
+            summary: `Update default Enroll-Once policy (fanoutMode=${validated.fanoutMode})`,
+            changes: validated as unknown as Record<string, unknown>,
+            warnings: [],
+          },
+        };
+      },
+    });
+
+    this.registry.register({
       descriptor: this.getRequiredDescriptor('onboard.mint'),
       handler: (actor, input) => this.onboardRoutes.handleMint(actor, input),
       dryRunHandler: (actor, input) => {
@@ -1048,6 +1169,51 @@ export class HubCore {
           },
         };
       },
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('device.link.list'),
+      handler: (_actor, input) => this.onboardRoutes.handleListDeviceLinks(String(input['id'])),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('device.link.approve'),
+      handler: (actor, input) =>
+        this.onboardRoutes.handleApproveDeviceLink(
+          actor,
+          String(input['id']),
+          String(input['envId']),
+        ),
+      dryRunHandler: (_actor, input) => ({
+        dryRun: true,
+        operationId: 'device.link.approve',
+        valid: true,
+        target: `${String(input['id'])}:${String(input['envId'])}`,
+        plan: {
+          summary: `Approve device link ${String(input['id'])} -> ${String(input['envId'])}`,
+          warnings: [],
+        },
+      }),
+    });
+
+    this.registry.register({
+      descriptor: this.getRequiredDescriptor('device.link.deny'),
+      handler: (actor, input) =>
+        this.onboardRoutes.handleDenyDeviceLink(
+          actor,
+          String(input['id']),
+          String(input['envId']),
+        ),
+      dryRunHandler: (_actor, input) => ({
+        dryRun: true,
+        operationId: 'device.link.deny',
+        valid: true,
+        target: `${String(input['id'])}:${String(input['envId'])}`,
+        plan: {
+          summary: `Deny device link ${String(input['id'])} -> ${String(input['envId'])}`,
+          warnings: [],
+        },
+      }),
     });
 
     this.registry.register({
@@ -1890,6 +2056,42 @@ export class HubCore {
       nextEgressZones = [...new Set(body['egressZones'])];
     }
 
+    // P1-3: Require fresh passkey step-up for human sessions mutating any security-boundary
+    // environment policy field (trustTier, status, meshEnabled, or egressZones).
+    if (
+      actor.kind === 'passkey' &&
+      actor.authenticated !== false &&
+      actor.isElevated === false &&
+      body['dryRun'] !== true
+    ) {
+      let existingZones: string[] = [];
+      try {
+        const parsed = JSON.parse(existing.egress_zones_json || '[]') as unknown;
+        if (Array.isArray(parsed)) {
+          existingZones = parsed.filter((z): z is string => typeof z === 'string');
+        }
+      } catch {
+        existingZones = [];
+      }
+      const zonesChanged =
+        nextEgressZones !== undefined &&
+        (nextEgressZones.length !== existingZones.length ||
+          nextEgressZones.some((z) => !existingZones.includes(z)));
+      const trustBoundaryChanged =
+        (nextTrustTier !== undefined && nextTrustTier !== existing.trust_tier) ||
+        (nextStatus !== undefined && nextStatus !== existing.status) ||
+        (nextMeshEnabled !== undefined && nextMeshEnabled !== (existing.mesh_enabled === 1)) ||
+        zonesChanged;
+      if (trustBoundaryChanged) {
+        throw new CoreError(
+          'FORBIDDEN',
+          'step_up_required',
+          'Updating environment trustTier, status, meshEnabled, or egressZones requires fresh passkey verification (step-up)',
+          403,
+        );
+      }
+    }
+
     const warnings: string[] = [];
 
     // P1-8: Version allowlist safety gate — unknown T3 version cannot be promoted to active
@@ -1971,6 +2173,33 @@ export class HubCore {
         egressZones: nextEgressZones,
       },
     });
+
+    // Phase 1A continuous device fan-out seam: when a quarantined lane1_pending host transitions
+    // to active, insert device_env_links rows for eligible non-revoked continuous devices.
+    // Agent-token activations force PENDING_APPROVAL so rogue hosts cannot auto-fan-out!
+    if (
+      existing.status === 'quarantined' &&
+      existing.quarantine_reason === 'lane1_pending' &&
+      updated.status === 'active'
+    ) {
+      const fanout = reconcileDeviceFanoutForEnv(this.db, updated, actor.kind);
+      if (fanout.createdOrUpdated > 0) {
+        this.audit.record({
+          actor: actor.id,
+          action: 'device.fanout.reconciled',
+          target: updated.id,
+          outcome: 'ok',
+          detail: {
+            envLabel: updated.label,
+            activatedByActorKind: actor.kind,
+            createdOrUpdated: fanout.createdOrUpdated,
+            pendingSyncCount: fanout.pendingSyncCount,
+            pendingApprovalCount: fanout.pendingApprovalCount,
+            offlineWaitCount: fanout.offlineWaitCount,
+          },
+        });
+      }
+    }
 
     const isOwner = actor.kind !== 'agent-token';
     return this.db.toEnvironmentDto(updated, { includeHumanUrls: isOwner, isOwner });

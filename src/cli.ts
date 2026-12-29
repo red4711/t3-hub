@@ -11,6 +11,7 @@ import {
   clearCliSessionToken,
   readPairingCodeFileChecked,
   readPassphraseFileChecked,
+  readStoredCliSessionToken,
   reserveSecretFileExclusive,
   saveCliSessionToken,
 } from './client.ts';
@@ -69,8 +70,8 @@ Commands:
   schema [--op <id>] [--format json|mcp] [--remote]
   env list|get|enroll|update|delete|renew|reconcile|lost-host|endpoint-add|endpoint-remove
   env route list|add|approve|remove|probe|promote
-  mesh status|get|reconcile|policy-set|policy-delete|edge set [--for <dur>|--expires-at <iso>]|approve-upgrade|lockdown|lost-host
-  onboard create|mint|list|revoke|revoke-batch
+  mesh status|get|reconcile|policy-set|policy-delete|edge set [--for <dur>|--expires-at <iso>]|approve-upgrade|lockdown|lost-host|unfreeze
+  onboard session create|get|revoke | policy get|set | create|mint|list|revoke|revoke-batch
   device list|coverage|blast-radius [<device>]|revoke|panic-revoke|delete
   session list|protect|unprotect|protected list|revoke|lockdown
   worker list|token-list|token-create|token-revoke (or worker token list|mint|revoke)
@@ -240,6 +241,11 @@ export async function runCli(argv: string[]): Promise<number> {
       'device-name': { type: 'string' },
       surface: { type: 'string' },
       profile: { type: 'string' },
+      fanout: { type: 'string' },
+      mode: { type: 'string' },
+      'policy-file': { type: 'string' },
+      'policy-stdin': { type: 'boolean' },
+      'require-approval-for-core': { type: 'boolean' },
       env: { type: 'string', multiple: true },
       'links-stdin': { type: 'boolean' },
       'links-file': { type: 'string' },
@@ -795,6 +801,18 @@ export async function runCli(argv: string[]): Promise<number> {
       });
 
       if (poll.status === 'approved' && poll.token && poll.sessionId) {
+        // P2-6: Capture any existing CLI session token for the same hub URL BEFORE overwriting
+        // so we can best-effort revoke it server-side and avoid leaving orphan CLI sessions.
+        let previousToken: string | undefined;
+        try {
+          previousToken = readStoredCliSessionToken(
+            client.transport.baseUrl,
+            process.env,
+            v['allow-insecure-perms'] === true,
+          );
+        } catch {
+          previousToken = undefined;
+        }
         const saved = saveCliSessionToken(poll.token, {
           url: client.transport.baseUrl,
           sessionId: poll.sessionId,
@@ -803,6 +821,32 @@ export async function runCli(argv: string[]): Promise<number> {
           elevatedUntil: poll.elevatedUntil ?? null,
           loggedInAt: new Date().toISOString(),
         });
+        let previousSessionRevoked = false;
+        if (
+          previousToken &&
+          previousToken.startsWith('t3s_') &&
+          previousToken !== poll.token
+        ) {
+          try {
+            const oldClient = new HubApiClient(
+              {
+                kind: 'http',
+                baseUrl: client.transport.baseUrl,
+                bearerToken: previousToken,
+              },
+              client.timeoutMs,
+            );
+            const revRes = await oldClient.request<{ ok?: boolean; revoked?: boolean }>({
+              method: 'POST',
+              path: '/hub/api/v1/auth/logout',
+              body: {},
+            });
+            previousSessionRevoked = revRes.revoked === true || revRes.ok === true;
+          } catch {
+            // Best-effort: prior session may already be expired or revoked
+            previousSessionRevoked = false;
+          }
+        }
         const summary = {
           authenticated: true,
           url: client.transport.baseUrl,
@@ -810,6 +854,7 @@ export async function runCli(argv: string[]): Promise<number> {
           idleExpiresAt: poll.idleExpiresAt ?? null,
           absoluteExpiresAt: poll.absoluteExpiresAt ?? null,
           elevatedUntil: poll.elevatedUntil ?? null,
+          previousSessionRevoked,
           tokenPath: saved.tokenPath,
         };
         outputResult(summary, {
@@ -1612,11 +1657,135 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
 
+    if (sub === 'unfreeze') {
+      const res = await client.request<Record<string, unknown>>({
+        method: 'POST',
+        path: '/hub/api/v1/mesh/unfreeze',
+        body: {
+          ...(dryRun ? { dryRun: true } : {}),
+        },
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
     throw new HubClientError('unknown_subcommand', `Unknown mesh subcommand "${sub}"`, 2);
   }
 
   // ---- Onboard commands ----
   if (cmd === 'onboard') {
+    if (sub === 'session') {
+      const sessSub = pos[2];
+      if (sessSub === 'create') {
+        const label = asString(v['label']) ?? asString(v['device-name']);
+        const deviceId = asString(v['device-id']);
+        if (!label && !deviceId) {
+          throw new HubClientError(
+            'missing_argument',
+            'Usage: t3-hub onboard session create (--label <name> | --device-id <id>) [--surface mobile|desktop|browser] [--profile operate|read-only|full] [--preset all-enrolled|core-only|manual] [--fanout continuous|snapshot|manual] [--mode jit|bundle] [--ttl-seconds <60..900>] [--env <id>...] [--dry-run]',
+            2,
+          );
+        }
+        const envIds = asStringList(v['env']);
+        const ttlSec = asInt(v['ttl-seconds'] ?? v['ttl'], 'ttl-seconds');
+        const res = await client.request<Record<string, unknown>>({
+          method: 'POST',
+          path: '/hub/api/v1/onboard/sessions',
+          body: {
+            ...(label ? { label } : {}),
+            ...(deviceId ? { deviceId } : {}),
+            ...(asString(v['surface']) ? { surface: asString(v['surface']) } : {}),
+            ...(asString(v['profile']) ? { scopeProfile: asString(v['profile']) } : {}),
+            ...(asString(v['preset']) ? { policyPreset: asString(v['preset']) } : {}),
+            ...(asString(v['fanout']) ? { fanoutMode: asString(v['fanout']) } : {}),
+            ...(asString(v['mode']) ? { mode: asString(v['mode']) } : {}),
+            ...(ttlSec !== undefined ? { ttlSeconds: ttlSec } : {}),
+            ...(envIds.length > 0 ? { environmentIds: envIds } : {}),
+            ...(dryRun ? { dryRun: true } : {}),
+          },
+        });
+        outputResult(res, outOpts);
+        return 0;
+      }
+
+      if (sessSub === 'get') {
+        const sid = pos[3];
+        if (!sid) {
+          throw new HubClientError('missing_argument', 'Usage: t3-hub onboard session get <sessionId>', 2);
+        }
+        const res = await client.request<Record<string, unknown>>({
+          method: 'GET',
+          path: `/hub/api/v1/onboard/sessions/${encodeURIComponent(sid)}`,
+        });
+        outputResult(res, outOpts);
+        return 0;
+      }
+
+      if (sessSub === 'revoke') {
+        const sid = pos[3];
+        if (!sid) {
+          throw new HubClientError('missing_argument', 'Usage: t3-hub onboard session revoke <sessionId>', 2);
+        }
+        const res = await client.request<Record<string, unknown>>({
+          method: 'POST',
+          path: `/hub/api/v1/onboard/sessions/${encodeURIComponent(sid)}/revoke`,
+          body: { ...(dryRun ? { dryRun: true } : {}) },
+        });
+        outputResult(res, outOpts);
+        return 0;
+      }
+
+      throw new HubClientError(
+        'unknown_subcommand',
+        `Unknown onboard session subcommand "${sessSub ?? ''}" (expected create|get|revoke)`,
+        2,
+      );
+    }
+
+    if (sub === 'policy') {
+      const polSub = pos[2] ?? 'get';
+      if (polSub === 'get') {
+        const res = await client.request<Record<string, unknown>>({
+          method: 'GET',
+          path: '/hub/api/v1/onboard/policy',
+        });
+        outputResult(res, outOpts);
+        return 0;
+      }
+      if (polSub === 'set') {
+        let policyBody: Record<string, unknown> = {};
+        if (v['policy-stdin'] === true) {
+          policyBody = JSON.parse(await readStdinAll()) as Record<string, unknown>;
+        } else if (asString(v['policy-file'])) {
+          policyBody = JSON.parse(
+            fs.readFileSync(asString(v['policy-file'])!, 'utf8'),
+          ) as Record<string, unknown>;
+        } else {
+          const current = await client.request<{ policy: Record<string, unknown> }>({
+            method: 'GET',
+            path: '/hub/api/v1/onboard/policy',
+          });
+          policyBody = { ...(current.policy ?? {}) };
+          if (asString(v['fanout'])) policyBody['fanoutMode'] = asString(v['fanout']);
+          if (v['require-approval-for-core'] === true) {
+            policyBody['requireApprovalForCore'] = true;
+          }
+        }
+        const res = await client.request<Record<string, unknown>>({
+          method: 'PUT',
+          path: '/hub/api/v1/onboard/policy',
+          body: { ...policyBody, ...(dryRun ? { dryRun: true } : {}) },
+        });
+        outputResult(res, outOpts);
+        return 0;
+      }
+      throw new HubClientError(
+        'unknown_subcommand',
+        `Unknown onboard policy subcommand "${polSub}" (expected get|set)`,
+        2,
+      );
+    }
+
     if (sub === 'list') {
       const res = await client.request<Record<string, unknown>>({
         method: 'GET',
@@ -1694,7 +1863,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const devices = Array.isArray(res['devices']) ? (res['devices'] as Array<Record<string, unknown>>) : [];
       const payload =
         sub === 'coverage'
-          ? { devices, coverage: res['coverage'] ?? [] }
+          ? { devices, coverage: res['coverageMatrix'] ?? res['coverage'] ?? [] }
           : res;
       outputResult(payload, {
         ...outOpts,

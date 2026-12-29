@@ -73,6 +73,9 @@
     meshGraphFocusControls: null,
     devices: null,
     blastRadius: null,
+    activeEnrollSession: null,
+    activeEnrollSessionPollTimer: null,
+    activeEnrollSessionTickTimer: null,
     workers: null,
     recipes: [],
     pools: [],
@@ -1479,11 +1482,15 @@
   }
 
   async function performStepUpVerification() {
+    const wasAuditLive = state.auditLive;
     const verified = await runWebAuthnAssertion(
       '/hub/api/v1/auth/webauthn/step-up/options',
       '/hub/api/v1/auth/webauthn/step-up/verify',
     );
     await refreshAuthStatus();
+    if (verified && verified.verified && wasAuditLive) {
+      startAuditLive();
+    }
     return Boolean(verified && verified.verified);
   }
 
@@ -1606,6 +1613,7 @@
       },
     };
 
+    const wasAuditLive = state.auditLive;
     const verified = await api('/hub/api/v1/auth/webauthn/register/verify', {
       method: 'POST',
       body: { challengeId: start.challengeId, response, label },
@@ -1614,6 +1622,9 @@
       state.auth.csrfToken = verified.csrfToken;
     }
     await refreshAuthStatus();
+    if (verified && verified.verified && wasAuditLive) {
+      startAuditLive();
+    }
   }
 
   function openBootstrapModal() {
@@ -5332,6 +5343,8 @@
     // Populate scalable host picker for onboard form (preserving selection across filter/refresh)
     syncOnboardHostSelection(data.hosts || []);
     renderOnboardHostPicker();
+    renderOnboardBlastRadiusBanner();
+    renderDevicesFreezeAndApprovals(data);
 
     // Populate protected env select
     const protSel = $('protected-env-id');
@@ -5397,6 +5410,11 @@
               el('div', { class: 'blast-badges' }, [
                 el('span', { class: 'badge badge-muted', text: row.surface }),
                 el('span', { class: 'badge badge-info', text: row.defaultProfile }),
+                regRec.revoked_at
+                  ? el('span', { class: 'badge badge-danger', text: 'revoked' })
+                  : regRec.fanout_mode
+                    ? el('span', { class: 'badge badge-muted', text: regRec.fanout_mode })
+                    : null,
               ]),
             ]),
             el(
@@ -5429,12 +5447,12 @@
                       onclick: () => openDeviceBlastRadiusDrawer(blastEntry),
                     })
                   : null,
-                row.missingEnvIds.length > 0
+                row.missingEnvIds.length > 0 && !regRec.revoked_at
                   ? el('button', {
                       type: 'button',
                       class: 'btn btn-primary btn-sm',
-                      text: `Pair Missing (${row.missingEnvIds.length})`,
-                      onclick: () => pairMissingHosts(row),
+                      text: `Sync Missing (${row.missingEnvIds.length})`,
+                      onclick: () => void syncMissingHostsEnrollOnce(row, regRec),
                     })
                   : null,
                 hasSessions
@@ -5817,22 +5835,480 @@
     );
   }
 
-  async function pairMissingHosts(row) {
+  function stopEnrollSessionPolling() {
+    if (state.activeEnrollSessionPollTimer) {
+      clearInterval(state.activeEnrollSessionPollTimer);
+      state.activeEnrollSessionPollTimer = null;
+    }
+    if (state.activeEnrollSessionTickTimer) {
+      clearInterval(state.activeEnrollSessionTickTimer);
+      state.activeEnrollSessionTickTimer = null;
+    }
+  }
+
+  function renderDevicesFreezeAndApprovals(data) {
+    const freezeEl = $('devices-freeze-banner');
+    const frozen = (data && data.reconcileFrozen) || null;
+    if (freezeEl) {
+      if (frozen && (frozen.deviceFanout || frozen.peerLinks)) {
+        freezeEl.classList.remove('hidden');
+        const scopes = [];
+        if (frozen.deviceFanout) scopes.push('device fan-out');
+        if (frozen.peerLinks) scopes.push('peer links');
+        freezeEl.replaceChildren(
+          el('div', { class: 'card-header-row' }, [
+            el('div', {}, [
+              el('strong', {
+                class: 'freeze-title',
+                text: `Incident Containment Active: ${scopes.join(' & ')} frozen`,
+              }),
+              el('p', {
+                class: 'hint',
+                text: `New Enroll-Once sessions and automatic fan-out are blocked since ${frozen.frozenAt || 'lockdown'} (${frozen.frozenBy || 'owner'}).`,
+              }),
+            ]),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-primary btn-sm',
+              id: 'btn-unfreeze-fanout',
+              text: 'Unfreeze Fan-Out',
+              onclick: async () => {
+                try {
+                  await api('/hub/api/v1/mesh/unfreeze', { method: 'POST', body: {} });
+                  showToast('Reconciliation freeze cleared.');
+                  await loadDevices();
+                } catch (err) {
+                  showToast(err.message, true);
+                }
+              },
+            }),
+          ]),
+        );
+      } else {
+        freezeEl.classList.add('hidden');
+        freezeEl.replaceChildren();
+      }
+    }
+
+    const appEl = $('devices-pending-approvals-banner');
+    if (appEl) {
+      const links = Array.isArray(data && data.deviceEnvLinks) ? data.deviceEnvLinks : [];
+      const pending = links.filter((l) => l.state === 'PENDING_APPROVAL');
+      if (pending.length === 0) {
+        appEl.classList.add('hidden');
+        appEl.replaceChildren();
+        return;
+      }
+      const devById = new Map(((data && data.devices) || []).map((d) => [d.id, d]));
+      const hostById = new Map(((data && data.hosts) || []).map((h) => [h.id, h]));
+      appEl.classList.remove('hidden');
+      appEl.replaceChildren(
+        el('div', { class: 'card-header-row' }, [
+          el('div', {}, [
+            el('strong', {
+              text: `${pending.length} Pending Device-Host Approval${pending.length === 1 ? '' : 's'}`,
+            }),
+            el('p', {
+              class: 'hint',
+              text: 'Approve or deny queued device links before they can pair from an Enroll-Once session.',
+            }),
+          ]),
+        ]),
+        el(
+          'div',
+          { class: 'pending-approval-list' },
+          pending.map((link) => {
+            const dev = devById.get(link.device_id);
+            const host = hostById.get(link.env_id);
+            return el('div', { class: 'pending-approval-row' }, [
+              el('div', { class: 'pending-approval-info' }, [
+                el('strong', { text: (dev && dev.label) || link.device_id }),
+                el('span', { class: 'hint', text: ' → ' }),
+                el('strong', { text: (host && host.label) || link.env_id }),
+                el('span', { class: 'badge badge-warn', text: link.desired_profile }),
+              ]),
+              el('div', { class: 'actions' }, [
+                el('button', {
+                  type: 'button',
+                  class: 'btn btn-primary btn-sm',
+                  text: 'Approve',
+                  onclick: async () => {
+                    try {
+                      await api(
+                        `/hub/api/v1/devices/${encodeURIComponent(link.device_id)}/links/${encodeURIComponent(link.env_id)}/approve`,
+                        { method: 'POST', body: {} },
+                      );
+                      showToast('Approved device host link.');
+                      await loadDevices();
+                    } catch (err) {
+                      showToast(err.message, true);
+                    }
+                  },
+                }),
+                el('button', {
+                  type: 'button',
+                  class: 'btn btn-danger btn-sm',
+                  text: 'Deny',
+                  onclick: async () => {
+                    try {
+                      await api(
+                        `/hub/api/v1/devices/${encodeURIComponent(link.device_id)}/links/${encodeURIComponent(link.env_id)}/deny`,
+                        { method: 'POST', body: {} },
+                      );
+                      showToast('Denied device host link.');
+                      await loadDevices();
+                    } catch (err) {
+                      showToast(err.message, true);
+                    }
+                  },
+                }),
+              ]),
+            ]);
+          }),
+        ),
+      );
+    }
+  }
+
+  function computePreviewMatchedHosts() {
+    const hosts = (state.devices && state.devices.hosts) || [];
+    const presetEl = $('onboard-policy-preset');
+    const preset = (presetEl && presetEl.value) || 'all-enrolled';
+    const eligible = hosts.filter(isOnboardHostEligible);
+    if (preset === 'manual') {
+      return eligible.filter((h) => state.onboardSelectedIds.has(h.id));
+    }
+    if (preset === 'core-only') {
+      return eligible.filter((h) => h.trustTier === 'core');
+    }
+    // all-enrolled default: core + workstation
+    return eligible.filter((h) => h.trustTier === 'core' || h.trustTier === 'workstation');
+  }
+
+  function renderOnboardBlastRadiusBanner() {
+    const banner = $('onboard-blast-radius-banner');
+    if (!banner) return;
+    const profileEl = $('onboard-profile');
+    const fanoutEl = $('onboard-fanout-mode');
+    const presetEl = $('onboard-policy-preset');
+    const profile = (profileEl && profileEl.value) || 'operate';
+    const fanout = (fanoutEl && fanoutEl.value) || 'continuous';
+    const preset = (presetEl && presetEl.value) || 'all-enrolled';
+    const matched = computePreviewMatchedHosts();
+
+    const tierRank = { core: 4, workstation: 3, worker: 2, sandbox: 1 };
+    let highestTier = null;
+    for (const h of matched) {
+      if (!highestTier || (tierRank[h.trustTier] || 0) > (tierRank[highestTier] || 0)) {
+        highestTier = h.trustTier;
+      }
+    }
+
+    const shellMsg =
+      profile === 'full'
+        ? 'FULL profile grants host-admin and shell-equivalent access on all matched hosts.'
+        : profile === 'operate'
+          ? 'OPERATE profile is shell-equivalent on full-access hosts.'
+          : 'READ-ONLY profile restricts access to inspection/read scopes.';
+
+    const fanoutMsg =
+      fanout === 'continuous'
+        ? 'Continuous fan-out: future active matching hosts will auto-queue for this device.'
+        : fanout === 'snapshot'
+          ? 'One-time snapshot: future hosts will not auto-link.'
+          : 'Manual mode: only selected hosts are targeted.';
+
+    banner.className =
+      profile === 'full'
+        ? 'onboard-blast-banner onboard-blast-danger'
+        : profile === 'operate'
+          ? 'onboard-blast-banner onboard-blast-warn'
+          : 'onboard-blast-banner onboard-blast-info';
+
+    banner.replaceChildren(
+      el('div', { class: 'onboard-blast-head' }, [
+        el('strong', { text: `Pre-Create Blast Radius · ${matched.length} host${matched.length === 1 ? '' : 's'}` }),
+        el('div', { class: 'blast-badges' }, [
+          highestTier
+            ? el('span', { class: blastTierBadgeClass(highestTier), text: `Highest: ${highestTier.toUpperCase()}` })
+            : el('span', { class: 'badge badge-muted', text: 'No matched hosts' }),
+          el('span', { class: 'badge badge-muted', text: preset }),
+          el('span', { class: 'badge badge-info', text: fanout }),
+        ]),
+      ]),
+      el('p', { class: 'onboard-blast-warning', text: shellMsg }),
+      el('p', { class: 'hint', text: fanoutMsg }),
+      matched.length > 0
+        ? el('div', { class: 'onboard-blast-hosts' }, matched.map((h) => el('span', { class: 'badge badge-muted', text: h.label })))
+        : null,
+    );
+  }
+
+  function renderEnrollOnceSessionCard(sessionRes) {
+    stopEnrollSessionPolling();
+    state.activeEnrollSession = sessionRes;
+    const box = $('onboard-result');
+    box.classList.remove('hidden');
+
+    const formatMmSs = (sec) => {
+      const clamped = Math.max(0, Math.floor(sec));
+      const m = Math.floor(clamped / 60);
+      const s = clamped % 60;
+      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    };
+
+    const countdownSpan = el('span', { class: 'badge badge-warn mono', id: 'enroll-modal-countdown', text: '--:--' });
+    const progressText = el('span', { class: 'mono', id: 'enroll-modal-progress-text', text: '' });
+    const hostListWrap = el('div', { class: 'enroll-modal-host-list', id: 'enroll-modal-hosts' });
+    const desktopLinksWrap = el('div', { class: 'enroll-desktop-links hidden', id: 'enroll-desktop-links' });
+
+    const renderSessionHosts = (hosts, allPaired) => {
+      const list = Array.isArray(hosts) ? hosts : [];
+      const linked = list.filter((h) => h.linkState === 'LINKED').length;
+      progressText.textContent = allPaired
+        ? `All ${list.length} host(s) paired ✓`
+        : `${linked} / ${list.length} paired`;
+      hostListWrap.replaceChildren(
+        ...list.map((h) => {
+          const stClass =
+            h.linkState === 'LINKED'
+              ? 'badge badge-ok'
+              : h.linkState === 'PENDING_APPROVAL'
+                ? 'badge badge-warn'
+                : h.linkState === 'OFFLINE_WAIT' || !h.online
+                  ? 'badge badge-muted'
+                  : 'badge badge-info';
+          const stLabel =
+            h.linkState === 'LINKED'
+              ? 'Paired ✓'
+              : h.linkState === 'PENDING_APPROVAL'
+                ? 'Pending Approval'
+                : h.linkState === 'OFFLINE_WAIT' || !h.online
+                  ? 'Offline'
+                  : 'Ready';
+          return el('div', { class: 'enroll-modal-host-row' }, [
+            el('div', { class: 'enroll-modal-host-name' }, [
+              el('strong', { text: h.label }),
+              el('span', { class: blastTierBadgeClass(h.trustTier), text: h.trustTier }),
+            ]),
+            el('span', { class: stClass, text: stLabel }),
+          ]);
+        }),
+      );
+    };
+
+    renderSessionHosts(sessionRes.hosts || [], false);
+
+    const updateTimer = () => {
+      const expMs = Date.parse(sessionRes.expiresAt);
+      const rem = Number.isNaN(expMs) ? 0 : Math.max(0, Math.floor((expMs - Date.now()) / 1000));
+      countdownSpan.textContent = rem > 0 ? `Expires in ${formatMmSs(rem)}` : 'Expired';
+    };
+    updateTimer();
+
+    const copyLinkBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-secondary btn-sm',
+      text: 'Copy Enroll Link',
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(sessionRes.enrollUrl);
+          showToast('Copied one-time Enroll-Once link.');
+        } catch {
+          showToast('Clipboard copy failed.', true);
+        }
+      },
+    });
+
+    const openLaunchpadLink = el('a', {
+      class: 'btn btn-ghost btn-sm',
+      href: sessionRes.enrollUrl,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      text: 'Open Launchpad',
+    });
+
+    const desktopLaunchBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-primary btn-sm',
+      id: 'btn-enroll-desktop-launch-all',
+      text: 'Desktop Launch-All',
+      onclick: async () => {
+        try {
+          // Extract one-time ticket from local sessionRes.enrollUrl fragment solely to call /claim
+          const parsed = new URL(sessionRes.enrollUrl);
+          const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
+          const ticket = hashParams.get('t') || '';
+          const claimRes = await fetch(
+            `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionRes.sessionId)}/claim`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-T3-Hub-Enroll-Ticket': ticket,
+              },
+              credentials: 'omit',
+              referrerPolicy: 'no-referrer',
+              body: JSON.stringify({}),
+            },
+          );
+          const claimJson = await claimRes.json();
+          if (!claimRes.ok) {
+            throw new Error(claimJson.message || claimJson.error || `HTTP ${claimRes.status}`);
+          }
+          const minted = Array.isArray(claimJson.minted) ? claimJson.minted : [];
+          if (minted.length === 0) {
+            showToast('No additional online hosts require pairing.');
+            return;
+          }
+          desktopLinksWrap.classList.remove('hidden');
+          desktopLinksWrap.replaceChildren(
+            el('div', { class: 'hint', text: `Sequential Desktop Deep-Links (${minted.length} host(s) minted):` }),
+            ...minted.map((m) => {
+              const best = (m.routes && m.routes[0]) || null;
+              return el('div', { class: 'enroll-desktop-link-row' }, [
+                el('strong', { text: m.label }),
+                best
+                  ? el('a', {
+                      class: 'btn btn-primary btn-sm',
+                      href: best.deepLink,
+                      text: 'Open in T3 Desktop',
+                    })
+                  : null,
+                best
+                  ? el('a', {
+                      class: 'btn btn-secondary btn-sm',
+                      href: best.pairUrl,
+                      target: '_blank',
+                      rel: 'noopener noreferrer',
+                      text: 'Browser /pair',
+                    })
+                  : null,
+              ]);
+            }),
+          );
+          // Trigger sequential deep-link launch for first host, staggered for remaining hosts
+          minted.forEach((m, idx) => {
+            const best = m.routes && m.routes[0];
+            if (!best || !best.deepLink) return;
+            setTimeout(() => {
+              const a = document.createElement('a');
+              a.href = best.deepLink;
+              a.rel = 'noopener noreferrer';
+              a.click();
+            }, idx * 900);
+          });
+          showToast(`Launched sequential pairing for ${minted.length} host(s).`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      },
+    });
+
+    const revokeBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-danger btn-sm',
+      id: 'btn-enroll-revoke-session',
+      text: 'Revoke Session',
+      onclick: async () => {
+        try {
+          await api(
+            `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionRes.sessionId)}/revoke`,
+            { method: 'POST', body: {} },
+          );
+          stopEnrollSessionPolling();
+          state.activeEnrollSession = null;
+          box.classList.add('hidden');
+          showToast('Revoked Enroll-Once session and unredeemed links.');
+          await loadDevices();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      },
+    });
+
+    const summary = sessionRes.blastRadiusSummary;
+
+    box.replaceChildren(
+      el('div', { class: 'enroll-session-modal', id: 'enroll-session-modal' }, [
+        el('div', { class: 'panel-header' }, [
+          el('div', {}, [
+            el('h3', { text: `Enroll-Once QR · ${sessionRes.device.label}` }),
+            el('div', { class: 'blast-badges' }, [
+              el('span', { class: 'badge badge-muted', text: sessionRes.surface }),
+              el('span', { class: 'badge badge-info', text: sessionRes.scopeProfile }),
+              countdownSpan,
+              progressText,
+            ]),
+          ]),
+          el('div', { class: 'actions' }, [desktopLaunchBtn, revokeBtn]),
+        ]),
+        summary
+          ? el('div', { class: 'onboard-blast-banner onboard-blast-warn' }, [
+              el('strong', { text: summary.warning }),
+              el('p', { class: 'hint', text: summary.fanoutDisclosure }),
+            ])
+          : null,
+        el('div', { class: 'enroll-session-grid' }, [
+          el('div', { class: 'enroll-qr-col' }, [
+            el('img', {
+              class: 'qr-img enroll-single-qr',
+              src: sessionRes.qrDataUrl,
+              alt: `Single Enroll-Once QR code for ${sessionRes.device.label}`,
+            }),
+            el('div', { class: 'actions' }, [copyLinkBtn, openLaunchpadLink]),
+          ]),
+          el('div', { class: 'enroll-hosts-col' }, [
+            el('h4', { text: 'Live Pairing Progress' }),
+            hostListWrap,
+            desktopLinksWrap,
+          ]),
+        ]),
+      ]),
+    );
+
+    state.activeEnrollSessionTickTimer = setInterval(updateTimer, 1000);
+    state.activeEnrollSessionPollTimer = setInterval(async () => {
+      try {
+        const poll = await api(
+          `/hub/api/v1/onboard/sessions/${encodeURIComponent(sessionRes.sessionId)}`,
+        );
+        renderSessionHosts(poll.hosts || [], Boolean(poll.allPaired));
+        if (poll.allPaired || poll.revokedAt) {
+          stopEnrollSessionPolling();
+          if (poll.allPaired) {
+            showToast(`All hosts paired for ${sessionRes.device.label}.`);
+            await loadDevices();
+          }
+        }
+      } catch {
+        // transient poll error
+      }
+    }, 3000);
+  }
+
+  async function syncMissingHostsEnrollOnce(row, regRec) {
     try {
-      const res = await api('/hub/api/v1/onboard/mint', {
+      const res = await api('/hub/api/v1/onboard/sessions', {
         method: 'POST',
         body: {
           deviceId: row.deviceId,
-          deviceClass: row.surface,
+          surface: row.surface,
           scopeProfile: row.defaultProfile,
+          policyPreset: 'manual',
+          fanoutMode: (regRec && regRec.fanout_mode) || 'manual',
           environmentIds: row.missingEnvIds,
         },
       });
-      renderMintedLinks(res);
-      showToast(`Minted ${res.links.length} pairing link(s) for missing hosts.`);
+      renderEnrollOnceSessionCard(res);
+      showToast(`Created Enroll-Once sync session for ${row.missingEnvIds.length} missing host(s).`);
     } catch (err) {
       showToast(err.message, true);
     }
+  }
+
+  async function pairMissingHosts(row) {
+    return syncMissingHostsEnrollOnce(row, null);
   }
 
   async function panicRevokeDevice(deviceId, label, cachedBlastEntry) {
@@ -5938,6 +6414,7 @@
     if (mintBtn) {
       mintBtn.disabled = selectedCount === 0;
     }
+    renderOnboardBlastRadiusBanner();
   }
 
   function renderOnboardHostPicker() {
@@ -7575,8 +8052,56 @@
     $('btn-toggle-onboard').addEventListener('click', () => {
       $('form-onboard').classList.toggle('hidden');
       renderOnboardHostPicker();
+      renderOnboardBlastRadiusBanner();
     });
     $('btn-cancel-onboard').addEventListener('click', () => $('form-onboard').classList.add('hidden'));
+    $('onboard-surface').addEventListener('change', () => renderOnboardBlastRadiusBanner());
+    $('onboard-profile').addEventListener('change', () => renderOnboardBlastRadiusBanner());
+    $('onboard-policy-preset').addEventListener('change', () => {
+      const preset = $('onboard-policy-preset').value;
+      if (preset === 'manual') {
+        $('onboard-fanout-mode').value = 'manual';
+      }
+      renderOnboardBlastRadiusBanner();
+    });
+    $('onboard-fanout-mode').addEventListener('change', () => renderOnboardBlastRadiusBanner());
+    $('btn-onboard-enroll-session').addEventListener('click', async () => {
+      const deviceName = $('onboard-device-name').value.trim();
+      if (!deviceName) {
+        showToast('Enter a device name first.', true);
+        $('onboard-device-name').focus();
+        return;
+      }
+      const policyPreset = $('onboard-policy-preset').value;
+      const fanoutMode = $('onboard-fanout-mode').value;
+      const body = {
+        label: deviceName,
+        surface: $('onboard-surface').value,
+        scopeProfile: $('onboard-profile').value,
+        policyPreset,
+        fanoutMode,
+      };
+      if (policyPreset === 'manual') {
+        const selectedIds = [...state.onboardSelectedIds];
+        if (selectedIds.length === 0) {
+          showToast('Select at least one eligible online host for manual selection.', true);
+          return;
+        }
+        body.environmentIds = selectedIds;
+      }
+      try {
+        const res = await api('/hub/api/v1/onboard/sessions', {
+          method: 'POST',
+          body,
+        });
+        $('form-onboard').classList.add('hidden');
+        renderEnrollOnceSessionCard(res);
+        showToast(`Created single Enroll-Once QR for ${res.device.label}.`);
+        await loadDevices();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
     $('btn-onboard-preset-online').addEventListener('click', () => applyOnboardHostPreset('online'));
     $('btn-onboard-preset-core').addEventListener('click', () => applyOnboardHostPreset('core'));
     $('btn-onboard-preset-workstations').addEventListener('click', () => applyOnboardHostPreset('workstations'));

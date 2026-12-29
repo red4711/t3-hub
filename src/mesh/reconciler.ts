@@ -1769,6 +1769,7 @@ export class MeshReconciler {
     }
 
     const filterEnvIds = opts.allEnvs ? null : opts.envIds;
+    const peerLinksFrozen = this.db.getReconcileFrozen().peerLinks;
     // R-3: Cache verified peer endpoints per target across all sources in this cycle
     const verifiedEndpointsByTarget = new Map<string, EnvironmentEndpointRecord[]>();
 
@@ -1791,7 +1792,9 @@ export class MeshReconciler {
         if (edgePolicy) {
           edgePolicies.set(policyKey, edgePolicy);
         }
-        const desired = resolveDesiredAccess(source, target, tierMatrix, edgePolicy);
+        const desired = peerLinksFrozen
+          ? 'none'
+          : resolveDesiredAccess(source, target, tierMatrix, edgePolicy);
         const existingState = this.db.getMeshEdgeState(source.id, target.id);
         const observedLink = observedLinksBySource.get(source.id)?.get(target.environment_id) ?? null;
         const observedAccess: PeerAccessLevel | null =
@@ -2457,7 +2460,7 @@ export class MeshReconciler {
             this.db.markIssuedSessionRevoked(env.id, sid);
           }
         } else if (typeof payload['deviceId'] === 'string' && payload['deviceId']) {
-          const deviceId = payload['deviceId'];
+          const deviceId = payload['deviceId'].trim().toLowerCase();
           const trackedIds = new Set<string>(
             this.db
               .listIssuedSessions({ envId: env.id, deviceId })
@@ -2476,8 +2479,9 @@ export class MeshReconciler {
             }
           }
 
-          // Try live snapshot to catch any newly observed sessions for deviceId;
-          // if WS fails on observe_only host, still complete HTTP revocations for trackedIds!
+          // Always query live snapshot to catch unscraped sessions matching deviceId label suffix
+          // (even when trackedSessionIds is empty!). If WS fails on observe_only host, still complete
+          // HTTP revocations for any trackedIds we already have.
           try {
             const snapshot = await this.t3Client.getAuthAccessSnapshot(controlUrl, auth);
             for (const s of snapshot.clientSessions) {
@@ -2491,10 +2495,14 @@ export class MeshReconciler {
                 continue;
               }
               const clientLabel = getClientLabel(s);
+              const trimmedLabel = clientLabel.trim();
+              const dashMatch = /-([0-9a-f]{4})$/i.exec(trimmedLabel);
+              const dotMatch = /·\s*([0-9a-f]{4})$/i.exec(trimmedLabel);
+              const extractedSuffix = (dashMatch?.[1] ?? dotMatch?.[1] ?? '').toLowerCase();
               if (
                 trackedIds.has(sid) ||
-                clientLabel.endsWith(`-${deviceId}`) ||
-                clientLabel.includes(`· ${deviceId}`)
+                extractedSuffix === deviceId ||
+                trimmedLabel.toLowerCase() === deviceId
               ) {
                 toRevoke.add(sid);
               }

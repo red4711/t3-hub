@@ -15,7 +15,7 @@ import {
   type Actor,
   type AgentScope,
 } from '../ops/types.ts';
-import type { WhoIsResult } from './whois.ts';
+import { canonicalizePeerIp, type WhoIsResult } from './whois.ts';
 
 const AGENT_TOKEN_FORMAT_RE = /^t3h_([0-9a-f]{16})\.([A-Za-z0-9_-]{43})$/;
 const TOKEN_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,79}$/;
@@ -139,27 +139,37 @@ export class AgentTokenService {
     return { allowed: true, retryAfterSeconds: 0 };
   }
 
-  private isAuthFailRateLimited(peerIp: string): { limited: boolean; retryAfterSeconds: number } {
-    const now = this.nowFn();
-    const globalLimit = Math.max(this.authFailLimitPerMin * 3, this.authFailLimitPerMin + 10);
-    const globalCheck = this.db.checkAuthRateLimit('agent:fail:global', now, 60_000, globalLimit);
-    if (globalCheck.limited) {
-      return globalCheck;
-    }
-    const existing = this.authFailBuckets.get(peerIp);
-    if (!existing || now - existing.windowStartMs >= 60_000) {
-      return { limited: false, retryAfterSeconds: 0 };
-    }
-    if (existing.count >= this.authFailLimitPerMin) {
-      const remainingMs = Math.max(1000, 60_000 - (now - existing.windowStartMs));
-      return { limited: true, retryAfterSeconds: Math.ceil(remainingMs / 1000) };
-    }
-    return { limited: false, retryAfterSeconds: 0 };
+  private canonicalIpKey(peerIp: string): string {
+    return canonicalizePeerIp(peerIp) ?? peerIp.trim().toLowerCase();
   }
 
-  private recordAuthFailure(peerIp: string): void {
-    this.consumeRateBucket(this.authFailBuckets, peerIp, this.authFailLimitPerMin + 1000);
-    this.db.recordAuthRateLimitHit('agent:fail:global', this.nowFn(), 60_000);
+  /**
+   * P1-1 + P2-3: Per-IP failure rate limit ONLY (never a global failure bucket that
+   * lets an attacker on one IP lock out valid t3h_ agent tokens on other IPs).
+   * Called ONLY after cryptographic token verification fails, so valid t3h_ tokens
+   * are NEVER blocked by failure-bucket exhaustion.
+   */
+  private handleFailedAuthAttempt(
+    peerIp: string,
+    failure: AgentTokenAuthFailure,
+  ): { ok: false; failure: AgentTokenAuthFailure } {
+    const ipKey = this.canonicalIpKey(peerIp);
+    const now = this.nowFn();
+    const existing = this.authFailBuckets.get(ipKey);
+    if (existing && now - existing.windowStartMs < 60_000 && existing.count >= this.authFailLimitPerMin) {
+      const remainingMs = Math.max(1000, 60_000 - (now - existing.windowStartMs));
+      return {
+        ok: false,
+        failure: {
+          statusCode: 429,
+          code: 'rate_limited',
+          message: 'Too many failed agent authentication attempts',
+          retryAfterSeconds: Math.ceil(remainingMs / 1000),
+        },
+      };
+    }
+    this.consumeRateBucket(this.authFailBuckets, ipKey, this.authFailLimitPerMin + 1000);
+    return { ok: false, failure };
   }
 
   /**
@@ -644,49 +654,30 @@ export class AgentTokenService {
     whois: WhoIsResult,
     isMutating: boolean,
   ): { ok: true; value: VerifiedAgentTokenResult } | { ok: false; failure: AgentTokenAuthFailure } {
-    const failLimit = this.isAuthFailRateLimited(whois.peerIp);
-    if (failLimit.limited) {
-      return {
-        ok: false,
-        failure: {
-          statusCode: 429,
-          code: 'rate_limited',
-          message: 'Too many failed agent authentication attempts',
-          retryAfterSeconds: failLimit.retryAfterSeconds,
-        },
-      };
-    }
-
+    // P1-1: Verify cryptographic token format & HKDF-HMAC FIRST so valid t3h_ tokens
+    // are NEVER locked out by failure-bucket exhaustion from other IPs or invalid attempts.
     const match = AGENT_TOKEN_FORMAT_RE.exec(rawToken.trim());
     if (!match?.[1] || !match[2]) {
-      this.recordAuthFailure(whois.peerIp);
       // Constant-time dummy work
       const dummy = crypto.createHmac('sha256', this.tokenAuthKey).update('invalid').digest();
       timingSafeEqualBuffers(dummy, DUMMY_HASH);
-      return {
-        ok: false,
-        failure: {
-          statusCode: 401,
-          code: 'invalid_agent_token',
-          message: 'Invalid agent token format',
-        },
-      };
+      return this.handleFailedAuthAttempt(whois.peerIp, {
+        statusCode: 401,
+        code: 'invalid_agent_token',
+        message: 'Invalid agent token format',
+      });
     }
 
     const [, tokenId, secret] = match;
     const row = this.db.getAgentTokenById(tokenId);
     if (!row) {
-      this.recordAuthFailure(whois.peerIp);
       const dummy = crypto.createHmac('sha256', this.tokenAuthKey).update(`missing:${tokenId}`).digest();
       timingSafeEqualBuffers(dummy, DUMMY_HASH);
-      return {
-        ok: false,
-        failure: {
-          statusCode: 401,
-          code: 'invalid_agent_token',
-          message: 'Invalid agent token',
-        },
-      };
+      return this.handleFailedAuthAttempt(whois.peerIp, {
+        statusCode: 401,
+        code: 'invalid_agent_token',
+        message: 'Invalid agent token',
+      });
     }
 
     const expectedHashHex = this.computeSecretHash(row.salt, row.id, secret);
@@ -695,53 +686,37 @@ export class AgentTokenService {
       Buffer.from(row.secret_hash, 'hex'),
     );
     if (!hashValid) {
-      this.recordAuthFailure(whois.peerIp);
-      return {
-        ok: false,
-        failure: {
-          statusCode: 401,
-          code: 'invalid_agent_token',
-          message: 'Invalid agent token',
-        },
-      };
+      return this.handleFailedAuthAttempt(whois.peerIp, {
+        statusCode: 401,
+        code: 'invalid_agent_token',
+        message: 'Invalid agent token',
+      });
     }
 
     if (row.revoked_at !== null) {
-      this.recordAuthFailure(whois.peerIp);
-      return {
-        ok: false,
-        failure: {
-          statusCode: 401,
-          code: 'token_revoked',
-          message: 'Agent token has been revoked',
-        },
-      };
+      return this.handleFailedAuthAttempt(whois.peerIp, {
+        statusCode: 401,
+        code: 'token_revoked',
+        message: 'Agent token has been revoked',
+      });
     }
 
     // H-34: Defense in depth — verify no ancestor token in parent_token_id chain is revoked
     if (row.parent_token_id !== null && this.db.hasRevokedAncestorAgentToken(row.id)) {
-      this.recordAuthFailure(whois.peerIp);
-      return {
-        ok: false,
-        failure: {
-          statusCode: 401,
-          code: 'token_revoked',
-          message: 'Agent token ancestor has been revoked',
-        },
-      };
+      return this.handleFailedAuthAttempt(whois.peerIp, {
+        statusCode: 401,
+        code: 'token_revoked',
+        message: 'Agent token ancestor has been revoked',
+      });
     }
 
     const nowMs = this.nowFn();
     if (row.expires_at !== null && Date.parse(row.expires_at) <= nowMs) {
-      this.recordAuthFailure(whois.peerIp);
-      return {
-        ok: false,
-        failure: {
-          statusCode: 401,
-          code: 'token_expired',
-          message: 'Agent token has expired',
-        },
-      };
+      return this.handleFailedAuthAttempt(whois.peerIp, {
+        statusCode: 401,
+        code: 'token_expired',
+        message: 'Agent token has expired',
+      });
     }
 
     const dto = this.db.toAgentTokenDto(row, nowMs);
@@ -764,15 +739,11 @@ export class AgentTokenService {
     }
 
     if (!bindingMatched) {
-      this.recordAuthFailure(whois.peerIp);
-      return {
-        ok: false,
-        failure: {
-          statusCode: 403,
-          code: 'token_binding_mismatch',
-          message: `Caller Tailscale identity does not satisfy token ${row.binding_type} binding`,
-        },
-      };
+      return this.handleFailedAuthAttempt(whois.peerIp, {
+        statusCode: 403,
+        code: 'token_binding_mismatch',
+        message: `Caller Tailscale identity does not satisfy token ${row.binding_type} binding`,
+      });
     }
 
     // H-23: Hard worker-tag write invariant across ALL binding types (stable_id, tag, owner_login):
@@ -781,15 +752,11 @@ export class AgentTokenService {
       scopes.some((s) => s !== 'read') &&
       whois.nodeTags.some((tag) => this.isWorkerTag(tag, nowMs))
     ) {
-      this.recordAuthFailure(whois.peerIp);
-      return {
-        ok: false,
-        failure: {
-          statusCode: 403,
-          code: 'worker_tag_scope_denied',
-          message: 'Nodes carrying a worker tag may only use read-only agent tokens',
-        },
-      };
+      return this.handleFailedAuthAttempt(whois.peerIp, {
+        statusCode: 403,
+        code: 'worker_tag_scope_denied',
+        message: 'Nodes carrying a worker tag may only use read-only agent tokens',
+      });
     }
 
     // Per-token request rate limit

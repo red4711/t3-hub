@@ -418,8 +418,11 @@
             </div>
           </div>
 
+          <div id="devices-freeze-banner" class="card enroll-freeze-banner hidden"></div>
+          <div id="devices-pending-approvals-banner" class="card enroll-approvals-banner hidden"></div>
+
           <form id="form-onboard" class="card form-card hidden">
-            <h3>Pair New Human Device (2-Min Auto-Revoke)</h3>
+            <h3>Enroll / Pair Human Device (Enroll-Once Single QR)</h3>
             <div class="form-grid">
               <label>
                 <span>Device Name</span>
@@ -428,8 +431,8 @@
               <label>
                 <span>Device Surface</span>
                 <select name="deviceClass" id="onboard-surface">
-                  <option value="desktop">Desktop (t3code://pair)</option>
-                  <option value="mobile">Mobile (QR / Copy / Nitro)</option>
+                  <option value="mobile">Mobile (Single QR · JIT Launchpad)</option>
+                  <option value="desktop">Desktop (Single QR · Launch-All Deep Links)</option>
                   <option value="browser">Browser (/pair#token)</option>
                 </select>
               </label>
@@ -441,7 +444,24 @@
                   <option value="read-only">read-only (strictly restricted)</option>
                 </select>
               </label>
+              <label>
+                <span>Host Scope Preset</span>
+                <select name="policyPreset" id="onboard-policy-preset">
+                  <option value="all-enrolled">All Enrolled Core &amp; Workstations</option>
+                  <option value="core-only">Core Hosts Only</option>
+                  <option value="manual">Manual Host Selection</option>
+                </select>
+              </label>
+              <label>
+                <span>Future Hosts Rule</span>
+                <select name="fanoutMode" id="onboard-fanout-mode">
+                  <option value="continuous">Auto-link future matching hosts (continuous)</option>
+                  <option value="snapshot">One-time snapshot (current hosts only)</option>
+                  <option value="manual">Manual only</option>
+                </select>
+              </label>
             </div>
+            <div id="onboard-blast-radius-banner" class="onboard-blast-banner" aria-live="polite"></div>
             <div class="onboard-picker" id="onboard-host-picker">
               <div class="onboard-picker-toolbar" id="onboard-picker-toolbar">
                 <div class="onboard-preset-group" role="group" aria-label="Host selection presets">
@@ -462,7 +482,8 @@
               <div id="onboard-host-checklist" class="onboard-host-list" role="group" aria-label="Target hosts"></div>
             </div>
             <div class="form-actions onboard-form-actions">
-              <button type="submit" id="btn-onboard-mint" class="btn btn-primary">Mint 2-Min Pairing Codes</button>
+              <button type="button" id="btn-onboard-enroll-session" class="btn btn-primary">Generate Single Enroll-Once QR</button>
+              <button type="submit" id="btn-onboard-mint" class="btn btn-secondary">Mint 2-Min Pairing Codes</button>
               <span id="onboard-selection-summary" class="badge badge-info">Selected: 0 / 0 eligible</span>
               <button type="button" id="btn-cancel-onboard" class="btn btn-ghost">Cancel</button>
             </div>

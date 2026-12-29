@@ -2434,6 +2434,166 @@ input::placeholder {
   align-items: center;
 }
 
+.enroll-freeze-banner {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.freeze-title {
+  color: var(--danger-text);
+}
+
+.enroll-approvals-banner {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.pending-approval-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.pending-approval-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.pending-approval-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.onboard-blast-banner {
+  margin: 12px 0;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.onboard-blast-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.onboard-blast-info {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+}
+
+.onboard-blast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.onboard-blast-warning {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.onboard-blast-hosts {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.enroll-session-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.enroll-session-grid {
+  display: grid;
+  grid-template-columns: 260px 1fr;
+  gap: 16px;
+  align-items: start;
+}
+
+.enroll-qr-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.enroll-single-qr {
+  width: 224px;
+  height: 224px;
+  border-radius: var(--radius-sm);
+  background: #ffffff;
+  padding: 8px;
+}
+
+.enroll-hosts-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.enroll-modal-host-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.enroll-modal-host-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.enroll-modal-host-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.enroll-desktop-links {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.enroll-desktop-link-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .pool-intent-badge {
   font-family: var(--mono);
   white-space: nowrap;
