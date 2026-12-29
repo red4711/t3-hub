@@ -2764,10 +2764,15 @@ export class HubDatabase {
       if (!row || row.consumed_at !== null) {
         return { ok: false, reason: 'not_found' };
       }
-      // Single-use: unconditionally consume on first attempt
-      this.db
-        .prepare('UPDATE webauthn_challenges SET consumed_at = ? WHERE id = ?')
+      // Single-use atomic consumption: require changes === 1 to eliminate replay races
+      const upd = this.db
+        .prepare(
+          'UPDATE webauthn_challenges SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL',
+        )
         .run(params.nowIso, params.id);
+      if (Number(upd.changes) !== 1) {
+        return { ok: false, reason: 'not_found' };
+      }
 
       if (Date.parse(row.expires_at) < Date.parse(params.nowIso)) {
         return { ok: false, reason: 'expired' };
@@ -2884,8 +2889,11 @@ export class HubDatabase {
     rawToken: string;
     nowIso: string;
   }): boolean {
-    const aad = `t3-hub:v1:cli_login_requests:${params.id}:token`;
-    const enc = encryptEnvelope(this.masterKey, Buffer.from(params.rawToken, 'utf8'), aad);
+    const enc = encryptEnvelope(this.masterKey, Buffer.from(params.rawToken, 'utf8'), {
+      table: 'cli_login_requests',
+      id: params.id,
+      field: 'issued_token_enc',
+    });
     const res = this.db
       .prepare(`
         UPDATE cli_login_requests
@@ -2941,8 +2949,11 @@ export class HubDatabase {
       if (!row || !row.issued_token_enc || !row.issued_session_id) {
         return null;
       }
-      const aad = `t3-hub:v1:cli_login_requests:${row.id}:token`;
-      const rawToken = decryptEnvelopeUtf8(this.masterKey, new Uint8Array(row.issued_token_enc), aad);
+      const rawToken = decryptEnvelopeUtf8(this.masterKey, new Uint8Array(row.issued_token_enc), {
+        table: 'cli_login_requests',
+        id: row.id,
+        field: 'issued_token_enc',
+      });
       this.db
         .prepare(
           "UPDATE cli_login_requests SET status = 'consumed', issued_token_enc = NULL, resolved_at = ? WHERE id = ?",

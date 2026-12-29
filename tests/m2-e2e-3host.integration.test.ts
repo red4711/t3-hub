@@ -475,6 +475,8 @@ describe('E2E (3-host real scratch t3 v0.1.15): A2, A3, A4, A6, P0 #1 Onboarding
       assert.equal(joinWorker1.status, 201, `Worker join failed: ${joinWorker1.text}`);
       assert.equal(joinWorker1.json?.['derivedUrl'], 'https://worker-1.example.ts.net:7443');
       const worker1Id = String((joinWorker1.json?.['environment'] as Record<string, unknown>)['id']);
+      const worker1LeaveToken = String(joinWorker1.json?.['leaveToken'] ?? '');
+      assert.ok(worker1LeaveToken.startsWith('t3wl_'));
       const worker1T3Id = String(
         (joinWorker1.json?.['environment'] as Record<string, unknown>)['environmentId'],
       );
@@ -886,11 +888,20 @@ describe('E2E (3-host real scratch t3 v0.1.15): A2, A3, A4, A6, P0 #1 Onboarding
       });
       assert.equal(badLeave.status, 403);
 
-      // Matching worker1 StableID -> 200, unlinks core -> worker1, removes worker1
+      // Matching worker1 StableID WITHOUT leaveToken -> 403
+      const noTokenLeave = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/workers/${worker1Id}/leave`,
+        headers: { 'x-forwarded-for': worker1Ip },
+      });
+      assert.equal(noTokenLeave.status, 403);
+
+      // Matching worker1 StableID + cryptographic leaveToken -> 200, unlinks core -> worker1, removes worker1
       const goodLeave = await unixRequest(sock, {
         method: 'POST',
         path: `/hub/api/v1/workers/${worker1Id}/leave`,
         headers: { 'x-forwarded-for': worker1Ip },
+        body: { leaveToken: worker1LeaveToken },
       });
       assert.equal(goodLeave.status, 200, goodLeave.text);
       assert.equal(goodLeave.json?.['left'], true);

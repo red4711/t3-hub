@@ -291,8 +291,8 @@ export class HubCore {
     return this.workerRoutes.handleWorkerJoin(peerIp, body);
   }
 
-  public handleWorkerLeave(peerIp: string, workerId: string) {
-    return this.workerRoutes.handleWorkerLeave(peerIp, workerId);
+  public handleWorkerLeave(peerIp: string, workerId: string, leaveToken?: string | null) {
+    return this.workerRoutes.handleWorkerLeave(peerIp, workerId, leaveToken);
   }
 
   public resolveEnvironment(idOrLabel: string): EnvironmentRecord | null {

@@ -178,6 +178,7 @@ T3_PID=""
 SCRUBBER_PID=""
 LOG_FIFO=""
 HUB_ENV_ID=""
+HUB_LEAVE_TOKEN=""
 SHUTTING_DOWN=0
 
 cleanup_on_exit() {
@@ -216,17 +217,22 @@ handle_shutdown() {
     if [ -z "$HUB_ENV_ID" ] && [ -f "$ENROLLED_MARKER" ]; then
       HUB_ENV_ID="$(tr -d '[:space:]' < "$ENROLLED_MARKER")"
     fi
+    if [ -z "$HUB_LEAVE_TOKEN" ] && [ -f "${ENROLLED_MARKER}.leave" ]; then
+      HUB_LEAVE_TOKEN="$(tr -d '[:space:]' < "${ENROLLED_MARKER}.leave")"
+    fi
     if [ -n "$HUB_ENV_ID" ]; then
       build_hub_curl_args
       local leave_url="${T3_HUB_URL}/hub/api/v1/workers/${HUB_ENV_ID}/leave"
+      local leave_payload
+      leave_payload="$(printf '%s' "$HUB_LEAVE_TOKEN" | jq -Rsc '{"leaveToken": .}')"
       local leave_status
-      leave_status="$(curl "${HUB_CURL_ARGS[@]}" --max-time 5 -X POST -o /dev/null -w '%{http_code}' "$leave_url" 2>/dev/null || printf '000')"
+      leave_status="$(printf '%s' "$leave_payload" | curl "${HUB_CURL_ARGS[@]}" --max-time 5 -X POST --data-binary @- -o /dev/null -w '%{http_code}' "$leave_url" 2>/dev/null || printf '000')"
       if [ "$leave_status" = "200" ] || [ "$leave_status" = "204" ]; then
         log_info "Notified t3-hub of ephemeral leave (env=${HUB_ENV_ID}, status=${leave_status})"
       else
         log_warn "t3-hub leave returned HTTP ${leave_status} for env=${HUB_ENV_ID}"
       fi
-      rm -f "$ENROLLED_MARKER" || true
+      rm -f "$ENROLLED_MARKER" "${ENROLLED_MARKER}.leave" || true
     fi
   fi
 
@@ -385,6 +391,7 @@ if [ -n "$T3_HUB_URL" ] && [ -n "$JOIN_TOKEN" ] && [ ! -f "$ENROLLED_MARKER" ]; 
     join_http="$(printf '%s' "$JOIN_PAYLOAD" | curl "${HUB_CURL_ARGS[@]}" --max-time 60 -X POST --data-binary @- -o "$RESP_FILE" -w '%{http_code}' "$JOIN_URL" 2>/dev/null || printf '000')"
     if [ "$join_http" = "200" ] || [ "$join_http" = "201" ]; then
       HUB_ENV_ID="$(jq -r '.environment.id // .hubEnvId // .id // empty' "$RESP_FILE")"
+      HUB_LEAVE_TOKEN="$(jq -r '.leaveToken // empty' "$RESP_FILE")"
       if [ -n "$HUB_ENV_ID" ]; then
         joined=1
         break
@@ -418,9 +425,16 @@ if [ -n "$T3_HUB_URL" ] && [ -n "$JOIN_TOKEN" ] && [ ! -f "$ENROLLED_MARKER" ]; 
 
   printf '%s\n' "$HUB_ENV_ID" > "$ENROLLED_MARKER"
   chmod 0600 "$ENROLLED_MARKER"
+  if [ -n "$HUB_LEAVE_TOKEN" ]; then
+    printf '%s\n' "$HUB_LEAVE_TOKEN" > "${ENROLLED_MARKER}.leave"
+    chmod 0600 "${ENROLLED_MARKER}.leave"
+  fi
   log_info "Enrolled with t3-hub (env=${HUB_ENV_ID}, lifecycle=${T3_WORKER_LIFECYCLE})"
 elif [ -f "$ENROLLED_MARKER" ]; then
   HUB_ENV_ID="$(tr -d '[:space:]' < "$ENROLLED_MARKER")"
+  if [ -f "${ENROLLED_MARKER}.leave" ]; then
+    HUB_LEAVE_TOKEN="$(tr -d '[:space:]' < "${ENROLLED_MARKER}.leave")"
+  fi
   revoke_specific_pairing_ids "${INITIAL_PAIRING_IDS[@]}"
   log_info "Reusing existing t3-hub enrollment (env=${HUB_ENV_ID})"
 else

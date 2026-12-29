@@ -331,6 +331,15 @@ describe('ui & worker-token security: strict CSP UI at /hub and WhoIs worker joi
         headers: { 'x-forwarded-for': untaggedIp },
       });
       assert.equal(badLeave.status, 403);
+
+      // Battle-test: matching WhoIs StableID WITHOUT cryptographic leaveToken MUST ALSO fail 403!
+      const noTokLeave = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/workers/${String(env['id'])}/leave`,
+        headers: { 'x-forwarded-for': workerIp },
+      });
+      assert.equal(noTokLeave.status, 403);
+      assert.ok(String(joinRes.json?.['leaveToken'] ?? '').startsWith('t3wl_'));
     } finally {
       await server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

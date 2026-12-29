@@ -252,6 +252,7 @@ describe('session-hardening: passkey door gate, durable sessions, step-up, CSRF,
       assert.equal(statusRes.json?.['authenticated'], false);
       assert.deepEqual(statusRes.json?.['scopes'], []);
       assert.equal(statusRes.json?.['actor'], null);
+      assert.equal(statusRes.json?.['ownerLogin'], null);
       assert.equal(statusRes.json?.['nodeName'], null);
       assert.equal(statusRes.json?.['csrfToken'], null);
       assert.equal(statusRes.json?.['hasPasskeys'], false);
@@ -657,7 +658,7 @@ describe('session-hardening: passkey door gate, durable sessions, step-up, CSRF,
       assert.equal(absExpired.json?.['reason'], 'absolute_expired');
 
       // Verify audit log recorded key auth lifecycle actions
-      const auditActions = new Set(server.db.listAuditLog(200).map((r) => r.action));
+      const auditActions = new Set(server.db.listAuditLog({ limit: 200 }).map((r) => r.action));
       for (const expectedAction of [
         'auth.webauthn.register',
         'auth.webauthn.login',
@@ -1095,6 +1096,212 @@ describe('session-hardening: passkey door gate, durable sessions, step-up, CSRF,
       await srv.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
       fs.rmSync(rlDir, { recursive: true, force: true });
+    }
+  });
+
+  it('public-exposure battle-test: defeats spoofed XFF, WS upgrade, method fuzzing, path traversal, cookie/header smuggling, cross-kind token confusion, replay race, and rotating-IP brute force', async () => {
+    const tmpDir = makeTempDir('t3-hub-battletest-');
+    const config = makeTestConfig(tmpDir, {
+      adminSocketPath: path.join(tmpDir, 'admin.sock'),
+      authRateLimitPerMin: 2,
+      authFailLimitPerMin: 2,
+    });
+    const ownerIp = '100.64.50.10';
+    // Simulate worst-case public-exposure attacker who can spoof ANY X-Forwarded-For IP
+    // (including the owner's Tailscale IP and rotating arbitrary IPs)
+    const whois = {
+      async lookup(peerIp: string) {
+        if (peerIp === ownerIp) {
+          return {
+            peerIp,
+            nodeStableId: 'owner-bt-node',
+            nodeName: 'owner.example.ts.net',
+            nodeTags: [],
+            userLogin: config.ownerLogin,
+            capMap: { [config.adminCapability!]: [{}] },
+          };
+        }
+        return null;
+      },
+    };
+    const server = new HubServer({ config, whois });
+    const passkey = new VirtualPasskey();
+
+    try {
+      const sock = await server.listenUnix(config.socketPath);
+      const adminSock = await server.listenAdminUnix(config.adminSocketPath!);
+      assert.ok(adminSock);
+
+      // 1. Public unauthenticated caller with NO XFF or public IP XFF -> 403 on everything except /health
+      const noXff = await unixRequest(sock, { path: '/hub/api/v1/overview' });
+      assert.equal(noXff.status, 403);
+      const publicXff = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: { 'x-forwarded-for': '203.0.113.55' },
+      });
+      assert.equal(publicXff.status, 403);
+
+      // 2. HTTP method fuzzing (OPTIONS, HEAD, TRACE) -> 405 Method Not Allowed, zero CORS headers
+      for (const m of ['OPTIONS', 'HEAD', 'TRACE']) {
+        const res = await unixRequest(sock, {
+          method: m,
+          path: '/hub/api/v1/overview',
+          headers: { 'x-forwarded-for': ownerIp, origin: 'https://evil.example' },
+        });
+        assert.equal(res.status, 405, `Expected 405 on ${m}`);
+        assert.equal(res.headers['access-control-allow-origin'], undefined);
+      }
+
+      // 3. Path traversal & double-slash bypass attempts -> blocked (401/404, never 200)
+      for (const badPath of [
+        '/hub/api/v1/health/../overview',
+        '/hub/api/v1//overview',
+        '/hub/api/v1/overview/',
+        '/hub/api/v1/health/../../etc/passwd',
+      ]) {
+        const res = await unixRequest(sock, {
+          path: badPath,
+          headers: { 'x-forwarded-for': ownerIp },
+        });
+        assert.notEqual(res.status, 200, `Path ${badPath} must never return 200 pre-auth`);
+      }
+
+      // 4. Duplicate __Host-t3hub_session cookie smuggling -> 400
+      const dupCookie = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: {
+          'x-forwarded-for': ownerIp,
+          cookie: `${SESSION_COOKIE_NAME}=aaaaaaaaaaaaaaaaaaaa; ${SESSION_COOKIE_NAME}=bbbbbbbbbbbbbbbbbbbb`,
+        },
+      });
+      assert.equal(dupCookie.status, 400);
+      assert.equal(dupCookie.json?.['error'], 'duplicate_session_cookie');
+
+      // 5. WebSocket Upgrade smuggling -> 403 Forbidden and socket closed immediately
+      const wsStatusLine = await new Promise<string>((resolve, reject) => {
+        const netMod = import('node:net');
+        void netMod.then(({ default: net }) => {
+          const client = net.createConnection(sock);
+          let buf = '';
+          client.on('connect', () => {
+            client.write(
+              'GET /hub/api/v1/overview HTTP/1.1\r\n' +
+                'Host: t3-hub.example.ts.net\r\n' +
+                'Connection: Upgrade\r\n' +
+                'Upgrade: websocket\r\n' +
+                'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+                'Sec-WebSocket-Version: 13\r\n' +
+                `X-Forwarded-For: ${ownerIp}\r\n\r\n`,
+            );
+          });
+          client.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+          });
+          client.on('end', () => resolve(buf.split('\r\n')[0] ?? ''));
+          client.on('error', reject);
+        });
+      });
+      assert.ok(wsStatusLine.includes('403 Forbidden'), `Expected WS upgrade 403, got: ${wsStatusLine}`);
+
+      // 6. admin.sock rejects all proxy forwarding headers
+      for (const hdr of ['x-forwarded-for', 'forwarded', 'x-real-ip']) {
+        const res = await unixRequest(adminSock, {
+          path: '/hub/api/v1/overview',
+          headers: { [hdr]: '203.0.113.10' },
+        });
+        assert.equal(res.status, 403, `admin.sock must reject ${hdr}`);
+      }
+
+      // 7. Register passkey and test cross-kind token confusion + concurrent replay race
+      const reg = await registerPasskeyOverUnix(sock, config, passkey, ownerIp);
+      const rawBrowserToken = reg.cookie.slice(`${SESSION_COOKIE_NAME}=`.length);
+
+      // Putting a browser session token in Authorization: Bearer t3s_<token> MUST fail 401!
+      const browserAsCli = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: {
+          'x-forwarded-for': ownerIp,
+          authorization: `Bearer ${CLI_SESSION_TOKEN_PREFIX}${rawBrowserToken}`,
+        },
+      });
+      assert.equal(browserAsCli.status, 401);
+
+      // Mint a real CLI session directly and try stuffing t3s_ token into browser Cookie -> MUST fail 401!
+      const cliSess = server.webauthn.createCliSession({
+        ownerLogin: config.ownerLogin,
+        credentialId: passkey.credentialId,
+        nodeStableId: 'owner-bt-node',
+        nodeName: 'owner.example.ts.net',
+      });
+      const cliAsCookie = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: {
+          'x-forwarded-for': ownerIp,
+          cookie: `${SESSION_COOKIE_NAME}=${cliSess.rawToken}`,
+        },
+      });
+      assert.equal(cliAsCookie.status, 401);
+
+      // 8. Concurrent WebAuthn replay race: identical valid assertion sent twice concurrently -> ONLY 1 succeeds!
+      const preAuthHeaders = {
+        'x-forwarded-for': ownerIp,
+        origin: config.origin,
+        'sec-fetch-site': 'same-origin',
+        'x-t3-hub-csrf': '1',
+      };
+      const optRes = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/login/options',
+        headers: preAuthHeaders,
+        body: {},
+      });
+      assert.equal(optRes.status, 200);
+      const assertion = passkey.createAuthenticationResponse({
+        challenge: (optRes.json?.['options'] as { challenge: string }).challenge,
+        origin: config.origin,
+        rpId: config.rpId,
+      });
+      const [raceA, raceB] = await Promise.all([
+        unixRequest(sock, {
+          method: 'POST',
+          path: '/hub/api/v1/auth/webauthn/login/verify',
+          headers: preAuthHeaders,
+          body: { challengeId: optRes.json?.['challengeId'], response: assertion },
+        }),
+        unixRequest(sock, {
+          method: 'POST',
+          path: '/hub/api/v1/auth/webauthn/login/verify',
+          headers: preAuthHeaders,
+          body: { challengeId: optRes.json?.['challengeId'], response: assertion },
+        }),
+      ]);
+      const statuses = [raceA.status, raceB.status].sort((a, b) => a - b);
+      assert.deepEqual(statuses, [200, 403], 'Replay race must allow exactly ONE success and reject replay 403');
+
+      // 9. CLI poll uniform 403 (missing requestId vs wrong verifier) + approve requires userCode
+      const nonexistentPoll = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/cli/poll',
+        headers: { 'x-forwarded-for': ownerIp, 'x-t3-hub-cli': '1' },
+        body: { requestId: '00000000-0000-0000-0000-000000000000', verifier: 'abc' },
+      });
+      assert.equal(nonexistentPoll.status, 403);
+      assert.equal(nonexistentPoll.json?.['error'], 'cli_login_denied');
+
+      // 10. Rotating-IP global brute-force ceiling: even across distinct peer IPs, global bucket trips 429!
+      // globalLimit = max(limitPerMin * 3, limitPerMin + 10) = 12 when limitPerMin=2
+      let trippedGlobal = false;
+      for (let i = 0; i < 20; i++) {
+        const res = server.webauthn.consumeRateLimit('worker_join', `198.51.100.${i + 1}`, 2);
+        if (!res.allowed && res.scope === 'global') {
+          trippedGlobal = true;
+          break;
+        }
+      }
+      assert.equal(trippedGlobal, true, 'Global rate-limit bucket must stop rotating-IP brute force');
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

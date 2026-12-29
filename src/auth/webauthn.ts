@@ -114,6 +114,21 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return out;
 }
 
+export function hasDuplicateSessionCookie(cookieHeader: string | string[] | undefined): boolean {
+  if (!cookieHeader) return false;
+  const combined = Array.isArray(cookieHeader) ? cookieHeader.join('; ') : cookieHeader;
+  let count = 0;
+  for (const part of combined.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    if (part.slice(0, eqIdx).trim() === SESSION_COOKIE_NAME) {
+      count += 1;
+      if (count > 1) return true;
+    }
+  }
+  return false;
+}
+
 export function sanitizeUserAgent(raw: string | string[] | undefined): string | null {
   const combined = Array.isArray(raw) ? raw[0] : raw;
   if (!combined) return null;
@@ -287,31 +302,64 @@ export class WebAuthnService {
     return !Number.isNaN(elevatedMs) && elevatedMs > this.nowFn();
   }
 
+  /**
+   * Dual-bucket DB-backed rate limiter (per-peerIp + global ceiling).
+   * The global bucket ensures an attacker rotating spoofed X-Forwarded-For IPs
+   * under accidental public exposure cannot bypass brute-force rate limiting.
+   */
   public consumeRateLimit(
     bucket: string,
     peerIp: string,
     limitPerMin = this.authRateLimitPerMin,
-  ): { allowed: boolean; retryAfterSeconds: number } {
-    const res = this.db.consumeAuthRateLimit(
-      `auth:${bucket}:${peerIp}`,
-      this.nowFn(),
+  ): { allowed: boolean; retryAfterSeconds: number; scope?: 'ip' | 'global' } {
+    const nowMs = this.nowFn();
+    const globalLimit = Math.max(limitPerMin * 3, limitPerMin + 10);
+    const globalRes = this.db.consumeAuthRateLimit(
+      `auth:${bucket}:global`,
+      nowMs,
+      60_000,
+      globalLimit,
+    );
+    if (!globalRes.allowed) {
+      return {
+        allowed: false,
+        retryAfterSeconds: globalRes.retryAfterSeconds,
+        scope: 'global',
+      };
+    }
+    const ipRes = this.db.consumeAuthRateLimit(
+      `auth:${bucket}:ip:${peerIp}`,
+      nowMs,
       60_000,
       limitPerMin,
     );
-    return { allowed: res.allowed, retryAfterSeconds: res.retryAfterSeconds };
+    if (!ipRes.allowed) {
+      return {
+        allowed: false,
+        retryAfterSeconds: ipRes.retryAfterSeconds,
+        scope: 'ip',
+      };
+    }
+    return { allowed: true, retryAfterSeconds: 0 };
   }
 
   public isAuthFailureRateLimited(peerIp: string): { limited: boolean; retryAfterSeconds: number } {
+    const nowMs = this.nowFn();
+    const globalLimit = Math.max(this.authFailLimitPerMin * 3, this.authFailLimitPerMin + 10);
+    const globalCheck = this.db.checkAuthRateLimit('auth:fail:global', nowMs, 60_000, globalLimit);
+    if (globalCheck.limited) return globalCheck;
     return this.db.checkAuthRateLimit(
-      `auth:fail:${peerIp}`,
-      this.nowFn(),
+      `auth:fail:ip:${peerIp}`,
+      nowMs,
       60_000,
       this.authFailLimitPerMin,
     );
   }
 
   public recordAuthFailure(peerIp: string): void {
-    this.db.recordAuthRateLimitHit(`auth:fail:${peerIp}`, this.nowFn(), 60_000);
+    const nowMs = this.nowFn();
+    this.db.recordAuthRateLimitHit(`auth:fail:ip:${peerIp}`, nowMs, 60_000);
+    this.db.recordAuthRateLimitHit('auth:fail:global', nowMs, 60_000);
   }
 
   public extractRawSessionCookie(req: Pick<IncomingMessage, 'headers'>): string | null {
@@ -929,12 +977,13 @@ export class WebAuthnService {
       );
     }
     if (
-      params.userCode !== undefined &&
-      params.userCode.trim().toUpperCase() !== row.user_code.toUpperCase()
+      typeof params.userCode !== 'string' ||
+      params.userCode.trim().length === 0 ||
+      !timingSafeEqualStrings(params.userCode.trim().toUpperCase(), row.user_code.toUpperCase())
     ) {
       throw new RedactedError(
         'cli_user_code_mismatch',
-        'Confirmation code does not match the CLI login request',
+        'Confirmation code is required and must match the CLI login request',
         400,
       );
     }
@@ -1001,21 +1050,17 @@ export class WebAuthnService {
         elevatedUntil: string | null;
       } {
     const row = this.db.getCliLoginRequestById(params.requestId);
-    if (!row || row.owner_login.toLowerCase() !== params.ownerLogin.toLowerCase()) {
-      throw new RedactedError('cli_login_not_found', 'CLI login request not found', 404);
-    }
-
-    // Bind polling to BOTH the PKCE verifier AND the exact Tailscale node that started the ceremony
-    if (!params.nodeStableId || params.nodeStableId !== row.requester_node_stable_id) {
-      throw new RedactedError(
-        'cli_login_binding_mismatch',
-        'CLI login request must be polled from the same Tailscale node that initiated it',
-        403,
-      );
-    }
+    // Uniform 403 error across missing requestId, wrong Tailscale node, and wrong verifier
+    // to prevent requestId existence or binding enumeration oracles under public exposure.
     const candidateHash = sha256Hex(params.verifier);
-    if (!timingSafeEqualStrings(candidateHash, row.verifier_hash)) {
-      throw new RedactedError('invalid_cli_verifier', 'Invalid CLI login verifier', 403);
+    if (
+      !row ||
+      row.owner_login.toLowerCase() !== params.ownerLogin.toLowerCase() ||
+      !params.nodeStableId ||
+      params.nodeStableId !== row.requester_node_stable_id ||
+      !timingSafeEqualStrings(candidateHash, row.verifier_hash)
+    ) {
+      throw new RedactedError('cli_login_denied', 'CLI login verification failed', 403);
     }
 
     const nowMs = this.nowFn();
@@ -1101,7 +1146,11 @@ export class WebAuthnService {
   }): Promise<WebAuthnCredentialRecord> {
     const stored = this.db.getWebAuthnCredentialById(params.response.id);
     if (!stored || stored.owner_login.toLowerCase() !== params.ownerLogin.toLowerCase()) {
-      throw new RedactedError('unknown_credential', 'Unknown WebAuthn credential', 403);
+      throw new RedactedError(
+        'webauthn_auth_failed',
+        'Passkey authentication verification failed',
+        403,
+      );
     }
 
     const verification = await verifyAuthenticationResponse({
@@ -1202,19 +1251,9 @@ export class WebAuthnService {
       expectedSessionId: params.expectedSessionId,
     });
     if (!res.ok) {
-      if (res.reason === 'expired') {
-        throw new RedactedError('challenge_expired', 'WebAuthn challenge expired', 403);
-      }
-      if (res.reason === 'mismatch') {
-        throw new RedactedError(
-          'challenge_mismatch',
-          'WebAuthn challenge does not match request',
-          403,
-        );
-      }
       throw new RedactedError(
-        'invalid_challenge',
-        'Missing, expired, or already used WebAuthn challenge',
+        'webauthn_auth_failed',
+        'WebAuthn verification failed',
         403,
       );
     }

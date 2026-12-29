@@ -14,6 +14,7 @@ import {
   STRICT_SECURITY_HEADERS,
   WebAuthnService,
   buildClearSessionCookie,
+  hasDuplicateSessionCookie,
   sanitizeUserAgent,
   verifyCsrfAndOrigin,
 } from './auth/webauthn.ts';
@@ -49,6 +50,7 @@ const UI_ROUTE_PATHS = new Set<string>([
   '/hub/assets/app.css',
 ]);
 
+const ALLOWED_HTTP_METHODS = new Set<string>(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
 const BEARER_HEADER_RE = /^Bearer\s+(\S+)$/i;
 const SESSION_COOKIE_PRESENT_RE = /(?:^|;\s*)__Host-t3hub_session=/;
 
@@ -210,6 +212,14 @@ export class HubServer {
     this.httpServer.headersTimeout = 10_000;
     this.adminHttpServer.requestTimeout = 15_000;
     this.adminHttpServer.headersTimeout = 10_000;
+
+    // Battle-test hardening: explicitly deny any WebSocket / protocol Upgrade attempts on both listeners
+    const rejectUpgrade = (_req: http.IncomingMessage, socket: net.Socket) => {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      socket.destroy();
+    };
+    this.httpServer.on('upgrade', rejectUpgrade);
+    this.adminHttpServer.on('upgrade', rejectUpgrade);
   }
 
   public startReconciler(): void {
@@ -430,6 +440,26 @@ export class HubServer {
     this.applySecurityHeaders(res);
 
     const method = (req.method ?? 'GET').toUpperCase();
+    if (!ALLOWED_HTTP_METHODS.has(method)) {
+      res.setHeader('Allow', 'GET, POST, PATCH, PUT, DELETE');
+      this.sendJson(res, 405, {
+        error: 'method_not_allowed',
+        coreCode: 'VALIDATION',
+        message: `HTTP method ${method} is not allowed`,
+      });
+      return;
+    }
+
+    // Reject duplicate session cookies to prevent cookie-tossing / fixation smuggling
+    if (hasDuplicateSessionCookie(req.headers['cookie'])) {
+      this.sendJson(res, 400, {
+        error: 'duplicate_session_cookie',
+        coreCode: 'VALIDATION',
+        message: 'Duplicate session cookies are forbidden',
+      });
+      return;
+    }
+
     let parsedUrl: URL;
     try {
       parsedUrl = new URL(req.url ?? '/', 'http://t3-hub.admin.local');
@@ -485,6 +515,26 @@ export class HubServer {
     this.applySecurityHeaders(res);
 
     const method = (req.method ?? 'GET').toUpperCase();
+    if (!ALLOWED_HTTP_METHODS.has(method)) {
+      res.setHeader('Allow', 'GET, POST, PATCH, PUT, DELETE');
+      this.sendJson(res, 405, {
+        error: 'method_not_allowed',
+        coreCode: 'VALIDATION',
+        message: `HTTP method ${method} is not allowed`,
+      });
+      return;
+    }
+
+    // Reject duplicate session cookies to prevent cookie-tossing / fixation smuggling
+    if (hasDuplicateSessionCookie(req.headers['cookie'])) {
+      this.sendJson(res, 400, {
+        error: 'duplicate_session_cookie',
+        coreCode: 'VALIDATION',
+        message: 'Duplicate session cookies are forbidden',
+      });
+      return;
+    }
+
     let parsedUrl: URL;
     try {
       parsedUrl = new URL(req.url ?? '/', 'http://t3-hub.local');
@@ -506,11 +556,17 @@ export class HubServer {
       return;
     }
 
-    // ---- Lane 2 Worker Routes (Tailscale WhoIs-authenticated; NOT Owner/WebAuthn routes) ----
+    // ---- Lane 2 Worker Routes (Tailscale WhoIs + cryptographic join/leave tokens; rate-limited) ----
     if (method === 'POST' && pathname === '/hub/api/v1/workers/join') {
       const peerIp = extractRightmostForwardedIp(req.headers['x-forwarded-for']);
       if (!peerIp) {
         this.sendJson(res, 403, { error: 'forbidden', reason: 'missing_peer_identity' });
+        return;
+      }
+      const rl = this.webauthn.consumeRateLimit('worker_join', peerIp);
+      if (!rl.allowed) {
+        res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+        this.sendJson(res, 429, { error: 'rate_limited', coreCode: 'UPSTREAM_ERROR' });
         return;
       }
       try {
@@ -530,8 +586,22 @@ export class HubServer {
         this.sendJson(res, 403, { error: 'forbidden', reason: 'missing_peer_identity' });
         return;
       }
+      const rl = this.webauthn.consumeRateLimit('worker_leave', peerIp);
+      if (!rl.allowed) {
+        res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+        this.sendJson(res, 429, { error: 'rate_limited', coreCode: 'UPSTREAM_ERROR' });
+        return;
+      }
       try {
-        const result = await this.core.handleWorkerLeave(peerIp, workerLeaveMatch[1]);
+        const body = await this.readJsonBody(req);
+        const hdrToken = req.headers['x-t3-worker-leave-token'];
+        const leaveToken =
+          typeof hdrToken === 'string' && hdrToken.trim()
+            ? hdrToken.trim()
+            : typeof body['leaveToken'] === 'string'
+              ? body['leaveToken'].trim()
+              : undefined;
+        const result = await this.core.handleWorkerLeave(peerIp, workerLeaveMatch[1], leaveToken);
         this.sendJson(res, 200, result);
       } catch (err) {
         this.handleRouteError(res, peerIp, method, pathname, err);
@@ -575,9 +645,17 @@ export class HubServer {
     const isMutating =
       method === 'POST' || method === 'PATCH' || method === 'PUT' || method === 'DELETE';
 
-    // ---- Path 1 Auth: Scoped, Tailscale-WhoIs-Bound `Authorization: Bearer t3h_...` ----
+    // ---- Path 1 Auth: Scoped, Tailscale-WhoIs-Bound `Authorization: Bearer t3h_...` or `t3s_...` ----
     const rawAuthHeader = req.headers['authorization'];
-    const authHeader = Array.isArray(rawAuthHeader) ? rawAuthHeader[0] : rawAuthHeader;
+    if (Array.isArray(rawAuthHeader)) {
+      this.sendJson(res, 400, {
+        error: 'ambiguous_auth_credentials',
+        coreCode: 'VALIDATION',
+        message: 'Duplicate Authorization headers are forbidden',
+      });
+      return;
+    }
+    const authHeader = rawAuthHeader;
     if (authHeader !== undefined && authHeader.trim() !== '') {
       // Security Invariant: reject mixed cookie + Bearer auth with 400
       if (hasSessionCookie(req)) {
@@ -1013,12 +1091,24 @@ export class HubServer {
         if (typeof body['requestId'] !== 'string' || typeof body['verifier'] !== 'string') {
           throw new RedactedError('invalid_payload', 'requestId and verifier are required', 400);
         }
-        const pollRes = this.webauthn.pollCliLogin({
-          requestId: body['requestId'],
-          verifier: body['verifier'],
-          ownerLogin: ownerActor,
-          nodeStableId: whoisRes?.nodeStableId || '',
-        });
+        const failLimited = this.webauthn.isAuthFailureRateLimited(peerIp);
+        if (failLimited.limited) {
+          res.setHeader('Retry-After', String(failLimited.retryAfterSeconds));
+          this.sendJson(res, 429, { error: 'rate_limited', coreCode: 'UPSTREAM_ERROR' });
+          return;
+        }
+        let pollRes: ReturnType<WebAuthnService['pollCliLogin']>;
+        try {
+          pollRes = this.webauthn.pollCliLogin({
+            requestId: body['requestId'],
+            verifier: body['verifier'],
+            ownerLogin: ownerActor,
+            nodeStableId: whoisRes?.nodeStableId || '',
+          });
+        } catch (err) {
+          this.webauthn.recordAuthFailure(peerIp);
+          throw err;
+        }
         if (pollRes.status === 'approved') {
           this.audit.record({
             actor: ownerActor,
@@ -1130,7 +1220,7 @@ export class HubServer {
             tokenId: null,
             tokenLabel: null,
             nodeName: null,
-            ownerLogin: ownerActor,
+            ownerLogin: null,
             hasPasskeys,
             bootstrapRequired: !hasPasskeys,
             passkeyCount: null,

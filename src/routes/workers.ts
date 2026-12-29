@@ -3,7 +3,7 @@ import type { AuditLogger } from '../audit.ts';
 import { validateEnvironmentUrl, type DnsLookupFn } from '../auth/url-guard.ts';
 import { authorizeWorkerWhoIs, type WhoIsProvider } from '../auth/whois.ts';
 import type { HubConfig } from '../config.ts';
-import { randomTokenBase64Url, sha256Hex } from '../crypto.ts';
+import { randomTokenBase64Url, sha256Hex, timingSafeEqualStrings } from '../crypto.ts';
 import {
   toSanitizedEnvironmentDto,
   type EnvironmentLifecycle,
@@ -40,6 +40,10 @@ function normalizeWorkerShortName(cleanNodeName: string): string {
     .slice(0, 60);
   return WORKER_LABEL_RE.test(short) ? short : 't3-worker';
 }
+
+const WORKER_LEAVE_HKDF_SALT = Buffer.from('t3-hub:hkdf-sha256:worker-leave:v1', 'utf8');
+const WORKER_LEAVE_HKDF_INFO = Buffer.from('t3-hub:v1:worker:leave-token-hmac', 'utf8');
+const WORKER_LEAVE_TOKEN_PREFIX = 't3wl_';
 
 export type WorkerUrlResolverFn = (whoisNodeName: string) => string;
 
@@ -430,6 +434,7 @@ export class WorkerRoutes {
           alreadyEnrolled: true,
           environment: this.db.toEnvironmentDto(existingEnv, { isOwner: false }),
           derivedUrl: derivedCanonicalUrl,
+          leaveToken: this.computeWorkerLeaveToken(existingEnv.id, existingEnv.dpop_thumbprint),
           reconcileQueued: true,
         };
       }
@@ -628,44 +633,76 @@ export class WorkerRoutes {
       alreadyEnrolled: false,
       environment: this.db.toEnvironmentDto(refreshed, { isOwner: false }),
       derivedUrl: derivedCanonicalUrl,
+      leaveToken: this.computeWorkerLeaveToken(refreshed.id, refreshed.dpop_thumbprint),
       reconcileQueued: true,
     };
   }
 
+  public computeWorkerLeaveToken(envId: string, dpopThumbprint: string): string {
+    const key = Buffer.from(
+      crypto.hkdfSync(
+        'sha256',
+        this.config.masterKey,
+        WORKER_LEAVE_HKDF_SALT,
+        WORKER_LEAVE_HKDF_INFO,
+        32,
+      ),
+    );
+    try {
+      const mac = crypto
+        .createHmac('sha256', key)
+        .update(`${envId}:${dpopThumbprint}`, 'utf8')
+        .digest('base64url');
+      return `${WORKER_LEAVE_TOKEN_PREFIX}${mac}`;
+    } finally {
+      key.fill(0);
+    }
+  }
+
   /**
    * Lane 2 Worker Leave (`POST /hub/api/v1/workers/:id/leave`):
-   * - Authenticated via Tailscale WhoIs: Node.StableID MUST match registered environment's tailscale_stable_id
+   * - Cryptographically authenticated via per-worker HKDF-HMAC `leaveToken` (`t3wl_...`)
+   *   AND defense-in-depth Tailscale WhoIs (`Node.StableID === tailscale_stable_id`).
+   * - Uniform 403 on missing worker, WhoIs mismatch, or invalid leaveToken (zero existence oracle
+   *   and zero WhoIs-only auth under public exposure).
    * - Immediately unlinks all inbound edges pointing to this worker on surviving hosts
    * - Removes worker row from hub inventory
    */
-  public async handleWorkerLeave(peerIp: string, workerId: string) {
+  public async handleWorkerLeave(peerIp: string, workerId: string, leaveToken?: string | null) {
     const whoisRes = await this.whois.lookup(peerIp);
     const env =
       this.db.getEnvironmentById(workerId) ?? this.db.getEnvironmentByT3Id(workerId);
 
-    if (!env) {
-      throw new RedactedError('worker_not_found', 'Worker environment not found', 404);
-    }
+    const candidateToken = typeof leaveToken === 'string' ? leaveToken.trim() : '';
+    const whoisOk = Boolean(
+      env &&
+        whoisRes &&
+        whoisRes.nodeStableId &&
+        env.tailscale_stable_id &&
+        whoisRes.nodeStableId === env.tailscale_stable_id,
+    );
+    const expectedToken = env
+      ? this.computeWorkerLeaveToken(env.id, env.dpop_thumbprint)
+      : `${WORKER_LEAVE_TOKEN_PREFIX}${'0'.repeat(43)}`;
+    const tokenOk =
+      Boolean(env) &&
+      candidateToken.length > 0 &&
+      timingSafeEqualStrings(candidateToken, expectedToken);
 
-    if (
-      !whoisRes ||
-      !whoisRes.nodeStableId ||
-      !env.tailscale_stable_id ||
-      whoisRes.nodeStableId !== env.tailscale_stable_id
-    ) {
+    if (!env || !whoisOk || !tokenOk) {
       this.audit.record({
         actor: whoisRes?.nodeName || peerIp,
         action: 'worker.leave.denied',
-        target: env.id,
+        target: env?.id ?? workerId,
         outcome: 'denied',
         detail: {
-          reason: 'stable_id_mismatch',
+          reason: !env ? 'worker_not_found' : !tokenOk ? 'invalid_leave_token' : 'stable_id_mismatch',
           peerIp,
         },
       });
       throw new RedactedError(
         'worker_leave_forbidden',
-        'Worker leave denied: Tailscale WhoIs StableID does not match registered worker',
+        'Worker leave denied',
         403,
       );
     }

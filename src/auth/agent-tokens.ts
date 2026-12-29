@@ -141,6 +141,11 @@ export class AgentTokenService {
 
   private isAuthFailRateLimited(peerIp: string): { limited: boolean; retryAfterSeconds: number } {
     const now = this.nowFn();
+    const globalLimit = Math.max(this.authFailLimitPerMin * 3, this.authFailLimitPerMin + 10);
+    const globalCheck = this.db.checkAuthRateLimit('agent:fail:global', now, 60_000, globalLimit);
+    if (globalCheck.limited) {
+      return globalCheck;
+    }
     const existing = this.authFailBuckets.get(peerIp);
     if (!existing || now - existing.windowStartMs >= 60_000) {
       return { limited: false, retryAfterSeconds: 0 };
@@ -154,6 +159,7 @@ export class AgentTokenService {
 
   private recordAuthFailure(peerIp: string): void {
     this.consumeRateBucket(this.authFailBuckets, peerIp, this.authFailLimitPerMin + 1000);
+    this.db.recordAuthRateLimitHit('agent:fail:global', this.nowFn(), 60_000);
   }
 
   /**
