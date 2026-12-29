@@ -1111,6 +1111,12 @@ export class HubServer {
       return;
     }
 
+    const devDelMatch = /^\/hub\/api\/v1\/devices\/([^/]+)$/.exec(pathname);
+    if (method === 'DELETE' && devDelMatch?.[1]) {
+      await runOp('device.delete', await mergeBody({ id: decodePathParam(devDelMatch[1]) }));
+      return;
+    }
+
     if (
       method === 'POST' &&
       (pathname === '/hub/api/v1/lockdown' || pathname === '/hub/api/v1/devices/lockdown')

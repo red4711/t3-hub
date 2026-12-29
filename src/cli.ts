@@ -62,7 +62,7 @@ Commands:
   env route list|add|approve|remove|probe|promote
   mesh status|get|reconcile|policy-set|policy-delete|edge set [--for <dur>|--expires-at <iso>]|approve-upgrade|lockdown|lost-host
   onboard create|mint|list|revoke|revoke-batch
-  device list|coverage|blast-radius [<device>]|revoke|panic-revoke
+  device list|coverage|blast-radius [<device>]|revoke|panic-revoke|delete
   session list|protect|unprotect|protected list|revoke|lockdown
   worker list|token-list|token-create|token-revoke (or worker token list|mint|revoke)
   recipe list|create|delete
@@ -238,6 +238,7 @@ export async function runCli(argv: string[]): Promise<number> {
       class: { type: 'string' },
       reason: { type: 'string' },
       'include-peer-links': { type: 'boolean' },
+      'revoke-sessions': { type: 'boolean' },
 
       // Worker token flags
       'inbound-core': { type: 'string' },
@@ -1556,6 +1557,28 @@ export async function runCli(argv: string[]): Promise<number> {
         method: 'POST',
         path: `/hub/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`,
         body: dryRun ? { dryRun: true } : {},
+      });
+      outputResult(res, outOpts);
+      return 0;
+    }
+
+    if (sub === 'delete' || sub === 'remove') {
+      const deviceId = pos[2];
+      if (!deviceId) {
+        throw new HubClientError(
+          'missing_argument',
+          'Usage: t3-hub device delete <id-or-label> [--revoke-sessions] --yes',
+          2,
+        );
+      }
+      requireYes(yes, dryRun, `device delete ${deviceId}`);
+      const body: Record<string, unknown> = {};
+      if (v['revoke-sessions'] === true) body['revokeSessions'] = true;
+      if (dryRun) body['dryRun'] = true;
+      const res = await client.request<Record<string, unknown>>({
+        method: 'DELETE',
+        path: `/hub/api/v1/devices/${encodeURIComponent(deviceId)}`,
+        body,
       });
       outputResult(res, outOpts);
       return 0;

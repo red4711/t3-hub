@@ -60,13 +60,15 @@ describe('ui & worker-token security: strict CSP UI at /hub and WhoIs worker joi
       assert.ok(csp.includes("frame-ancestors 'none'"));
       assert.equal(htmlRes.headers['x-frame-options'], 'DENY');
 
-      // Verify ZERO inline <script> bodies, ZERO <style> tags, ZERO inline event handlers
+      // Verify ZERO inline <script> bodies, ZERO <style> tags, ZERO style= attributes, ZERO inline event handlers
       const scriptTags = htmlRes.text.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [];
       assert.equal(scriptTags.length, 1, 'Expected exactly one external <script src=...> tag');
       assert.ok(scriptTags[0]?.includes('src="/hub/assets/app.js"'));
       assert.equal(/<script\b[^>]*>[^<\s]+/i.test(htmlRes.text), false, 'Inline script body forbidden');
       assert.equal(/<style\b/i.test(htmlRes.text), false, 'Inline <style> tag forbidden');
+      assert.equal(/\bstyle\s*=/i.test(htmlRes.text), false, 'Inline style= attribute forbidden');
       assert.equal(/\bon(?:click|change|submit|load)=/i.test(htmlRes.text), false, 'Inline event handlers forbidden');
+      assert.ok(htmlRes.text.includes('id="confirm-modal"'), 'In-app confirmation modal required');
 
       const jsRes = await unixRequest(sock, {
         path: '/hub/assets/app.js',
@@ -75,8 +77,54 @@ describe('ui & worker-token security: strict CSP UI at /hub and WhoIs worker joi
       assert.equal(jsRes.status, 200);
       assert.ok(String(jsRes.headers['content-type']).includes('javascript'));
       assert.ok(String(jsRes.headers['content-security-policy']).includes("script-src 'self'"));
+      assert.equal(jsRes.text.includes('innerHTML'), false, 'app.js must contain ZERO innerHTML');
       assert.ok(jsRes.text.includes('navigator.credentials.create'));
       assert.ok(jsRes.text.includes('navigator.credentials.get'));
+      assert.ok(jsRes.text.includes('openRemoveDeviceModal'));
+
+      // Verify device.delete removes a 0-session device cleanly when passkey-authenticated
+      const csrfHeaders = {
+        'x-forwarded-for': ownerIp,
+        origin: config.origin,
+        'sec-fetch-site': 'same-origin',
+        'x-t3-hub-csrf': '1',
+      };
+      const passkey = new VirtualPasskey();
+      const regOpt = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/register/options',
+        headers: csrfHeaders,
+        body: { bootstrapToken: config.bootstrapToken },
+      });
+      const regVerify = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/register/verify',
+        headers: csrfHeaders,
+        body: {
+          challengeId: regOpt.json?.['challengeId'],
+          response: passkey.createRegistrationResponse({
+            challenge: (regOpt.json?.['options'] as { challenge: string }).challenge,
+            origin: config.origin,
+            rpId: config.rpId,
+          }),
+        },
+      });
+      const cookie = extractCookiePair(regVerify.headers['set-cookie']);
+      server.db.upsertDevice({
+        id: 'fe01',
+        label: 'Retired Device-fe01',
+        surface: 'desktop',
+        defaultProfile: 'operate',
+      });
+      const delRes = await unixRequest(sock, {
+        method: 'DELETE',
+        path: '/hub/api/v1/devices/fe01',
+        headers: { ...csrfHeaders, cookie },
+        body: {},
+      });
+      assert.equal(delRes.status, 200);
+      assert.equal(delRes.json?.['deleted'], true);
+      assert.equal(server.db.getDeviceById('fe01'), null);
 
       const cssRes = await unixRequest(sock, {
         path: '/hub/assets/app.css',
