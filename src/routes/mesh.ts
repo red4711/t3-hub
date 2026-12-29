@@ -26,12 +26,38 @@ function isOwnerActor(actor: Actor): boolean {
   return actor.kind === 'passkey' || actor.kind === 'local-admin';
 }
 
+export function sanitizeMeshRouteUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.pathname === '/' ? parsed.origin : `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
 function parseObservedUrls(raw: string | null | undefined): string[] {
   if (!raw) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((item): item is string => typeof item === 'string' && item.length > 0);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      const clean = sanitizeMeshRouteUrl(item);
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
   } catch {
     return [];
   }
@@ -82,6 +108,34 @@ export class MeshRoutes {
     const states = this.db.listMeshEdgeState();
     const stateByKey = new Map(states.map((s) => [`${s.source_env_id}:${s.target_env_id}`, s]));
 
+    // P1-1: For non-owner callers (e.g. agent-token), build per-target allowlists of visible
+    // sanitized URLs matching toSanitizedEnvironmentDto (exclude human-only and unapproved routes).
+    const allowedUrlsByEnvId = new Map<string, Set<string>>();
+    if (!isOwner) {
+      for (const env of envs) {
+        const endpoints = this.db.listEnvironmentEndpoints(env.id);
+        const allowed = new Set<string>();
+        for (const ep of endpoints) {
+          const cleanEp = sanitizeMeshRouteUrl(ep.url);
+          if (cleanEp && ep.purpose !== 'human' && ep.approval_status === 'approved') {
+            allowed.add(cleanEp);
+          }
+        }
+        const cleanPrimary = sanitizeMeshRouteUrl(env.primary_url);
+        if (cleanPrimary) {
+          const primaryEps = endpoints.filter(
+            (ep) => sanitizeMeshRouteUrl(ep.url) === cleanPrimary,
+          );
+          const primaryIsHumanOnly =
+            primaryEps.length > 0 && primaryEps.every((ep) => ep.purpose === 'human');
+          if (!primaryIsHumanOnly) {
+            allowed.add(cleanPrimary);
+          }
+        }
+        allowedUrlsByEnvId.set(env.id, allowed);
+      }
+    }
+
     const edges: Array<{
       sourceEnvId: string;
       sourceLabel: string;
@@ -112,6 +166,15 @@ export class MeshRoutes {
         const policy = policyByKey.get(key) ?? null;
         const st = stateByKey.get(key) ?? null;
         const desiredAccess = resolveDesiredAccess(source, target, tierMatrix, policy);
+        let lastLinkedUrl = sanitizeMeshRouteUrl(st?.last_linked_url);
+        let observedUrls = parseObservedUrls(st?.observed_urls_json);
+        if (!isOwner) {
+          const allowed = allowedUrlsByEnvId.get(target.id);
+          if (lastLinkedUrl && (!allowed || !allowed.has(lastLinkedUrl))) {
+            lastLinkedUrl = null;
+          }
+          observedUrls = allowed ? observedUrls.filter((u) => allowed.has(u)) : [];
+        }
 
         edges.push({
           sourceEnvId: source.id,
@@ -134,8 +197,8 @@ export class MeshRoutes {
               : 'PENDING'),
           targetSessionId: st?.target_session_id ?? null,
           observedExpiresAt: st?.observed_expires_at ?? null,
-          lastLinkedUrl: st?.last_linked_url ?? null,
-          observedUrls: parseObservedUrls(st?.observed_urls_json),
+          lastLinkedUrl,
+          observedUrls,
           retryAfter: st?.retry_after ?? null,
           attemptCount: st?.attempt_count ?? 0,
           lastReconciledAt: st?.last_reconciled_at ?? null,
