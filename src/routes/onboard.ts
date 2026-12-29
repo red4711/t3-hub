@@ -43,6 +43,7 @@ import {
   validateOnboardDefaultPolicy,
   type BlastRadiusDisclosure,
 } from './onboard-scope.ts';
+import { buildPairingLinks } from './pairing-links.ts';
 
 export const AUTH_STANDARD_CLIENT_SCOPES: readonly string[] = [
   'orchestration:read',
@@ -122,6 +123,7 @@ export interface OnboardSessionRouteSummary {
 export interface OnboardSessionMintedRoute extends OnboardSessionRouteSummary {
   pairUrl: string;
   deepLink: string;
+  mobileDeepLink: string;
   mobileNitroDeepLink: string;
 }
 
@@ -215,6 +217,7 @@ export interface MintedHostPairingRoute {
   pairingUrl: string;
   browserPairUrl: string;
   desktopDeepLink: string;
+  mobileDeepLink: string;
   mobileNitroDeepLink: string;
   qrSvg: string;
   qrDataUrl: string;
@@ -231,6 +234,7 @@ export interface MintedHostPairingLink {
   pairingUrl: string;
   browserPairUrl: string;
   desktopDeepLink: string;
+  mobileDeepLink: string;
   mobileNitroDeepLink: string;
   qrSvg: string;
   qrDataUrl: string;
@@ -696,9 +700,10 @@ export class OnboardRoutes {
             allMintedPairingLinkIds.push(pt.id);
             envMintedRollback.push({ env, controlUrl, pairingLinkId: pt.id });
 
-            const epPairingUrl = `${ep.url}/pair#token=${encodeURIComponent(pt.credential)}`;
-            const epDesktopDeepLink = `t3code://pair?pairingUrl=${encodeURIComponent(epPairingUrl)}`;
-            const epMobileNitroDeepLink = `t3code://connections/new?pairingUrl=${encodeURIComponent(epPairingUrl)}`;
+            const builtLinks = buildPairingLinks(ep.url, pt.credential);
+            const epPairingUrl = builtLinks.pairUrl;
+            const epDesktopDeepLink = builtLinks.desktopDeepLink;
+            const epMobileDeepLink = builtLinks.mobileDeepLink;
             const epQrSvg = await QRCode.toString(epDesktopDeepLink, {
               type: 'svg',
               margin: 1,
@@ -709,7 +714,7 @@ export class OnboardRoutes {
             routes.push({
               endpointId: ep.id,
               label: ep.label ?? null,
-              url: ep.url,
+              url: builtLinks.hostUrl,
               transportClass: ep.transport_class,
               purpose: ep.purpose,
               priority: ep.priority,
@@ -722,7 +727,8 @@ export class OnboardRoutes {
               pairingUrl: epPairingUrl,
               browserPairUrl: epPairingUrl,
               desktopDeepLink: epDesktopDeepLink,
-              mobileNitroDeepLink: epMobileNitroDeepLink,
+              mobileDeepLink: epMobileDeepLink,
+              mobileNitroDeepLink: epMobileDeepLink,
               qrSvg: epQrSvg,
               qrDataUrl: epQrDataUrl,
             });
@@ -753,6 +759,7 @@ export class OnboardRoutes {
             pairingUrl: primaryRoute.pairingUrl,
             browserPairUrl: primaryRoute.browserPairUrl,
             desktopDeepLink: primaryRoute.desktopDeepLink,
+            mobileDeepLink: primaryRoute.mobileDeepLink,
             mobileNitroDeepLink: primaryRoute.mobileNitroDeepLink,
             qrSvg: primaryRoute.qrSvg,
             qrDataUrl: primaryRoute.qrDataUrl,
@@ -2156,19 +2163,18 @@ export class OnboardRoutes {
     const updatedHostRow = this.db.recordOnboardSessionHostMint(session.id, env.id, pt.id, nowIso);
 
     const routes: OnboardSessionMintedRoute[] = orderedEndpoints.map((ep) => {
-      const pairUrl = `${ep.url}/pair#token=${encodeURIComponent(pt.credential)}`;
-      const deepLink = `t3code://pair?pairingUrl=${encodeURIComponent(pairUrl)}`;
-      const mobileNitroDeepLink = `t3code://connections/new?pairingUrl=${encodeURIComponent(pairUrl)}`;
+      const builtLinks = buildPairingLinks(ep.url, pt.credential);
       return {
         endpointId: ep.id,
         label: ep.label ?? null,
-        url: ep.url,
+        url: builtLinks.hostUrl,
         transportClass: ep.transport_class,
         purpose: ep.purpose,
         priority: ep.priority,
-        pairUrl,
-        deepLink,
-        mobileNitroDeepLink,
+        pairUrl: builtLinks.pairUrl,
+        deepLink: builtLinks.desktopDeepLink,
+        mobileDeepLink: builtLinks.mobileDeepLink,
+        mobileNitroDeepLink: builtLinks.mobileDeepLink,
       };
     });
 

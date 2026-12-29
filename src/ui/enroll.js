@@ -18,7 +18,7 @@
     activeRouteIdxByEnvId: new Map(),
     expiredMintedEnvIds: new Set(),
     mintingEnvId: null,
-    copiedEnvId: null,
+    copiedKey: null,
     copiedTimer: null,
     errorByEnvId: new Map(),
     previousLinkedEnvIds: new Set(),
@@ -44,6 +44,27 @@
     } catch {
       return false;
     }
+  }
+
+  function launchSafeExternalHref(rawUrl, allowT3Code) {
+    if (!isSafeExternalHref(rawUrl, allowT3Code)) return false;
+    const anchor = document.createElement('a');
+    anchor.href = rawUrl;
+    anchor.rel = 'noopener noreferrer';
+    anchor.click();
+    return true;
+  }
+
+  function markCopied(envId, field, announcement) {
+    state.copiedKey = `${envId}:${field}`;
+    if (state.copiedTimer) clearTimeout(state.copiedTimer);
+    state.copiedTimer = setTimeout(() => {
+      state.copiedKey = null;
+      state.copiedTimer = null;
+      if (!state.stopped) render(true);
+    }, 2500);
+    announce(announcement);
+    render(true);
   }
 
   async function copyTextWithFallback(text) {
@@ -386,7 +407,7 @@
       allPaired: Boolean(sess.allPaired),
       sessionExpired: state.sessionExpired,
       mintingEnvId: state.mintingEnvId,
-      copiedEnvId: state.copiedEnvId,
+      copiedKey: state.copiedKey,
       hosts: hosts.map((h) => {
         const minted = state.mintedByEnvId.get(h.envId) || null;
         return {
@@ -565,16 +586,23 @@
           minted.routes.length - 1,
         );
         const activeRoute = minted.routes[activeIdx] || minted.routes[0];
+        const isMobileSurface = sess.surface === 'mobile';
         const rawPrimaryHref =
           sess.surface === 'browser'
             ? activeRoute.pairUrl
-            : sess.surface === 'mobile'
-              ? activeRoute.mobileNitroDeepLink || activeRoute.deepLink
+            : isMobileSurface
+              ? activeRoute.mobileDeepLink || activeRoute.mobileNitroDeepLink || activeRoute.deepLink
               : activeRoute.deepLink;
         const primarySafe = isSafeExternalHref(rawPrimaryHref, sess.surface !== 'browser');
         const browserSafe = isSafeExternalHref(activeRoute.pairUrl, false);
         const primaryText =
-          sess.surface === 'browser' ? 'Open in Browser' : 'Open in T3';
+          sess.surface === 'browser'
+            ? 'Open in Browser'
+            : isMobileSurface
+              ? state.copiedKey === `${host.envId}:launch`
+                ? 'Link Copied · Opening T3…'
+                : 'Copy Link & Open T3'
+              : 'Open in T3';
 
         const routeSwitcher =
           minted.routes.length > 1
@@ -596,6 +624,20 @@
               )
             : null;
 
+        const mobilePairCallout =
+          isMobileSurface && !isMintedExpired
+            ? el('div', { class: 'mobile-pair-callout' }, [
+                el('strong', {
+                  class: 'mobile-pair-callout-title',
+                  text: 'Stock T3 Mobile (Play Store / App Store)',
+                }),
+                el('p', {
+                  class: 'hint',
+                  text: 'T3 mobile store builds ignore deep-link prefill for security. Tap Copy Link & Open T3, then paste once into Address — T3 fills both Address and Code automatically.',
+                }),
+              ])
+            : null;
+
         const primaryActionNode =
           !isMintedExpired && primarySafe
             ? el('a', {
@@ -604,6 +646,24 @@
                 target: sess.surface === 'browser' ? '_blank' : null,
                 rel: sess.surface === 'browser' ? 'noopener noreferrer' : null,
                 text: primaryText,
+                onclick: isMobileSurface
+                  ? async (ev) => {
+                      ev.preventDefault();
+                      const copied = await copyTextWithFallback(activeRoute.pairUrl);
+                      if (copied) {
+                        markCopied(
+                          host.envId,
+                          'launch',
+                          `Copied pairing link for ${host.label}. Paste into Address in T3.`,
+                        );
+                      } else {
+                        announce(
+                          `Opening T3 for ${host.label}. Copy the pairing link below and paste into Address.`,
+                        );
+                      }
+                      launchSafeExternalHref(rawPrimaryHref, true);
+                    }
+                  : null,
               })
             : el('button', {
                 type: 'button',
@@ -611,6 +671,30 @@
                 disabled: true,
                 text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
               });
+
+        const copyPairingLinkNode =
+          !isMintedExpired && browserSafe
+            ? el('button', {
+                type: 'button',
+                class: 'btn btn-secondary',
+                text:
+                  state.copiedKey === `${host.envId}:pairUrl`
+                    ? 'Pairing Link Copied ✓'
+                    : 'Copy Pairing Link (Paste in Address)',
+                onclick: async () => {
+                  const copied = await copyTextWithFallback(activeRoute.pairUrl);
+                  if (copied) {
+                    markCopied(
+                      host.envId,
+                      'pairUrl',
+                      `Copied pairing link for ${host.label}. Paste into Address in T3.`,
+                    );
+                  } else {
+                    announce('Clipboard copy unavailable; use the address and code below.');
+                  }
+                },
+              })
+            : null;
 
         const secondaryActionNode =
           sess.surface !== 'browser'
@@ -644,27 +728,46 @@
               }),
             ]),
             routeSwitcher,
-            el('div', { class: 'route-url-caption', text: activeRoute.url }),
-            el('div', { class: 'minted-actions' }, [primaryActionNode, secondaryActionNode]),
+            mobilePairCallout,
+            el('div', { class: 'minted-actions' }, [
+              primaryActionNode,
+              copyPairingLinkNode,
+              secondaryActionNode,
+            ]),
             el('div', { class: 'code-row' }, [
-              el('span', { class: 'code-value', text: minted.pairingCode }),
+              el('div', { class: 'copy-field-meta' }, [
+                el('span', { class: 'copy-field-label', text: 'Address' }),
+                el('span', { class: 'code-value', text: activeRoute.url }),
+              ]),
               el('button', {
                 type: 'button',
                 class: 'btn btn-secondary btn-sm',
                 disabled: isMintedExpired,
-                text: state.copiedEnvId === host.envId ? 'Copied ✓' : 'Copy Code',
+                text: state.copiedKey === `${host.envId}:url` ? 'Copied ✓' : 'Copy Address',
+                onclick: async () => {
+                  const copied = await copyTextWithFallback(activeRoute.url);
+                  if (copied) {
+                    markCopied(host.envId, 'url', `Copied host address for ${host.label}`);
+                  } else {
+                    announce('Clipboard copy unavailable; select and copy the address manually.');
+                  }
+                },
+              }),
+            ]),
+            el('div', { class: 'code-row' }, [
+              el('div', { class: 'copy-field-meta' }, [
+                el('span', { class: 'copy-field-label', text: 'Pairing Code' }),
+                el('span', { class: 'code-value', text: minted.pairingCode }),
+              ]),
+              el('button', {
+                type: 'button',
+                class: 'btn btn-secondary btn-sm',
+                disabled: isMintedExpired,
+                text: state.copiedKey === `${host.envId}:code` ? 'Copied ✓' : 'Copy Code',
                 onclick: async () => {
                   const copied = await copyTextWithFallback(minted.pairingCode);
                   if (copied) {
-                    state.copiedEnvId = host.envId;
-                    if (state.copiedTimer) clearTimeout(state.copiedTimer);
-                    state.copiedTimer = setTimeout(() => {
-                      state.copiedEnvId = null;
-                      state.copiedTimer = null;
-                      render(true);
-                    }, 2000);
-                    announce(`Copied pairing code for ${host.label}`);
-                    render(true);
+                    markCopied(host.envId, 'code', `Copied pairing code for ${host.label}`);
                   } else {
                     announce('Clipboard copy unavailable; select and copy the code manually.');
                   }
