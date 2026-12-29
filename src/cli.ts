@@ -1,13 +1,18 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   HubApiClient,
   HubClientError,
+  clearCliSessionToken,
   readPairingCodeFileChecked,
   readPassphraseFileChecked,
   reserveSecretFileExclusive,
+  saveCliSessionToken,
 } from './client.ts';
 import { runMcpServerFromArgs } from './mcp.ts';
 import { OPERATION_CATALOG, OPERATION_DESCRIPTORS_BY_ID } from './ops/catalog.ts';
@@ -56,7 +61,11 @@ Commands:
   doctor [--env <id|label>] [--human] [--strict]
   canary run <envIdOrLabel> [--human] [--strict]
   backup create --out <file> --passphrase-file <path>
-  auth status | auth whoami               Caller identity and granted scopes
+  login [--url <url>] [--no-browser] [--step-up] [--label <name>]
+  logout                                  Revoke CLI session server-side & clear local token
+  whoami                                  Caller identity, session expiry & granted scopes
+  auth status | auth whoami | auth logout
+  auth sessions [list | revoke <id> | revoke-others]
   schema [--op <id>] [--format json|mcp] [--remote]
   env list|get|enroll|update|delete|renew|reconcile|lost-host|endpoint-add|endpoint-remove
   env route list|add|approve|remove|probe|promote
@@ -272,6 +281,11 @@ export async function runCli(argv: string[]): Promise<number> {
       out: { type: 'string' },
       'passphrase-file': { type: 'string' },
 
+      // Auth / CLI login flags
+      'no-browser': { type: 'boolean' },
+      'step-up': { type: 'boolean' },
+      'poll-timeout-ms': { type: 'string' },
+
       // Recipe & Worker Pool flags
       name: { type: 'string' },
       description: { type: 'string' },
@@ -396,14 +410,40 @@ export async function runCli(argv: string[]): Promise<number> {
     tokenFromStdin = await readStdinAll();
   }
 
-  const client = HubApiClient.fromOptions({
-    socketPath: asString(v['socket']),
-    url: hubUrlFlag,
-    tokenFile: asString(v['token-file']),
-    tokenFromStdin,
-    allowInsecurePerms: v['allow-insecure-perms'] === true,
-    timeoutMs: asInt(v['timeout-ms'], 'timeout-ms'),
-  });
+  let client: HubApiClient;
+  try {
+    client = HubApiClient.fromOptions({
+      socketPath: asString(v['socket']),
+      url: hubUrlFlag,
+      tokenFile: asString(v['token-file']),
+      tokenFromStdin,
+      allowInsecurePerms: v['allow-insecure-perms'] === true,
+      timeoutMs: asInt(v['timeout-ms'], 'timeout-ms'),
+    });
+  } catch (err) {
+    if (
+      (cmd === 'logout' || (cmd === 'auth' && sub === 'logout')) &&
+      err instanceof HubClientError &&
+      err.errorCode === 'no_hub_target'
+    ) {
+      const cleared = clearCliSessionToken();
+      outputResult(
+        { ok: true, serverRevoked: false, localTokenRemoved: cleared.removedToken },
+        {
+          ...outOpts,
+          tableLines: formatTable(
+            ['FIELD', 'VALUE'],
+            [
+              ['Server Revoked', 'false'],
+              ['Local Session Cleared', String(cleared.removedToken)],
+            ],
+          ),
+        },
+      );
+      return 0;
+    }
+    throw err;
+  }
 
   // ---- Top-level commands ----
   if (cmd === 'health') {
@@ -692,26 +732,239 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
+  if (cmd === 'login' || (cmd === 'auth' && sub === 'login')) {
+    if (client.transport.kind !== 'http') {
+      throw new HubClientError(
+        'login_requires_remote_url',
+        'Passkey CLI login applies to remote HTTPS hubs (--url https://t3-hub.<tailnet> or ~/.config/t3-hub/config.json). Local admin.sock already authenticates as local-admin.',
+        2,
+      );
+    }
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const verifierHash = crypto.createHash('sha256').update(verifier, 'utf8').digest('hex');
+    const clientLabel = asString(v['label']) ?? os.hostname();
+    const stepUp = v['step-up'] === true;
+
+    const started = await client.request<{
+      requestId: string;
+      userCode: string;
+      verificationUrl: string;
+      expiresAt: string;
+      pollIntervalMs?: number;
+    }>({
+      method: 'POST',
+      path: '/hub/api/v1/auth/cli/start',
+      omitAuth: true,
+      headers: { 'X-T3-Hub-CLI': '1' },
+      body: { verifierHash, label: clientLabel, stepUp },
+    });
+
+    process.stderr.write(
+      `Open this URL in your browser to approve CLI login with your passkey:\n` +
+        `  ${started.verificationUrl}\n` +
+        `Confirmation code: ${started.userCode}\n` +
+        `Expires at: ${started.expiresAt}\n`,
+    );
+
+    const noBrowser = v['no-browser'] === true || process.env['T3_HUB_NO_BROWSER'] === '1';
+    if (!noBrowser) {
+      tryOpenBrowser(started.verificationUrl);
+    }
+
+    const pollIntervalMs = Math.max(250, Math.min(Number(started.pollIntervalMs ?? 2000), 5000));
+    const maxWaitMs = Math.max(
+      5000,
+      Math.min(asInt(v['poll-timeout-ms'], 'poll-timeout-ms') ?? 300_000, 600_000),
+    );
+    const deadlineMs = Math.min(Date.now() + maxWaitMs, Date.parse(started.expiresAt) || Date.now() + maxWaitMs);
+
+    while (Date.now() < deadlineMs) {
+      const poll = await client.request<{
+        status: string;
+        token?: string;
+        sessionId?: string;
+        idleExpiresAt?: string;
+        absoluteExpiresAt?: string;
+        elevatedUntil?: string | null;
+      }>({
+        method: 'POST',
+        path: '/hub/api/v1/auth/cli/poll',
+        omitAuth: true,
+        headers: { 'X-T3-Hub-CLI': '1' },
+        body: { requestId: started.requestId, verifier },
+      });
+
+      if (poll.status === 'approved' && poll.token && poll.sessionId) {
+        const saved = saveCliSessionToken(poll.token, {
+          url: client.transport.baseUrl,
+          sessionId: poll.sessionId,
+          idleExpiresAt: poll.idleExpiresAt ?? '',
+          absoluteExpiresAt: poll.absoluteExpiresAt ?? '',
+          elevatedUntil: poll.elevatedUntil ?? null,
+          loggedInAt: new Date().toISOString(),
+        });
+        const summary = {
+          authenticated: true,
+          url: client.transport.baseUrl,
+          sessionId: poll.sessionId,
+          idleExpiresAt: poll.idleExpiresAt ?? null,
+          absoluteExpiresAt: poll.absoluteExpiresAt ?? null,
+          elevatedUntil: poll.elevatedUntil ?? null,
+          tokenPath: saved.tokenPath,
+        };
+        outputResult(summary, {
+          ...outOpts,
+          quietValues: [poll.sessionId],
+          tableLines: formatTable(
+            ['FIELD', 'VALUE'],
+            [
+              ['Status', 'Authenticated (passkey CLI session)'],
+              ['Hub URL', client.transport.baseUrl],
+              ['Session ID', poll.sessionId],
+              ['Idle Expires', String(poll.idleExpiresAt ?? '—')],
+              ['Absolute Expires', String(poll.absoluteExpiresAt ?? '—')],
+              ['Step-Up Until', String(poll.elevatedUntil ?? '—')],
+              ['Token File', `${saved.tokenPath} (0600)`],
+            ],
+          ),
+        });
+        return 0;
+      }
+
+      if (poll.status === 'denied') {
+        throw new HubClientError('cli_login_denied', 'CLI login request was denied in browser', 3);
+      }
+      if (poll.status === 'expired') {
+        throw new HubClientError('cli_login_expired', 'CLI login request expired before approval', 3);
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+
+    throw new HubClientError('cli_login_timeout', 'Timed out waiting for passkey approval in browser', 3);
+  }
+
+  if (cmd === 'logout' || (cmd === 'auth' && sub === 'logout')) {
+    let serverRevoked = false;
+    if (client.transport.kind === 'http' && client.transport.bearerToken?.startsWith('t3s_')) {
+      try {
+        const res = await client.request<{ ok?: boolean; revoked?: boolean }>({
+          method: 'POST',
+          path: '/hub/api/v1/auth/logout',
+          body: {},
+        });
+        serverRevoked = res.revoked === true || res.ok === true;
+      } catch {
+        // Always clean up local session token even if server session was already expired/revoked
+        serverRevoked = false;
+      }
+    }
+    const cleared = clearCliSessionToken();
+    const out = {
+      ok: true,
+      serverRevoked,
+      localTokenRemoved: cleared.removedToken,
+    };
+    outputResult(out, {
+      ...outOpts,
+      tableLines: formatTable(
+        ['FIELD', 'VALUE'],
+        [
+          ['Server Revoked', String(serverRevoked)],
+          ['Local Session Cleared', String(cleared.removedToken)],
+        ],
+      ),
+    });
+    return 0;
+  }
+
+  if (cmd === 'whoami' || (cmd === 'auth' && (sub === 'status' || sub === 'whoami' || !sub))) {
+    const res = await client.request<Record<string, unknown>>({
+      method: 'GET',
+      path: '/hub/api/v1/auth/whoami',
+    });
+    const rows: Array<[string, string]> = [
+      ['Authenticated', String(res['authenticated'])],
+      ['Auth Kind', String(res['authKind'])],
+      ['Actor', String(res['actor'] ?? '—')],
+      ['Scopes', Array.isArray(res['scopes']) ? (res['scopes'] as string[]).join(', ') : ''],
+    ];
+    if (res['sessionKind']) rows.push(['Session Kind', String(res['sessionKind'])]);
+    if (res['sessionId']) rows.push(['Session ID', String(res['sessionId'])]);
+    if (res['sessionExpiresAt']) rows.push(['Idle Expires', String(res['sessionExpiresAt'])]);
+    if (res['sessionAbsoluteExpiresAt']) {
+      rows.push(['Absolute Expires', String(res['sessionAbsoluteExpiresAt'])]);
+    }
+    if (res['isElevated'] !== undefined && res['isElevated'] !== null) {
+      rows.push([
+        'Step-Up Elevated',
+        res['isElevated'] === true ? `yes (until ${String(res['elevatedUntil'] ?? '—')})` : 'no',
+      ]);
+    }
+    outputResult(res, {
+      ...outOpts,
+      quietValues: [String(res['actor'] ?? '')],
+      tableLines: formatTable(['FIELD', 'VALUE'], rows),
+    });
+    return 0;
+  }
+
   if (cmd === 'auth') {
-    if (sub === 'status' || sub === 'whoami' || !sub) {
-      const res = await client.request<Record<string, unknown>>({
-        method: 'GET',
-        path: '/hub/api/v1/auth/whoami',
-      });
-      outputResult(res, {
-        ...outOpts,
-        quietValues: [String(res['actor'] ?? '')],
-        tableLines: formatTable(
-          ['FIELD', 'VALUE'],
-          [
-            ['Authenticated', String(res['authenticated'])],
-            ['Auth Kind', String(res['authKind'])],
-            ['Actor', String(res['actor'])],
-            ['Scopes', Array.isArray(res['scopes']) ? (res['scopes'] as string[]).join(', ') : ''],
-          ],
-        ),
-      });
-      return 0;
+    if (sub === 'sessions') {
+      const action = pos[2] ?? 'list';
+      if (action === 'list') {
+        const res = await client.request<{ sessions?: Array<Record<string, unknown>> }>({
+          method: 'GET',
+          path: '/hub/api/v1/auth/sessions',
+        });
+        const sessions = res.sessions ?? [];
+        outputResult(res, {
+          ...outOpts,
+          quietValues: sessions.map((s) => String(s['id'])),
+          tableLines: formatTable(
+            ['ID', 'KIND', 'NODE', 'ELEVATED', 'CURRENT', 'IDLE EXPIRES'],
+            sessions.map((s) => [
+              String(s['id']),
+              String(s['sessionKind'] ?? 'browser'),
+              String(s['nodeName'] ?? '—'),
+              s['isElevated'] === true ? 'yes' : 'no',
+              s['isCurrent'] === true ? '*' : '',
+              String(s['idleExpiresAt'] ?? '—'),
+            ]),
+          ),
+        });
+        return 0;
+      }
+      if (action === 'revoke') {
+        const id = pos[3];
+        if (!id) {
+          throw new HubClientError('missing_argument', 'Usage: t3-hub auth sessions revoke <sessionId>', 2);
+        }
+        const res = await client.request<Record<string, unknown>>({
+          method: 'DELETE',
+          path: `/hub/api/v1/auth/sessions/${encodeURIComponent(id)}`,
+          body: {},
+        });
+        outputResult(res, {
+          ...outOpts,
+          quietValues: [id],
+          tableLines: `Revoked session ${id}`,
+        });
+        return 0;
+      }
+      if (action === 'revoke-others') {
+        const res = await client.request<Record<string, unknown>>({
+          method: 'POST',
+          path: '/hub/api/v1/auth/sessions/revoke-others',
+          body: {},
+        });
+        outputResult(res, {
+          ...outOpts,
+          tableLines: `Revoked ${String(res['revokedCount'] ?? 0)} other session(s)`,
+        });
+        return 0;
+      }
+      throw new HubClientError('unknown_subcommand', `Unknown auth sessions subcommand "${action}"`, 2);
     }
     throw new HubClientError('unknown_subcommand', `Unknown auth subcommand "${sub}"`, 2);
   }
@@ -2281,6 +2534,27 @@ export async function runCli(argv: string[]): Promise<number> {
   throw new HubClientError('unknown_command', `Unknown command "${cmd}". Run "t3-hub --help" for usage.`, 2);
 }
 
+function tryOpenBrowser(url: string): void {
+  try {
+    const opener =
+      process.platform === 'darwin'
+        ? { cmd: 'open', args: [url] }
+        : process.platform === 'win32'
+          ? { cmd: 'cmd', args: ['/c', 'start', '', url] }
+          : { cmd: 'xdg-open', args: [url] };
+    const child = spawn(opener.cmd, opener.args, {
+      stdio: 'ignore',
+      detached: true,
+    });
+    child.on('error', () => {
+      // Headless / SSH environment — URL is already printed to stderr
+    });
+    child.unref();
+  } catch {
+    // ignore
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
   runCli(process.argv.slice(2))
     .then((code) => {
@@ -2296,6 +2570,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process
         process.stderr.write(`${JSON.stringify({ error: errorCode, message, exitCode })}\n`);
       } else {
         process.stderr.write(`Error [${errorCode}]: ${message}\n`);
+        if (errorCode === 'session_required' || errorCode === 'session_expired') {
+          process.stderr.write(
+            'Hint: Run "t3-hub login" to authenticate with your passkey (or use --token-file for scoped agent tokens).\n',
+          );
+        } else if (errorCode === 'step_up_required') {
+          process.stderr.write(
+            'Hint: Run "t3-hub login --step-up" to re-verify your passkey for this sensitive operation.\n',
+          );
+        }
       }
       process.exit(exitCode);
     });

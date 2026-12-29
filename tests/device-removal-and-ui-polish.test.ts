@@ -259,7 +259,11 @@ describe('device.delete backend op, CLI/MCP parity, auth guards, and UI polish +
         },
       });
       const cookie = extractCookiePair(regVerify.headers['set-cookie']);
-      const authed = { ...csrfHeaders, cookie };
+      const authed = {
+        ...csrfHeaders,
+        'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+        cookie,
+      };
 
       // Mint read-only and security:revoke agent tokens for auth/scope tests
       const roTokRes = await unixRequest(adminSock, {

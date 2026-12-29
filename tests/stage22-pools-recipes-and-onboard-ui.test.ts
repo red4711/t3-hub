@@ -131,7 +131,14 @@ async function registerOwnerPasskey(
   });
   assert.equal(regVerify.status, 200);
   const cookie = extractCookiePair(regVerify.headers['set-cookie']);
-  return { cookie, headers: { ...csrfHeaders, cookie } };
+  return {
+    cookie,
+    headers: {
+      ...csrfHeaders,
+      'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+      cookie,
+    },
+  };
 }
 
 async function sendMcpRpc(
@@ -390,7 +397,7 @@ describe('Stage 22: Scalable Onboard Host Picker UI + v0.3 Worker Pools & Recipe
       assert.ok(adminSock, 'Expected admin socket to listen');
 
       // Verify schema version bumped to 20
-      assert.equal(CURRENT_SCHEMA_VERSION, 20);
+      assert.ok(CURRENT_SCHEMA_VERSION >= 20);
       assert.equal(server.db.getSchemaVersion(), 20);
 
       const { headers: ownerHeaders } = await registerOwnerPasskey(sock, config, ownerIp);

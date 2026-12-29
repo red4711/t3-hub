@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -277,6 +278,201 @@ export function getDefaultCliConfigPath(
   return path.join(home, '.config', 't3-hub', 'config.json');
 }
 
+export function getDefaultCliSessionTokenPath(
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  const home = env['HOME']?.trim() || os.homedir();
+  if (!home) return null;
+  return path.join(home, '.config', 't3-hub', 'session.token');
+}
+
+export function getDefaultCliSessionMetaPath(
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  const home = env['HOME']?.trim() || os.homedir();
+  if (!home) return null;
+  return path.join(home, '.config', 't3-hub', 'session.json');
+}
+
+export interface StoredCliSessionMeta {
+  url: string;
+  sessionId: string;
+  idleExpiresAt: string;
+  absoluteExpiresAt: string;
+  elevatedUntil: string | null;
+  loggedInAt: string;
+}
+
+function assertSecureCliDir(dirPath: string): void {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform === 'win32') return;
+  const st = fs.lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new HubClientError(
+      'insecure_cli_config',
+      `CLI config directory ${dirPath} must be a regular directory (symlinks are forbidden)`,
+      2,
+    );
+  }
+  const euid = typeof process.geteuid === 'function' ? process.geteuid() : null;
+  if (euid !== null && st.uid !== euid) {
+    throw new HubClientError(
+      'insecure_cli_config',
+      `CLI config directory ${dirPath} must be owned by current euid (${euid})`,
+      2,
+    );
+  }
+  if ((st.mode & 0o077) !== 0) {
+    fs.chmodSync(dirPath, 0o700);
+  }
+}
+
+function writeFileAtomic0600(filePath: string, content: string): void {
+  const dir = path.dirname(path.resolve(filePath));
+  assertSecureCliDir(dir);
+  // Refuse to overwrite a symlink target
+  try {
+    const existing = fs.lstatSync(filePath);
+    if (existing.isSymbolicLink()) {
+      throw new HubClientError(
+        'insecure_cli_session',
+        `Refusing to write to symlink: ${filePath}`,
+        2,
+      );
+    }
+  } catch (err) {
+    if (err instanceof HubClientError) throw err;
+  }
+
+  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+      0o600,
+    );
+    fs.writeFileSync(fd, content, { encoding: 'utf8' });
+    fs.fchmodSync(fd, 0o600);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+export function saveCliSessionToken(
+  token: string,
+  meta: StoredCliSessionMeta,
+  env: Record<string, string | undefined> = process.env,
+): { tokenPath: string; metaPath: string } {
+  const tokenPath = getDefaultCliSessionTokenPath(env);
+  const metaPath = getDefaultCliSessionMetaPath(env);
+  if (!tokenPath || !metaPath) {
+    throw new HubClientError('no_home_dir', 'Unable to determine HOME directory for CLI session storage', 2);
+  }
+  writeFileAtomic0600(tokenPath, `${token.trim()}\n`);
+  writeFileAtomic0600(metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+  return { tokenPath, metaPath };
+}
+
+export function clearCliSessionToken(
+  env: Record<string, string | undefined> = process.env,
+): { removedToken: boolean; removedMeta: boolean } {
+  let removedToken = false;
+  let removedMeta = false;
+  const tokenPath = getDefaultCliSessionTokenPath(env);
+  const metaPath = getDefaultCliSessionMetaPath(env);
+  if (tokenPath && fs.existsSync(tokenPath)) {
+    try {
+      fs.unlinkSync(tokenPath);
+      removedToken = true;
+    } catch {
+      // ignore
+    }
+  }
+  if (metaPath && fs.existsSync(metaPath)) {
+    try {
+      fs.unlinkSync(metaPath);
+      removedMeta = true;
+    } catch {
+      // ignore
+    }
+  }
+  return { removedToken, removedMeta };
+}
+
+export function readStoredCliSessionMeta(
+  env: Record<string, string | undefined> = process.env,
+): StoredCliSessionMeta | null {
+  const metaPath = getDefaultCliSessionMetaPath(env);
+  if (!metaPath || !fs.existsSync(metaPath)) return null;
+  try {
+    const st = fs.lstatSync(metaPath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj['url'] !== 'string' || typeof obj['sessionId'] !== 'string') return null;
+    return {
+      url: obj['url'].replace(/\/+$/, ''),
+      sessionId: obj['sessionId'],
+      idleExpiresAt: typeof obj['idleExpiresAt'] === 'string' ? obj['idleExpiresAt'] : '',
+      absoluteExpiresAt:
+        typeof obj['absoluteExpiresAt'] === 'string' ? obj['absoluteExpiresAt'] : '',
+      elevatedUntil: typeof obj['elevatedUntil'] === 'string' ? obj['elevatedUntil'] : null,
+      loggedInAt: typeof obj['loggedInAt'] === 'string' ? obj['loggedInAt'] : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function readStoredCliSessionToken(
+  targetBaseUrl: string,
+  env: Record<string, string | undefined> = process.env,
+  allowInsecurePerms = false,
+): string | undefined {
+  const tokenPath = getDefaultCliSessionTokenPath(env);
+  if (!tokenPath) return undefined;
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(tokenPath);
+  } catch {
+    return undefined;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new HubClientError(
+      'insecure_cli_session',
+      `CLI session token file ${tokenPath} must be a regular file (symlinks are forbidden)`,
+      2,
+    );
+  }
+  const normalizedTarget = targetBaseUrl.replace(/\/+$/, '');
+  const meta = readStoredCliSessionMeta(env);
+  if (meta?.url && meta.url !== normalizedTarget) {
+    // Never send a stored CLI session token meant for Hub A to Hub B
+    return undefined;
+  }
+  return readSecretFileChecked(tokenPath, {
+    allowInsecurePerms,
+    label: 'CLI session token file',
+  });
+}
+
 function assertSecureCliConfigPath(cfgPath: string): boolean {
   let fileStat: fs.Stats;
   try {
@@ -458,7 +654,7 @@ export function resolveClientTransport(opts: ResolveTransportOptions = {}): {
         fallbackTokenFile = userCfg.tokenFile;
       }
     }
-    const token = loadBearerToken(opts, env, fallbackTokenFile);
+    const token = loadBearerToken(opts, env, fallbackTokenFile, normalizedUrl);
     return {
       transport: {
         kind: 'http',
@@ -496,11 +692,26 @@ export function resolveClientTransport(opts: ResolveTransportOptions = {}): {
     };
   }
   if (userCfg?.url) {
-    const token = loadBearerToken(opts, env, userCfg.tokenFile);
+    const normalizedUrl = userCfg.url.replace(/\/+$/, '');
+    const token = loadBearerToken(opts, env, userCfg.tokenFile, normalizedUrl);
     return {
       transport: {
         kind: 'http',
-        baseUrl: userCfg.url.replace(/\/+$/, ''),
+        baseUrl: normalizedUrl,
+        bearerToken: token,
+      },
+      timeoutMs,
+    };
+  }
+
+  // 5. Fallback to stored CLI passkey session URL (~/.config/t3-hub/session.json)
+  const storedSessionMeta = readStoredCliSessionMeta(env);
+  if (storedSessionMeta?.url) {
+    const token = loadBearerToken(opts, env, undefined, storedSessionMeta.url);
+    return {
+      transport: {
+        kind: 'http',
+        baseUrl: storedSessionMeta.url,
         bearerToken: token,
       },
       timeoutMs,
@@ -526,6 +737,7 @@ function loadBearerToken(
   opts: ResolveTransportOptions,
   env: Record<string, string | undefined>,
   fallbackTokenFile?: string,
+  targetBaseUrl?: string,
 ): string | undefined {
   if (opts.tokenFile) {
     return readSecretFileChecked(opts.tokenFile, {
@@ -558,6 +770,9 @@ function loadBearerToken(
       label: 'Token file (config.json)',
     });
   }
+  if (targetBaseUrl) {
+    return readStoredCliSessionToken(targetBaseUrl, env, opts.allowInsecurePerms === true);
+  }
   return undefined;
 }
 
@@ -566,6 +781,8 @@ export interface ApiRequestOptions {
   path: string;
   query?: Record<string, string | number | boolean | undefined>;
   body?: Record<string, unknown>;
+  headers?: Record<string, string>;
+  omitAuth?: boolean;
 }
 
 export interface SseEvent {
@@ -616,13 +833,14 @@ export class HubApiClient {
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'User-Agent': 't3-hub-cli/0.1.0',
+      ...(opts.headers ?? {}),
     };
     if (bodyStr !== undefined) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = String(Buffer.byteLength(bodyStr, 'utf8'));
     }
 
-    if (this.transport.kind === 'http' && this.transport.bearerToken) {
+    if (!opts.omitAuth && this.transport.kind === 'http' && this.transport.bearerToken) {
       headers['Authorization'] = `Bearer ${this.transport.bearerToken}`;
     }
 

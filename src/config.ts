@@ -16,6 +16,13 @@ export interface HubConfig {
   allowedT3Versions: readonly string[];
   bootstrapToken: string | null;
   sessionTtlSeconds: number;
+  sessionAbsoluteTtlSeconds?: number;
+  sessionIdleTtlSeconds?: number;
+  stepUpTtlSeconds?: number;
+  sessionBindNode?: boolean;
+  authRateLimitPerMin?: number;
+  authFailLimitPerMin?: number;
+  cliLoginTtlSeconds?: number;
   auditWebhookUrl: string | null;
   allowLoopbackForTests: boolean;
   serveUi?: boolean;
@@ -40,7 +47,12 @@ export interface HubConfig {
 }
 
 const DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-const MAX_SESSION_TTL_SECONDS = 600; // Hard SPEC cap: <= 10 min
+export const DEFAULT_SESSION_ABSOLUTE_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+export const MAX_SESSION_ABSOLUTE_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+export const DEFAULT_SESSION_IDLE_TTL_SECONDS = 24 * 60 * 60; // 24 hours
+export const DEFAULT_STEP_UP_TTL_SECONDS = 10 * 60; // 10 minutes
+export const MAX_STEP_UP_TTL_SECONDS = 60 * 60; // 1 hour
+export const DEFAULT_CLI_LOGIN_TTL_SECONDS = 5 * 60; // 5 minutes
 
 export function parseMasterKeyMaterial(raw: Buffer | string): Buffer {
   if (Buffer.isBuffer(raw)) {
@@ -208,16 +220,61 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   assertValidCidrList(allowedLanCidrs, 'T3_HUB_ALLOWED_LAN_CIDRS');
   assertValidCidrList(denyCidrs, 'T3_HUB_DENY_CIDRS');
 
-  const ttlRaw = env['T3_HUB_SESSION_TTL_SECONDS'];
-  let sessionTtlSeconds = MAX_SESSION_TTL_SECONDS;
-  if (ttlRaw !== undefined && ttlRaw.trim() !== '') {
-    const parsed = Number.parseInt(ttlRaw, 10);
-    if (!Number.isFinite(parsed) || parsed < 30 || parsed > MAX_SESSION_TTL_SECONDS) {
+  const absTtlRaw =
+    env['T3_HUB_SESSION_ABSOLUTE_TTL_SECONDS'] ?? env['T3_HUB_SESSION_TTL_SECONDS'];
+  let sessionAbsoluteTtlSeconds = DEFAULT_SESSION_ABSOLUTE_TTL_SECONDS;
+  if (absTtlRaw !== undefined && absTtlRaw.trim() !== '') {
+    const parsed = Number.parseInt(absTtlRaw, 10);
+    if (!Number.isFinite(parsed) || parsed < 30 || parsed > MAX_SESSION_ABSOLUTE_TTL_SECONDS) {
       throw new Error(
-        `T3_HUB_SESSION_TTL_SECONDS must be between 30 and ${MAX_SESSION_TTL_SECONDS}`,
+        `T3_HUB_SESSION_ABSOLUTE_TTL_SECONDS (or T3_HUB_SESSION_TTL_SECONDS) must be between 30 and ${MAX_SESSION_ABSOLUTE_TTL_SECONDS}`,
       );
     }
-    sessionTtlSeconds = parsed;
+    sessionAbsoluteTtlSeconds = parsed;
+  }
+  const sessionTtlSeconds = sessionAbsoluteTtlSeconds;
+
+  const idleTtlRaw = env['T3_HUB_SESSION_IDLE_TTL_SECONDS'];
+  let sessionIdleTtlSeconds = Math.min(
+    DEFAULT_SESSION_IDLE_TTL_SECONDS,
+    sessionAbsoluteTtlSeconds,
+  );
+  if (idleTtlRaw !== undefined && idleTtlRaw.trim() !== '') {
+    const parsed = Number.parseInt(idleTtlRaw, 10);
+    if (!Number.isFinite(parsed) || parsed < 30 || parsed > sessionAbsoluteTtlSeconds) {
+      throw new Error(
+        `T3_HUB_SESSION_IDLE_TTL_SECONDS must be between 30 and ${sessionAbsoluteTtlSeconds}`,
+      );
+    }
+    sessionIdleTtlSeconds = parsed;
+  }
+
+  const stepUpTtlRaw = env['T3_HUB_STEP_UP_TTL_SECONDS'];
+  let stepUpTtlSeconds = Math.min(DEFAULT_STEP_UP_TTL_SECONDS, sessionAbsoluteTtlSeconds);
+  if (stepUpTtlRaw !== undefined && stepUpTtlRaw.trim() !== '') {
+    const parsed = Number.parseInt(stepUpTtlRaw, 10);
+    if (!Number.isFinite(parsed) || parsed < 30 || parsed > MAX_STEP_UP_TTL_SECONDS) {
+      throw new Error(
+        `T3_HUB_STEP_UP_TTL_SECONDS must be between 30 and ${MAX_STEP_UP_TTL_SECONDS}`,
+      );
+    }
+    stepUpTtlSeconds = Math.min(parsed, sessionAbsoluteTtlSeconds);
+  }
+
+  const bindNodeRaw = env['T3_HUB_SESSION_BIND_NODE']?.trim().toLowerCase();
+  const sessionBindNode =
+    bindNodeRaw === undefined || bindNodeRaw === ''
+      ? true
+      : bindNodeRaw !== '0' && bindNodeRaw !== 'false';
+
+  const cliLoginTtlRaw = env['T3_HUB_CLI_LOGIN_TTL_SECONDS'];
+  let cliLoginTtlSeconds = DEFAULT_CLI_LOGIN_TTL_SECONDS;
+  if (cliLoginTtlRaw !== undefined && cliLoginTtlRaw.trim() !== '') {
+    const parsed = Number.parseInt(cliLoginTtlRaw, 10);
+    if (!Number.isFinite(parsed) || parsed < 30 || parsed > 900) {
+      throw new Error('T3_HUB_CLI_LOGIN_TTL_SECONDS must be between 30 and 900');
+    }
+    cliLoginTtlSeconds = parsed;
   }
 
   const auditWebhookUrl = env['T3_HUB_AUDIT_WEBHOOK_URL']?.trim() || null;
@@ -303,6 +360,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     20,
     'T3_HUB_AGENT_AUTH_FAIL_LIMIT_PER_MIN',
   );
+  const authRateLimitPerMin = parsePositiveInt(
+    env['T3_HUB_AUTH_RATE_LIMIT_PER_MIN'],
+    20,
+    'T3_HUB_AUTH_RATE_LIMIT_PER_MIN',
+  );
+  const authFailLimitPerMin = parsePositiveInt(
+    env['T3_HUB_AUTH_FAIL_LIMIT_PER_MIN'],
+    10,
+    'T3_HUB_AUTH_FAIL_LIMIT_PER_MIN',
+  );
   const maxEndpointsPerEnv = parsePositiveInt(
     env['T3_HUB_MAX_ENDPOINTS_PER_ENV'],
     8,
@@ -364,6 +431,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     allowedT3Versions,
     bootstrapToken: loadBootstrapToken(env),
     sessionTtlSeconds,
+    sessionAbsoluteTtlSeconds,
+    sessionIdleTtlSeconds,
+    stepUpTtlSeconds,
+    sessionBindNode,
+    authRateLimitPerMin,
+    authFailLimitPerMin,
+    cliLoginTtlSeconds,
     auditWebhookUrl,
     allowLoopbackForTests,
     serveUi,

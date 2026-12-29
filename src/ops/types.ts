@@ -30,10 +30,13 @@ export interface Actor {
   scopes?: readonly AgentScope[];
   /**
    * For `passkey` actors: true when backed by a verified WebAuthn passkey session,
-   * false for read-only owner WhoIs requests before WebAuthn unlock.
+   * false for unauthenticated requests (which receive zero operational scopes).
    */
   authenticated?: boolean;
   sessionId?: string;
+  sessionKind?: 'browser' | 'cli';
+  elevatedUntil?: string | null;
+  isElevated?: boolean;
   tokenId?: string;
   nodeStableId?: string;
   peerIp?: string;
@@ -146,6 +149,7 @@ export interface OperationDescriptor {
   description: string;
   scope: AgentScope | 'public';
   ownerOnly?: boolean;
+  stepUpRequired?: boolean;
   mutating: boolean;
   destructive: boolean;
   supportsDryRun: boolean;

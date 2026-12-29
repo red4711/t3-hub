@@ -416,7 +416,11 @@ async function authenticateOwner(
     },
   });
   assert.equal(regVerify.status, 200, regVerify.text);
-  return { ...csrfHeaders, cookie: extractCookiePair(regVerify.headers['set-cookie']) };
+  return {
+    ...csrfHeaders,
+    'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+    cookie: extractCookiePair(regVerify.headers['set-cookie']),
+  };
 }
 
 describe('Stage 6 Audit Hardening Regression Suite (P0-1, P1-1..P1-5, P2-1..P2-7, P3s)', () => {

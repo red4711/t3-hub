@@ -196,15 +196,61 @@ export interface WebAuthnCredentialRecord {
   last_used_at: string | null;
 }
 
+export type SessionKind = 'browser' | 'cli';
+
 export interface WebAuthnSessionRecord {
   id: string;
   token_hash: string;
   owner_login: string;
   credential_id: string;
+  session_kind: SessionKind;
   created_at: string;
   expires_at: string;
+  absolute_expires_at: string;
+  elevated_until: string | null;
   last_seen_at: string;
   revoked_at: string | null;
+  revoked_reason: string | null;
+  bound_node_stable_id: string | null;
+  bound_node_name: string | null;
+  user_agent: string | null;
+  last_ip: string | null;
+}
+
+export type WebAuthnChallengeKind = 'register' | 'login' | 'step_up';
+
+export interface WebAuthnChallengeRecord {
+  id: string;
+  challenge: string;
+  owner_login: string;
+  kind: WebAuthnChallengeKind;
+  session_id: string | null;
+  label: string | null;
+  created_at: string;
+  expires_at: string;
+  consumed_at: string | null;
+}
+
+export type CliLoginStatus = 'pending' | 'approved' | 'denied' | 'consumed' | 'expired';
+
+export interface CliLoginRequestRecord {
+  id: string;
+  user_code: string;
+  verifier_hash: string;
+  owner_login: string;
+  requester_node_stable_id: string;
+  requester_node_name: string;
+  requester_ip: string;
+  client_label: string | null;
+  step_up_only: number;
+  status: CliLoginStatus;
+  approved_by_session_id: string | null;
+  approved_credential_id: string | null;
+  issued_session_id: string | null;
+  issued_token_enc: Uint8Array | null;
+  created_at: string;
+  expires_at: string;
+  resolved_at: string | null;
 }
 
 export interface AuditLogRecord {
@@ -453,14 +499,70 @@ CREATE TABLE IF NOT EXISTS webauthn_sessions (
   token_hash             TEXT UNIQUE NOT NULL,
   owner_login            TEXT NOT NULL,
   credential_id          TEXT NOT NULL REFERENCES webauthn_credentials(id) ON DELETE CASCADE,
+  session_kind           TEXT NOT NULL DEFAULT 'browser' CHECK (session_kind IN ('browser','cli')),
   created_at             TEXT NOT NULL,
   expires_at             TEXT NOT NULL,
+  absolute_expires_at    TEXT NOT NULL,
+  elevated_until         TEXT,
   last_seen_at           TEXT NOT NULL,
-  revoked_at             TEXT
+  revoked_at             TEXT,
+  revoked_reason         TEXT,
+  bound_node_stable_id   TEXT,
+  bound_node_name        TEXT,
+  user_agent             TEXT,
+  last_ip                TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_webauthn_sessions_expires
   ON webauthn_sessions(expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_webauthn_sessions_owner_active
+  ON webauthn_sessions(owner_login, revoked_at, expires_at);
+
+CREATE TABLE IF NOT EXISTS webauthn_challenges (
+  id                     TEXT PRIMARY KEY,
+  challenge              TEXT NOT NULL,
+  owner_login            TEXT NOT NULL,
+  kind                   TEXT NOT NULL CHECK (kind IN ('register','login','step_up')),
+  session_id             TEXT,
+  label                  TEXT,
+  created_at             TEXT NOT NULL,
+  expires_at             TEXT NOT NULL,
+  consumed_at            TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires
+  ON webauthn_challenges(expires_at);
+
+CREATE TABLE IF NOT EXISTS cli_login_requests (
+  id                       TEXT PRIMARY KEY,
+  user_code                TEXT NOT NULL,
+  verifier_hash            TEXT NOT NULL,
+  owner_login              TEXT NOT NULL,
+  requester_node_stable_id TEXT NOT NULL,
+  requester_node_name      TEXT NOT NULL,
+  requester_ip             TEXT NOT NULL,
+  client_label             TEXT,
+  step_up_only             INTEGER NOT NULL DEFAULT 0,
+  status                   TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','denied','consumed','expired')),
+  approved_by_session_id   TEXT,
+  approved_credential_id   TEXT,
+  issued_session_id        TEXT,
+  issued_token_enc         BLOB,
+  created_at               TEXT NOT NULL,
+  expires_at               TEXT NOT NULL,
+  resolved_at              TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_cli_login_requests_expires
+  ON cli_login_requests(expires_at);
+
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+  bucket_key             TEXT PRIMARY KEY,
+  window_start_ms        INTEGER NOT NULL,
+  count                  INTEGER NOT NULL,
+  updated_at             TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS environments (
   id                     TEXT PRIMARY KEY,
@@ -940,7 +1042,7 @@ export function toWorkerPoolDto(row: WorkerPoolRecord): WorkerPoolDto {
   };
 }
 
-export const CURRENT_SCHEMA_VERSION = 20;
+export const CURRENT_SCHEMA_VERSION = 21;
 
 export class HubDatabase {
   public readonly db: DatabaseSync;
@@ -1362,6 +1464,48 @@ export class HubDatabase {
     if (!meshEdgeColNames.has('override_expires_at')) {
       this.db.exec('ALTER TABLE mesh_edges ADD COLUMN override_expires_at TEXT;');
     }
+
+    // Schema v21 (Session/Login Hardening): additive columns on webauthn_sessions + durable
+    // webauthn_challenges, cli_login_requests, and auth_rate_limits tables.
+    const sessCols = this.db
+      .prepare('PRAGMA table_info(webauthn_sessions)')
+      .all() as unknown as Array<{ name: string }>;
+    const sessColNames = new Set(sessCols.map((c) => c.name));
+    if (!sessColNames.has('session_kind')) {
+      this.db.exec("ALTER TABLE webauthn_sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'browser';");
+    }
+    if (!sessColNames.has('absolute_expires_at')) {
+      this.db.exec('ALTER TABLE webauthn_sessions ADD COLUMN absolute_expires_at TEXT;');
+    }
+    if (!sessColNames.has('elevated_until')) {
+      this.db.exec('ALTER TABLE webauthn_sessions ADD COLUMN elevated_until TEXT;');
+    }
+    if (!sessColNames.has('revoked_reason')) {
+      this.db.exec('ALTER TABLE webauthn_sessions ADD COLUMN revoked_reason TEXT;');
+    }
+    if (!sessColNames.has('bound_node_stable_id')) {
+      this.db.exec('ALTER TABLE webauthn_sessions ADD COLUMN bound_node_stable_id TEXT;');
+    }
+    if (!sessColNames.has('bound_node_name')) {
+      this.db.exec('ALTER TABLE webauthn_sessions ADD COLUMN bound_node_name TEXT;');
+    }
+    if (!sessColNames.has('user_agent')) {
+      this.db.exec('ALTER TABLE webauthn_sessions ADD COLUMN user_agent TEXT;');
+    }
+    if (!sessColNames.has('last_ip')) {
+      this.db.exec('ALTER TABLE webauthn_sessions ADD COLUMN last_ip TEXT;');
+    }
+    // Backfill legacy rows so existing sessions remain bounded by their original expiry
+    this.db.exec(`
+      UPDATE webauthn_sessions
+      SET absolute_expires_at = expires_at
+      WHERE absolute_expires_at IS NULL;
+      UPDATE webauthn_sessions
+      SET session_kind = 'browser'
+      WHERE session_kind IS NULL OR session_kind = '';
+      CREATE INDEX IF NOT EXISTS idx_webauthn_sessions_owner_active
+        ON webauthn_sessions(owner_login, revoked_at, expires_at);
+    `);
 
     // H-42: Track schema version cleanly via PRAGMA user_version after all idempotent migrations
     this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
@@ -2348,48 +2492,540 @@ export class HubDatabase {
     tokenHash: string;
     ownerLogin: string;
     credentialId: string;
+    sessionKind?: SessionKind;
+    createdAt?: string;
     expiresAt: string;
+    absoluteExpiresAt?: string;
+    elevatedUntil?: string | null;
+    boundNodeStableId?: string | null;
+    boundNodeName?: string | null;
+    userAgent?: string | null;
+    lastIp?: string | null;
   }): void {
-    const now = new Date().toISOString();
+    const now = input.createdAt ?? new Date().toISOString();
+    const absExp = input.absoluteExpiresAt ?? input.expiresAt;
     this.db
       .prepare(`
         INSERT INTO webauthn_sessions (
-          id, token_hash, owner_login, credential_id, created_at, expires_at, last_seen_at, revoked_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+          id, token_hash, owner_login, credential_id, session_kind,
+          created_at, expires_at, absolute_expires_at, elevated_until,
+          last_seen_at, revoked_at, revoked_reason,
+          bound_node_stable_id, bound_node_name, user_agent, last_ip
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
       `)
-      .run(input.id, input.tokenHash, input.ownerLogin, input.credentialId, now, input.expiresAt, now);
+      .run(
+        input.id,
+        input.tokenHash,
+        input.ownerLogin,
+        input.credentialId,
+        input.sessionKind ?? 'browser',
+        now,
+        input.expiresAt,
+        absExp,
+        input.elevatedUntil ?? null,
+        now,
+        input.boundNodeStableId ?? null,
+        input.boundNodeName ?? null,
+        input.userAgent ?? null,
+        input.lastIp ?? null,
+      );
   }
 
-  public getActiveWebAuthnSessionByHash(tokenHash: string, nowIso = new Date().toISOString()): WebAuthnSessionRecord | null {
+  public getWebAuthnSessionByHash(tokenHash: string): WebAuthnSessionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM webauthn_sessions WHERE token_hash = ?')
+      .get(tokenHash) as unknown as WebAuthnSessionRecord | undefined;
+    return row ?? null;
+  }
+
+  public getWebAuthnSessionById(id: string): WebAuthnSessionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM webauthn_sessions WHERE id = ?')
+      .get(id) as unknown as WebAuthnSessionRecord | undefined;
+    return row ?? null;
+  }
+
+  public getActiveWebAuthnSessionByHash(
+    tokenHash: string,
+    nowIso = new Date().toISOString(),
+  ): WebAuthnSessionRecord | null {
     const row = this.db
       .prepare(`
         SELECT * FROM webauthn_sessions
         WHERE token_hash = ?
           AND revoked_at IS NULL
           AND expires_at > ?
+          AND (absolute_expires_at IS NULL OR absolute_expires_at > ?)
       `)
-      .get(tokenHash, nowIso) as unknown as WebAuthnSessionRecord | undefined;
+      .get(tokenHash, nowIso, nowIso) as unknown as WebAuthnSessionRecord | undefined;
     return row ?? null;
   }
 
-  public touchWebAuthnSession(id: string, lastSeenAt: string): void {
-    this.db
-      .prepare('UPDATE webauthn_sessions SET last_seen_at = ? WHERE id = ?')
-      .run(lastSeenAt, id);
+  public listActiveWebAuthnSessions(
+    ownerLogin: string,
+    nowIso = new Date().toISOString(),
+  ): WebAuthnSessionRecord[] {
+    return this.db
+      .prepare(`
+        SELECT * FROM webauthn_sessions
+        WHERE LOWER(owner_login) = LOWER(?)
+          AND revoked_at IS NULL
+          AND expires_at > ?
+          AND (absolute_expires_at IS NULL OR absolute_expires_at > ?)
+        ORDER BY last_seen_at DESC, created_at DESC
+      `)
+      .all(ownerLogin, nowIso, nowIso) as unknown as WebAuthnSessionRecord[];
   }
 
-  public revokeWebAuthnSession(tokenHash: string): boolean {
-    const now = new Date().toISOString();
+  public touchWebAuthnSession(
+    id: string,
+    lastSeenAt: string,
+    nextExpiresAt?: string,
+    lastIp?: string | null,
+  ): void {
+    if (nextExpiresAt !== undefined && lastIp !== undefined) {
+      this.db
+        .prepare(
+          'UPDATE webauthn_sessions SET last_seen_at = ?, expires_at = ?, last_ip = ? WHERE id = ?',
+        )
+        .run(lastSeenAt, nextExpiresAt, lastIp, id);
+    } else if (nextExpiresAt !== undefined) {
+      this.db
+        .prepare('UPDATE webauthn_sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?')
+        .run(lastSeenAt, nextExpiresAt, id);
+    } else {
+      this.db
+        .prepare('UPDATE webauthn_sessions SET last_seen_at = ? WHERE id = ?')
+        .run(lastSeenAt, id);
+    }
+  }
+
+  public revokeWebAuthnSession(
+    tokenHash: string,
+    reason = 'logout',
+    nowIso = new Date().toISOString(),
+  ): boolean {
     const res = this.db
-      .prepare('UPDATE webauthn_sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL')
-      .run(now, tokenHash);
+      .prepare(
+        'UPDATE webauthn_sessions SET revoked_at = ?, revoked_reason = ? WHERE token_hash = ? AND revoked_at IS NULL',
+      )
+      .run(nowIso, reason, tokenHash);
     return Number(res.changes) > 0;
+  }
+
+  public revokeWebAuthnSessionById(
+    id: string,
+    ownerLogin: string,
+    reason = 'user_revoked',
+    nowIso = new Date().toISOString(),
+  ): boolean {
+    const res = this.db
+      .prepare(
+        'UPDATE webauthn_sessions SET revoked_at = ?, revoked_reason = ? WHERE id = ? AND LOWER(owner_login) = LOWER(?) AND revoked_at IS NULL',
+      )
+      .run(nowIso, reason, id, ownerLogin);
+    return Number(res.changes) > 0;
+  }
+
+  public revokeOtherWebAuthnSessions(
+    ownerLogin: string,
+    exceptSessionId: string,
+    reason = 'revoke_others',
+    nowIso = new Date().toISOString(),
+  ): number {
+    const res = this.db
+      .prepare(
+        'UPDATE webauthn_sessions SET revoked_at = ?, revoked_reason = ? WHERE LOWER(owner_login) = LOWER(?) AND id != ? AND revoked_at IS NULL',
+      )
+      .run(nowIso, reason, ownerLogin, exceptSessionId);
+    return Number(res.changes);
+  }
+
+  public revokeAllWebAuthnSessions(
+    ownerLogin: string,
+    reason = 'revoke_all',
+    nowIso = new Date().toISOString(),
+  ): number {
+    const res = this.db
+      .prepare(
+        'UPDATE webauthn_sessions SET revoked_at = ?, revoked_reason = ? WHERE LOWER(owner_login) = LOWER(?) AND revoked_at IS NULL',
+      )
+      .run(nowIso, reason, ownerLogin);
+    return Number(res.changes);
+  }
+
+  public rotateWebAuthnSession(params: {
+    oldSessionId: string | null;
+    newSession: {
+      id: string;
+      tokenHash: string;
+      ownerLogin: string;
+      credentialId: string;
+      sessionKind?: SessionKind;
+      createdAt?: string;
+      expiresAt: string;
+      absoluteExpiresAt: string;
+      elevatedUntil?: string | null;
+      boundNodeStableId?: string | null;
+      boundNodeName?: string | null;
+      userAgent?: string | null;
+      lastIp?: string | null;
+    };
+    nowIso: string;
+  }): void {
+    this.transaction(() => {
+      if (params.oldSessionId) {
+        this.db
+          .prepare(
+            "UPDATE webauthn_sessions SET revoked_at = ?, revoked_reason = 'rotated' WHERE id = ? AND revoked_at IS NULL",
+          )
+          .run(params.nowIso, params.oldSessionId);
+      }
+      this.insertWebAuthnSession(params.newSession);
+    });
   }
 
   public pruneExpiredWebAuthnSessions(nowIso = new Date().toISOString()): number {
     const res = this.db
-      .prepare('DELETE FROM webauthn_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL')
+      .prepare(
+        'DELETE FROM webauthn_sessions WHERE expires_at <= ? OR (absolute_expires_at IS NOT NULL AND absolute_expires_at <= ?) OR revoked_at IS NOT NULL',
+      )
+      .run(nowIso, nowIso);
+    return Number(res.changes);
+  }
+
+  // ---- Durable WebAuthn Challenges (DB-backed) ----
+
+  public insertWebAuthnChallenge(input: {
+    id: string;
+    challenge: string;
+    ownerLogin: string;
+    kind: WebAuthnChallengeKind;
+    sessionId?: string | null;
+    label?: string | null;
+    createdAt: string;
+    expiresAt: string;
+    maxPending: number;
+  }): void {
+    this.transaction(() => {
+      // Prune expired or consumed challenges first
+      this.db
+        .prepare('DELETE FROM webauthn_challenges WHERE expires_at <= ? OR consumed_at IS NOT NULL')
+        .run(input.createdAt);
+
+      // Enforce hard cap by evicting oldest pending rows
+      const countRow = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM webauthn_challenges')
+        .get() as unknown as { cnt: number };
+      const overflow = Number(countRow.cnt) - input.maxPending + 1;
+      if (overflow > 0) {
+        this.db
+          .prepare(`
+            DELETE FROM webauthn_challenges
+            WHERE id IN (
+              SELECT id FROM webauthn_challenges
+              ORDER BY created_at ASC, rowid ASC
+              LIMIT ?
+            )
+          `)
+          .run(overflow);
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO webauthn_challenges (
+            id, challenge, owner_login, kind, session_id, label, created_at, expires_at, consumed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        `)
+        .run(
+          input.id,
+          input.challenge,
+          input.ownerLogin,
+          input.kind,
+          input.sessionId ?? null,
+          input.label ?? null,
+          input.createdAt,
+          input.expiresAt,
+        );
+    });
+  }
+
+  public consumeWebAuthnChallenge(params: {
+    id: string;
+    ownerLogin: string;
+    kind: WebAuthnChallengeKind;
+    nowIso: string;
+    expectedSessionId?: string | null;
+  }): { ok: true; record: WebAuthnChallengeRecord } | { ok: false; reason: 'not_found' | 'expired' | 'mismatch' } {
+    return this.transaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM webauthn_challenges WHERE id = ?')
+        .get(params.id) as unknown as WebAuthnChallengeRecord | undefined;
+      if (!row || row.consumed_at !== null) {
+        return { ok: false, reason: 'not_found' };
+      }
+      // Single-use: unconditionally consume on first attempt
+      this.db
+        .prepare('UPDATE webauthn_challenges SET consumed_at = ? WHERE id = ?')
+        .run(params.nowIso, params.id);
+
+      if (Date.parse(row.expires_at) < Date.parse(params.nowIso)) {
+        return { ok: false, reason: 'expired' };
+      }
+      if (
+        row.kind !== params.kind ||
+        row.owner_login.toLowerCase() !== params.ownerLogin.toLowerCase()
+      ) {
+        return { ok: false, reason: 'mismatch' };
+      }
+      if (params.expectedSessionId !== undefined && row.session_id !== params.expectedSessionId) {
+        return { ok: false, reason: 'mismatch' };
+      }
+      return { ok: true, record: row };
+    });
+  }
+
+  public countPendingWebAuthnChallenges(nowIso = new Date().toISOString()): number {
+    const row = this.db
+      .prepare(
+        'SELECT COUNT(*) AS cnt FROM webauthn_challenges WHERE consumed_at IS NULL AND expires_at > ?',
+      )
+      .get(nowIso) as unknown as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  public pruneExpiredWebAuthnChallenges(nowIso = new Date().toISOString()): number {
+    const res = this.db
+      .prepare('DELETE FROM webauthn_challenges WHERE expires_at <= ? OR consumed_at IS NOT NULL')
       .run(nowIso);
+    return Number(res.changes);
+  }
+
+  // ---- Durable CLI Passkey Login Requests ----
+
+  public insertCliLoginRequest(input: {
+    id: string;
+    userCode: string;
+    verifierHash: string;
+    ownerLogin: string;
+    requesterNodeStableId: string;
+    requesterNodeName: string;
+    requesterIp: string;
+    clientLabel?: string | null;
+    stepUpOnly?: boolean;
+    createdAt: string;
+    expiresAt: string;
+    maxPending?: number;
+  }): void {
+    const cap = input.maxPending ?? 50;
+    this.transaction(() => {
+      this.db
+        .prepare(
+          "DELETE FROM cli_login_requests WHERE expires_at <= ? OR status IN ('consumed','denied','expired')",
+        )
+        .run(input.createdAt);
+
+      const countRow = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM cli_login_requests WHERE status = 'pending'")
+        .get() as unknown as { cnt: number };
+      const overflow = Number(countRow.cnt) - cap + 1;
+      if (overflow > 0) {
+        this.db
+          .prepare(`
+            DELETE FROM cli_login_requests
+            WHERE id IN (
+              SELECT id FROM cli_login_requests
+              WHERE status = 'pending'
+              ORDER BY created_at ASC, rowid ASC
+              LIMIT ?
+            )
+          `)
+          .run(overflow);
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO cli_login_requests (
+            id, user_code, verifier_hash, owner_login,
+            requester_node_stable_id, requester_node_name, requester_ip,
+            client_label, step_up_only, status,
+            created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        `)
+        .run(
+          input.id,
+          input.userCode,
+          input.verifierHash,
+          input.ownerLogin,
+          input.requesterNodeStableId,
+          input.requesterNodeName,
+          input.requesterIp,
+          input.clientLabel ?? null,
+          input.stepUpOnly ? 1 : 0,
+          input.createdAt,
+          input.expiresAt,
+        );
+    });
+  }
+
+  public getCliLoginRequestById(id: string): CliLoginRequestRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM cli_login_requests WHERE id = ?')
+      .get(id) as unknown as CliLoginRequestRecord | undefined;
+    return row ?? null;
+  }
+
+  public approveCliLoginRequest(params: {
+    id: string;
+    ownerLogin: string;
+    approvedBySessionId: string;
+    approvedCredentialId: string;
+    issuedSessionId: string;
+    rawToken: string;
+    nowIso: string;
+  }): boolean {
+    const aad = `t3-hub:v1:cli_login_requests:${params.id}:token`;
+    const enc = encryptEnvelope(this.masterKey, Buffer.from(params.rawToken, 'utf8'), aad);
+    const res = this.db
+      .prepare(`
+        UPDATE cli_login_requests
+        SET status = 'approved',
+            approved_by_session_id = ?,
+            approved_credential_id = ?,
+            issued_session_id = ?,
+            issued_token_enc = ?,
+            resolved_at = ?
+        WHERE id = ?
+          AND LOWER(owner_login) = LOWER(?)
+          AND status = 'pending'
+          AND expires_at > ?
+      `)
+      .run(
+        params.approvedBySessionId,
+        params.approvedCredentialId,
+        params.issuedSessionId,
+        enc,
+        params.nowIso,
+        params.id,
+        params.ownerLogin,
+        params.nowIso,
+      );
+    return Number(res.changes) > 0;
+  }
+
+  public denyCliLoginRequest(id: string, ownerLogin: string, nowIso: string): boolean {
+    const res = this.db
+      .prepare(`
+        UPDATE cli_login_requests
+        SET status = 'denied',
+            issued_token_enc = NULL,
+            resolved_at = ?
+        WHERE id = ?
+          AND LOWER(owner_login) = LOWER(?)
+          AND status = 'pending'
+      `)
+      .run(nowIso, id, ownerLogin);
+    return Number(res.changes) > 0;
+  }
+
+  public consumeApprovedCliLoginRequest(
+    id: string,
+    nowIso: string,
+  ): { rawToken: string; issuedSessionId: string } | null {
+    return this.transaction(() => {
+      const row = this.db
+        .prepare(
+          "SELECT * FROM cli_login_requests WHERE id = ? AND status = 'approved' AND expires_at > ?",
+        )
+        .get(id, nowIso) as unknown as CliLoginRequestRecord | undefined;
+      if (!row || !row.issued_token_enc || !row.issued_session_id) {
+        return null;
+      }
+      const aad = `t3-hub:v1:cli_login_requests:${row.id}:token`;
+      const rawToken = decryptEnvelopeUtf8(this.masterKey, new Uint8Array(row.issued_token_enc), aad);
+      this.db
+        .prepare(
+          "UPDATE cli_login_requests SET status = 'consumed', issued_token_enc = NULL, resolved_at = ? WHERE id = ?",
+        )
+        .run(nowIso, id);
+      return { rawToken, issuedSessionId: row.issued_session_id };
+    });
+  }
+
+  // ---- Durable DB-Backed Auth Rate Limits ----
+
+  public consumeAuthRateLimit(
+    bucketKey: string,
+    nowMs: number,
+    windowMs: number,
+    limit: number,
+  ): { allowed: boolean; count: number; retryAfterSeconds: number } {
+    return this.transaction(() => {
+      const nowIso = new Date(nowMs).toISOString();
+      const row = this.db
+        .prepare('SELECT window_start_ms, count FROM auth_rate_limits WHERE bucket_key = ?')
+        .get(bucketKey) as unknown as { window_start_ms: number; count: number } | undefined;
+
+      if (!row || nowMs - Number(row.window_start_ms) >= windowMs) {
+        this.db
+          .prepare(`
+            INSERT INTO auth_rate_limits (bucket_key, window_start_ms, count, updated_at)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(bucket_key) DO UPDATE SET
+              window_start_ms = excluded.window_start_ms,
+              count = 1,
+              updated_at = excluded.updated_at
+          `)
+          .run(bucketKey, nowMs, nowIso);
+        return { allowed: true, count: 1, retryAfterSeconds: 0 };
+      }
+
+      const currentCount = Number(row.count);
+      if (currentCount >= limit) {
+        const remainingMs = Math.max(1000, windowMs - (nowMs - Number(row.window_start_ms)));
+        return {
+          allowed: false,
+          count: currentCount,
+          retryAfterSeconds: Math.ceil(remainingMs / 1000),
+        };
+      }
+
+      const nextCount = currentCount + 1;
+      this.db
+        .prepare('UPDATE auth_rate_limits SET count = ?, updated_at = ? WHERE bucket_key = ?')
+        .run(nextCount, nowIso, bucketKey);
+      return { allowed: true, count: nextCount, retryAfterSeconds: 0 };
+    });
+  }
+
+  public checkAuthRateLimit(
+    bucketKey: string,
+    nowMs: number,
+    windowMs: number,
+    limit: number,
+  ): { limited: boolean; retryAfterSeconds: number } {
+    const row = this.db
+      .prepare('SELECT window_start_ms, count FROM auth_rate_limits WHERE bucket_key = ?')
+      .get(bucketKey) as unknown as { window_start_ms: number; count: number } | undefined;
+    if (!row || nowMs - Number(row.window_start_ms) >= windowMs) {
+      return { limited: false, retryAfterSeconds: 0 };
+    }
+    if (Number(row.count) >= limit) {
+      const remainingMs = Math.max(1000, windowMs - (nowMs - Number(row.window_start_ms)));
+      return { limited: true, retryAfterSeconds: Math.ceil(remainingMs / 1000) };
+    }
+    return { limited: false, retryAfterSeconds: 0 };
+  }
+
+  public recordAuthRateLimitHit(bucketKey: string, nowMs: number, windowMs: number): void {
+    this.consumeAuthRateLimit(bucketKey, nowMs, windowMs, Number.MAX_SAFE_INTEGER);
+  }
+
+  public pruneAuthRateLimits(nowMs: number, maxAgeMs = 3_600_000): number {
+    const cutoff = nowMs - maxAgeMs;
+    const res = this.db
+      .prepare('DELETE FROM auth_rate_limits WHERE window_start_ms < ?')
+      .run(cutoff);
     return Number(res.changes);
   }
 
@@ -2938,6 +3574,11 @@ export class HubDatabase {
         )
         .run(pendingCutoffIso);
       const prunedWebAuthnSessions = this.pruneExpiredWebAuthnSessions(nowIso);
+      this.pruneExpiredWebAuthnChallenges(nowIso);
+      this.db
+        .prepare("DELETE FROM cli_login_requests WHERE expires_at <= ? OR status IN ('consumed','denied','expired')")
+        .run(nowIso);
+      this.pruneAuthRateLimits(effectiveNowMs);
       return {
         prunedAuditLogs: Number(auditRes.changes),
         prunedCompletedPendingActions: Number(pendingRes.changes),

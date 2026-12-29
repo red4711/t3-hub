@@ -9,9 +9,12 @@ import type {
 import type { AuditLogger } from './audit.ts';
 import { UrlGuardError, type DnsLookupFn } from './auth/url-guard.ts';
 import {
+  CLI_CEREMONY_HEADER_NAME,
+  CLI_SESSION_TOKEN_PREFIX,
   STRICT_SECURITY_HEADERS,
   WebAuthnService,
   buildClearSessionCookie,
+  sanitizeUserAgent,
   verifyCsrfAndOrigin,
 } from './auth/webauthn.ts';
 import {
@@ -82,7 +85,29 @@ function decodePathParam(raw: string): string {
 function isWebAuthnRoute(pathname: string): boolean {
   return (
     pathname.startsWith('/hub/api/v1/auth/webauthn/') ||
+    pathname.startsWith('/hub/api/v1/auth/cli/') ||
+    pathname.startsWith('/hub/api/v1/auth/sessions') ||
+    pathname === '/hub/api/v1/auth/passkeys' ||
     pathname === '/hub/api/v1/auth/logout'
+  );
+}
+
+function isCliSessionAllowedAuthRoute(pathname: string): boolean {
+  return (
+    pathname === '/hub/api/v1/auth/status' ||
+    pathname === '/hub/api/v1/auth/whoami' ||
+    pathname === '/hub/api/v1/auth/logout' ||
+    pathname === '/hub/api/v1/auth/sessions' ||
+    pathname === '/hub/api/v1/auth/sessions/revoke-others' ||
+    /^\/hub\/api\/v1\/auth\/sessions\/[^/]+$/.test(pathname) ||
+    pathname === '/hub/api/v1/auth/passkeys'
+  );
+}
+
+function isCliPreAuthCeremonyRoute(method: string, pathname: string): boolean {
+  return (
+    method === 'POST' &&
+    (pathname === '/hub/api/v1/auth/cli/start' || pathname === '/hub/api/v1/auth/cli/poll')
   );
 }
 
@@ -378,6 +403,7 @@ export class HubServer {
       }
       this.boundSocketPath = null;
     }
+    this.webauthn.close();
     if (this.ownsCore) {
       await this.core.close();
     }
@@ -570,11 +596,11 @@ export class HubServer {
         return;
       }
 
-      // Bearer tokens are strictly confined to Control-Plane API routes (never Web UI or WebAuthn)
-      if (!pathname.startsWith('/hub/api/v1/') || isWebAuthnRoute(pathname)) {
+      // Bearer tokens are strictly confined to Control-Plane API routes (never Web UI)
+      if (!pathname.startsWith('/hub/api/v1/')) {
         this.audit.record({
           actor: whoisRes?.nodeName || peerIp,
-          action: 'auth.agent_token',
+          action: 'auth.bearer',
           target: pathname,
           outcome: 'denied',
           detail: { reason: 'bearer_not_allowed_on_route', peerIp },
@@ -590,7 +616,7 @@ export class HubServer {
       if (!whoisRes) {
         this.audit.record({
           actor: peerIp,
-          action: 'auth.agent_token',
+          action: 'auth.bearer',
           target: pathname,
           outcome: 'denied',
           detail: { reason: 'whois_not_found', peerIp },
@@ -599,7 +625,7 @@ export class HubServer {
           error: 'forbidden',
           coreCode: 'FORBIDDEN',
           reason: 'whois_not_found',
-          message: 'Tailscale WhoIs identity is required for agent tokens',
+          message: 'Tailscale WhoIs identity is required for bearer authentication',
         });
         return;
       }
@@ -622,8 +648,226 @@ export class HubServer {
         return;
       }
 
+      const rawBearer = bearerMatch[1];
+
+      // ---- Path 1A: Human CLI Passkey Session Bearer Token (`t3s_...`) ----
+      if (rawBearer.startsWith(CLI_SESSION_TOKEN_PREFIX)) {
+        if (isWebAuthnRoute(pathname) && !isCliSessionAllowedAuthRoute(pathname)) {
+          this.audit.record({
+            actor: whoisRes.nodeName || peerIp,
+            action: 'auth.cli_session',
+            target: pathname,
+            outcome: 'denied',
+            detail: { reason: 'bearer_not_allowed_on_route', peerIp },
+          });
+          this.sendJson(res, 403, {
+            error: 'bearer_not_allowed_on_route',
+            coreCode: 'FORBIDDEN',
+            message: 'CLI session bearer token is not allowed on this route',
+          });
+          return;
+        }
+
+        const ownerDecision = authorizeOwnerWhoIs(whoisRes, this.config);
+        if (!ownerDecision.authorized || !ownerDecision.actor) {
+          this.audit.record({
+            actor: ownerDecision.actor ?? peerIp,
+            action: 'auth.cli_session',
+            target: pathname,
+            outcome: 'denied',
+            detail: { reason: ownerDecision.reason ?? 'whois_denied', peerIp },
+          });
+          this.sendJson(res, 403, {
+            error: 'forbidden',
+            coreCode: 'FORBIDDEN',
+            reason: ownerDecision.reason ?? 'whois_denied',
+          });
+          return;
+        }
+        const ownerActor = ownerDecision.actor;
+
+        const failLimited = this.webauthn.isAuthFailureRateLimited(peerIp);
+        if (failLimited.limited) {
+          res.setHeader('Retry-After', String(failLimited.retryAfterSeconds));
+          this.audit.record({
+            actor: ownerActor,
+            action: 'auth.rate_limited',
+            target: pathname,
+            outcome: 'denied',
+            detail: { bucket: 'cli_session_fail', peerIp, retryAfterSeconds: failLimited.retryAfterSeconds },
+          });
+          this.sendJson(res, 429, {
+            error: 'rate_limited',
+            coreCode: 'UPSTREAM_ERROR',
+            message: 'Too many failed authentication attempts',
+          });
+          return;
+        }
+
+        const cliCheck = this.webauthn.validateCliSessionTokenDetailed(rawBearer, ownerActor, {
+          nodeStableId: whoisRes.nodeStableId,
+          peerIp,
+        });
+        if (!cliCheck.session) {
+          this.webauthn.recordAuthFailure(peerIp);
+          this.audit.record({
+            actor: ownerActor,
+            action: 'auth.session.denied',
+            target: pathname,
+            outcome: 'denied',
+            detail: {
+              sessionKind: 'cli',
+              reason: cliCheck.reason ?? 'invalid_session',
+              peerIp,
+              nodeStableId: whoisRes.nodeStableId,
+            },
+          });
+          const errCode =
+            cliCheck.reason === 'idle_expired' || cliCheck.reason === 'absolute_expired'
+              ? 'session_expired'
+              : 'session_required';
+          this.sendJson(res, 401, {
+            error: errCode,
+            coreCode: 'UNAUTHORIZED',
+            reason: cliCheck.reason ?? 'invalid_session',
+            message:
+              errCode === 'session_expired'
+                ? 'CLI session has expired; run "t3-hub login" to sign in again'
+                : 'Valid CLI passkey session required; run "t3-hub login"',
+          });
+          return;
+        }
+
+        const cliSession = cliCheck.session;
+        const isElevated = this.webauthn.isSessionElevated(cliSession);
+
+        try {
+          if (
+            method === 'GET' &&
+            (pathname === '/hub/api/v1/auth/status' || pathname === '/hub/api/v1/auth/whoami')
+          ) {
+            this.sendJson(res, 200, {
+              authenticated: true,
+              authKind: 'passkey',
+              sessionKind: 'cli',
+              actor: ownerActor,
+              scopes: [...AGENT_SCOPES],
+              tokenId: null,
+              tokenLabel: null,
+              nodeName: whoisRes.nodeName || null,
+              ownerLogin: ownerActor,
+              hasPasskeys: this.webauthn.hasRegisteredPasskeys(),
+              passkeyCount: this.webauthn.listPasskeys(ownerActor).length,
+              sessionId: cliSession.id,
+              sessionExpiresAt: cliSession.expires_at,
+              sessionAbsoluteExpiresAt: cliSession.absolute_expires_at,
+              elevatedUntil: cliSession.elevated_until,
+              isElevated,
+              stepUpTtlSeconds: this.webauthn.stepUpTtlSeconds,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === '/hub/api/v1/auth/logout') {
+            const revoked = this.webauthn.revokeSessionByRawToken(rawBearer, 'logout');
+            this.audit.record({
+              actor: ownerActor,
+              action: 'auth.logout',
+              target: revoked.sessionId,
+              outcome: 'ok',
+              detail: { sessionKind: 'cli', peerIp },
+            });
+            this.sendJson(res, 200, { ok: true, revoked: revoked.revoked });
+            return;
+          }
+
+          if (method === 'GET' && pathname === '/hub/api/v1/auth/sessions') {
+            this.sendJson(res, 200, {
+              sessions: this.webauthn.listActiveSessions(ownerActor, cliSession.id),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === '/hub/api/v1/auth/sessions/revoke-others') {
+            const revokedCount = this.webauthn.revokeOtherSessions(
+              ownerActor,
+              cliSession.id,
+              'revoke_others',
+            );
+            this.audit.record({
+              actor: ownerActor,
+              action: 'auth.session.revoke_others',
+              target: cliSession.id,
+              outcome: 'ok',
+              detail: { revokedCount, sessionKind: 'cli' },
+            });
+            this.sendJson(res, 200, { ok: true, revokedCount });
+            return;
+          }
+
+          const cliSessDelMatch = /^\/hub\/api\/v1\/auth\/sessions\/([^/]+)$/.exec(pathname);
+          if (method === 'DELETE' && cliSessDelMatch?.[1]) {
+            const targetId = decodePathParam(cliSessDelMatch[1]);
+            const revoked = this.webauthn.revokeSessionById(targetId, ownerActor, 'user_revoked');
+            this.audit.record({
+              actor: ownerActor,
+              action: 'auth.session.revoke',
+              target: targetId,
+              outcome: revoked ? 'ok' : 'error',
+              detail: { revoked, sessionKind: 'cli' },
+            });
+            if (!revoked) {
+              this.sendJson(res, 404, { error: 'session_not_found', coreCode: 'NOT_FOUND' });
+              return;
+            }
+            this.sendJson(res, 200, { ok: true, revoked: true, sessionId: targetId });
+            return;
+          }
+
+          if (method === 'GET' && pathname === '/hub/api/v1/auth/passkeys') {
+            this.sendJson(res, 200, { passkeys: this.webauthn.listPasskeys(ownerActor) });
+            return;
+          }
+
+          const cliActor: Actor = {
+            kind: 'passkey',
+            id: ownerActor,
+            authenticated: true,
+            sessionId: cliSession.id,
+            sessionKind: 'cli',
+            elevatedUntil: cliSession.elevated_until,
+            isElevated,
+            nodeName: whoisRes.nodeName || undefined,
+            nodeStableId: whoisRes.nodeStableId || undefined,
+            peerIp,
+          };
+
+          await this.dispatchApiOperation(req, res, method, pathname, parsedUrl, cliActor);
+        } catch (err) {
+          this.handleRouteError(res, ownerActor, method, pathname, err);
+        }
+        return;
+      }
+
+      // ---- Path 1B: Scoped Agent API Token (`t3h_...`) ----
+      if (isWebAuthnRoute(pathname)) {
+        this.audit.record({
+          actor: whoisRes.nodeName || peerIp,
+          action: 'auth.agent_token',
+          target: pathname,
+          outcome: 'denied',
+          detail: { reason: 'bearer_not_allowed_on_route', peerIp },
+        });
+        this.sendJson(res, 403, {
+          error: 'bearer_not_allowed_on_route',
+          coreCode: 'FORBIDDEN',
+          message: 'Bearer authentication is not allowed on this route',
+        });
+        return;
+      }
+
       const verified = this.core.agentTokens.verifyBearerToken(
-        bearerMatch[1],
+        rawBearer,
         whoisRes,
         isMutating,
       );
@@ -665,7 +909,7 @@ export class HubServer {
       return;
     }
 
-    // ---- Existing Owner WhoIs + WebAuthn Browser Branch (Zero Security Regression) ----
+    // ---- Owner WhoIs + WebAuthn Passkey Branch ----
     const decision = authorizeOwnerWhoIs(whoisRes, this.config);
     if (!decision.authorized || !decision.actor) {
       this.audit.record({
@@ -680,7 +924,8 @@ export class HubServer {
     }
     const ownerActor = decision.actor;
 
-    // ---- Optional Static Strict-CSP Web UI (/hub) ----
+    // ---- Optional Static Strict-CSP Web UI Shell (/hub) ----
+    // Note: UI shell contains zero fleet data; all API data is strictly gated behind a valid passkey session.
     if (isUiRoute) {
       const uiAdapter = await this.getUiAdapter();
       if (uiAdapter.serve(pathname, res)) {
@@ -688,150 +933,575 @@ export class HubServer {
       }
     }
 
-    // Layer 3 Auth: Strict Origin + Sec-Fetch-Site + CSRF header on all mutating browser routes
+    // ---- Non-Browser CLI Passkey Login Ceremony Endpoints (start / poll) ----
+    if (isCliPreAuthCeremonyRoute(method, pathname)) {
+      if (hasSessionCookie(req)) {
+        this.sendJson(res, 400, {
+          error: 'cookie_forbidden_on_cli_ceremony',
+          coreCode: 'VALIDATION',
+          message: 'Browser session cookies are not allowed on CLI login ceremony endpoints',
+        });
+        return;
+      }
+      const originHeader = req.headers['origin'];
+      if (typeof originHeader === 'string' && originHeader !== this.config.origin) {
+        this.sendJson(res, 403, { error: 'csrf_check_failed', reason: 'invalid_origin' });
+        return;
+      }
+      const fetchSite = req.headers['sec-fetch-site'];
+      if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        this.sendJson(res, 403, { error: 'csrf_check_failed', reason: 'invalid_sec_fetch_site' });
+        return;
+      }
+      if (req.headers[CLI_CEREMONY_HEADER_NAME] !== '1') {
+        this.sendJson(res, 403, {
+          error: 'csrf_check_failed',
+          reason: 'missing_cli_ceremony_header',
+        });
+        return;
+      }
+
+      const isPoll = pathname === '/hub/api/v1/auth/cli/poll';
+      const rl = this.webauthn.consumeRateLimit(
+        isPoll ? 'cli_poll' : 'cli_start',
+        peerIp,
+        isPoll ? Math.max(60, this.webauthn.authRateLimitPerMin * 3) : this.webauthn.authRateLimitPerMin,
+      );
+      if (!rl.allowed) {
+        res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+        this.audit.record({
+          actor: ownerActor,
+          action: 'auth.rate_limited',
+          target: pathname,
+          outcome: 'denied',
+          detail: { bucket: isPoll ? 'cli_poll' : 'cli_start', peerIp, retryAfterSeconds: rl.retryAfterSeconds },
+        });
+        this.sendJson(res, 429, {
+          error: 'rate_limited',
+          coreCode: 'UPSTREAM_ERROR',
+          message: 'Too many CLI login requests; retry shortly',
+        });
+        return;
+      }
+
+      try {
+        const body = await this.readJsonBody(req);
+        if (!isPoll) {
+          if (typeof body['verifierHash'] !== 'string') {
+            throw new RedactedError('invalid_payload', 'verifierHash is required', 400);
+          }
+          const started = this.webauthn.startCliLogin({
+            ownerLogin: ownerActor,
+            verifierHash: body['verifierHash'],
+            nodeStableId: whoisRes?.nodeStableId || '',
+            nodeName: whoisRes?.nodeName || peerIp,
+            peerIp,
+            clientLabel: typeof body['label'] === 'string' ? body['label'] : undefined,
+            stepUpOnly: body['stepUp'] === true,
+          });
+          this.audit.record({
+            actor: ownerActor,
+            action: 'auth.cli_login.start',
+            target: started.requestId,
+            outcome: 'ok',
+            detail: { nodeName: whoisRes?.nodeName || null, peerIp, stepUp: body['stepUp'] === true },
+          });
+          this.sendJson(res, 201, started);
+          return;
+        }
+
+        if (typeof body['requestId'] !== 'string' || typeof body['verifier'] !== 'string') {
+          throw new RedactedError('invalid_payload', 'requestId and verifier are required', 400);
+        }
+        const pollRes = this.webauthn.pollCliLogin({
+          requestId: body['requestId'],
+          verifier: body['verifier'],
+          ownerLogin: ownerActor,
+          nodeStableId: whoisRes?.nodeStableId || '',
+        });
+        if (pollRes.status === 'approved') {
+          this.audit.record({
+            actor: ownerActor,
+            action: 'auth.cli_login.complete',
+            target: pollRes.sessionId,
+            outcome: 'ok',
+            detail: { requestId: body['requestId'], nodeName: whoisRes?.nodeName || null, peerIp },
+          });
+        }
+        this.sendJson(res, 200, pollRes);
+        return;
+      } catch (err) {
+        this.handleRouteError(res, ownerActor, method, pathname, err);
+        return;
+      }
+    }
+
+    const sessionContext = {
+      nodeStableId: whoisRes?.nodeStableId || null,
+      nodeName: whoisRes?.nodeName || null,
+      userAgent: sanitizeUserAgent(req.headers['user-agent']),
+      peerIp,
+    };
+
+    const sessionCheck = this.webauthn.validateSessionFromRequestDetailed(req, ownerActor, {
+      nodeStableId: sessionContext.nodeStableId,
+      peerIp,
+    });
+    const activeSession = sessionCheck.session;
+    const activeCsrfToken = activeSession
+      ? this.webauthn.computeSessionCsrfToken(activeSession)
+      : null;
+
+    // Layer 3 Auth: Strict Origin + Sec-Fetch-Site + Per-Session CSRF Token on all mutating browser routes
     if (isMutating) {
-      const csrf = verifyCsrfAndOrigin(req, this.config.origin);
+      const csrf = verifyCsrfAndOrigin(req, this.config.origin, activeCsrfToken);
       if (!csrf.ok) {
         this.audit.record({
           actor: ownerActor,
           action: `csrf.${method.toLowerCase()}`,
           target: pathname,
           outcome: 'denied',
-          detail: { reason: csrf.reason },
+          detail: { reason: csrf.reason, authenticated: activeSession !== null },
         });
         this.sendJson(res, 403, { error: 'csrf_check_failed', reason: csrf.reason });
         return;
       }
     }
 
-    const activeSession = this.webauthn.validateSessionFromRequest(req, ownerActor);
+    const enforceAuthRateLimit = (bucket: string): boolean => {
+      const rl = this.webauthn.consumeRateLimit(bucket, peerIp);
+      if (!rl.allowed) {
+        res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+        this.audit.record({
+          actor: ownerActor,
+          action: 'auth.rate_limited',
+          target: pathname,
+          outcome: 'denied',
+          detail: { bucket, peerIp, retryAfterSeconds: rl.retryAfterSeconds },
+        });
+        this.sendJson(res, 429, {
+          error: 'rate_limited',
+          coreCode: 'UPSTREAM_ERROR',
+          message: 'Too many authentication requests; retry shortly',
+        });
+        return false;
+      }
+      return true;
+    };
+
+    const enforceAuthFailLimit = (): boolean => {
+      const fl = this.webauthn.isAuthFailureRateLimited(peerIp);
+      if (fl.limited) {
+        res.setHeader('Retry-After', String(fl.retryAfterSeconds));
+        this.audit.record({
+          actor: ownerActor,
+          action: 'auth.rate_limited',
+          target: pathname,
+          outcome: 'denied',
+          detail: { bucket: 'auth_fail', peerIp, retryAfterSeconds: fl.retryAfterSeconds },
+        });
+        this.sendJson(res, 429, {
+          error: 'rate_limited',
+          coreCode: 'UPSTREAM_ERROR',
+          message: 'Too many failed authentication attempts; retry shortly',
+        });
+        return false;
+      }
+      return true;
+    };
 
     try {
-      // ---- Browser WebAuthn Ceremony Routes (HTTP-layer session management) ----
+      // ---- Unauthenticated-Allowed Auth Status & Login Ceremony Endpoints (Minimal Surface) ----
       if (
         method === 'GET' &&
         (pathname === '/hub/api/v1/auth/status' || pathname === '/hub/api/v1/auth/whoami')
       ) {
+        const hasPasskeys = this.webauthn.hasRegisteredPasskeys();
+        if (!activeSession) {
+          if (hasSessionCookie(req)) {
+            res.setHeader('Set-Cookie', buildClearSessionCookie());
+          }
+          this.sendJson(res, 200, {
+            authenticated: false,
+            authKind: 'passkey',
+            sessionKind: null,
+            actor: null,
+            scopes: [],
+            tokenId: null,
+            tokenLabel: null,
+            nodeName: null,
+            ownerLogin: ownerActor,
+            hasPasskeys,
+            bootstrapRequired: !hasPasskeys,
+            passkeyCount: null,
+            sessionId: null,
+            sessionExpiresAt: null,
+            sessionAbsoluteExpiresAt: null,
+            elevatedUntil: null,
+            isElevated: false,
+            stepUpTtlSeconds: this.webauthn.stepUpTtlSeconds,
+            csrfToken: null,
+          });
+          return;
+        }
+        const isElevated = this.webauthn.isSessionElevated(activeSession);
         this.sendJson(res, 200, {
-          authenticated: activeSession !== null,
+          authenticated: true,
           authKind: 'passkey',
+          sessionKind: 'browser',
           actor: ownerActor,
-          scopes: activeSession !== null ? [...AGENT_SCOPES] : ['read'],
+          scopes: [...AGENT_SCOPES],
           tokenId: null,
           tokenLabel: null,
           nodeName: whoisRes?.nodeName || null,
           ownerLogin: ownerActor,
-          hasPasskeys: this.webauthn.hasRegisteredPasskeys(),
-          sessionExpiresAt: activeSession?.expires_at ?? null,
+          hasPasskeys,
+          bootstrapRequired: false,
+          passkeyCount: this.webauthn.listPasskeys(ownerActor).length,
+          sessionId: activeSession.id,
+          sessionExpiresAt: activeSession.expires_at,
+          sessionAbsoluteExpiresAt: activeSession.absolute_expires_at,
+          elevatedUntil: activeSession.elevated_until,
+          isElevated,
+          stepUpTtlSeconds: this.webauthn.stepUpTtlSeconds,
+          csrfToken: activeCsrfToken,
         });
         return;
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/register/options') {
+        if (!enforceAuthRateLimit('register_options')) return;
         const body = await this.readJsonBody(req);
-        const result = await this.webauthn.startRegistration({
-          ownerLogin: ownerActor,
-          label: typeof body['label'] === 'string' ? body['label'] : undefined,
-          bootstrapToken:
-            typeof body['bootstrapToken'] === 'string' ? body['bootstrapToken'] : undefined,
-          activeSession,
-        });
-        this.sendJson(res, 200, result);
+        try {
+          const result = await this.webauthn.startRegistration({
+            ownerLogin: ownerActor,
+            label: typeof body['label'] === 'string' ? body['label'] : undefined,
+            bootstrapToken:
+              typeof body['bootstrapToken'] === 'string' ? body['bootstrapToken'] : undefined,
+            activeSession,
+          });
+          this.sendJson(res, 200, result);
+        } catch (err) {
+          this.webauthn.recordAuthFailure(peerIp);
+          throw err;
+        }
         return;
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/register/verify') {
+        if (!enforceAuthRateLimit('register_verify')) return;
+        if (!enforceAuthFailLimit()) return;
         const body = await this.readJsonBody(req);
         if (typeof body['challengeId'] !== 'string' || !body['response']) {
           throw new RedactedError('invalid_payload', 'challengeId and response are required', 400);
         }
-        const result = await this.webauthn.finishRegistration({
-          ownerLogin: ownerActor,
-          challengeId: body['challengeId'],
-          response: body['response'] as RegistrationResponseJSON,
-          label: typeof body['label'] === 'string' ? body['label'] : undefined,
-        });
-        this.audit.record({
-          actor: ownerActor,
-          action: 'auth.webauthn.register',
-          target: result.credentialId,
-          outcome: 'ok',
-        });
-        res.setHeader('Set-Cookie', result.session.setCookie);
-        this.sendJson(res, 200, {
-          verified: true,
-          credentialId: result.credentialId,
-          sessionExpiresAt: result.session.session.expires_at,
-        });
+        try {
+          const result = await this.webauthn.finishRegistration({
+            ownerLogin: ownerActor,
+            challengeId: body['challengeId'],
+            response: body['response'] as RegistrationResponseJSON,
+            label: typeof body['label'] === 'string' ? body['label'] : undefined,
+            previousSessionId: activeSession?.id ?? null,
+            context: sessionContext,
+          });
+          this.audit.record({
+            actor: ownerActor,
+            action: 'auth.webauthn.register',
+            target: result.credentialId,
+            outcome: 'ok',
+            detail: {
+              sessionId: result.session.session.id,
+              rotatedPreviousSession: result.session.rotatedPreviousSession,
+              nodeName: sessionContext.nodeName,
+              peerIp,
+            },
+          });
+          res.setHeader('Set-Cookie', result.session.setCookie);
+          this.sendJson(res, 200, {
+            verified: true,
+            credentialId: result.credentialId,
+            sessionId: result.session.session.id,
+            sessionExpiresAt: result.session.session.expires_at,
+            sessionAbsoluteExpiresAt: result.session.session.absolute_expires_at,
+            elevatedUntil: result.session.session.elevated_until,
+            isElevated: true,
+            csrfToken: result.session.csrfToken,
+          });
+        } catch (err) {
+          this.webauthn.recordAuthFailure(peerIp);
+          throw err;
+        }
         return;
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/login/options') {
+        if (!enforceAuthRateLimit('login_options')) return;
         const result = await this.webauthn.startAuthentication(ownerActor);
         this.sendJson(res, 200, result);
         return;
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/login/verify') {
+        if (!enforceAuthRateLimit('login_verify')) return;
+        if (!enforceAuthFailLimit()) return;
         const body = await this.readJsonBody(req);
         if (typeof body['challengeId'] !== 'string' || !body['response']) {
           throw new RedactedError('invalid_payload', 'challengeId and response are required', 400);
         }
-        const result = await this.webauthn.finishAuthentication({
-          ownerLogin: ownerActor,
-          challengeId: body['challengeId'],
-          response: body['response'] as AuthenticationResponseJSON,
-        });
-        this.audit.record({
-          actor: ownerActor,
-          action: 'auth.webauthn.login',
-          target: result.credentialId,
-          outcome: 'ok',
-        });
-        res.setHeader('Set-Cookie', result.session.setCookie);
-        this.sendJson(res, 200, {
-          verified: true,
-          credentialId: result.credentialId,
-          sessionExpiresAt: result.session.session.expires_at,
-        });
+        try {
+          const result = await this.webauthn.finishAuthentication({
+            ownerLogin: ownerActor,
+            challengeId: body['challengeId'],
+            response: body['response'] as AuthenticationResponseJSON,
+            previousSessionId: activeSession?.id ?? null,
+            context: sessionContext,
+          });
+          this.audit.record({
+            actor: ownerActor,
+            action: 'auth.webauthn.login',
+            target: result.credentialId,
+            outcome: 'ok',
+            detail: {
+              sessionId: result.session.session.id,
+              rotatedPreviousSession: result.session.rotatedPreviousSession,
+              nodeName: sessionContext.nodeName,
+              peerIp,
+            },
+          });
+          res.setHeader('Set-Cookie', result.session.setCookie);
+          this.sendJson(res, 200, {
+            verified: true,
+            credentialId: result.credentialId,
+            sessionId: result.session.session.id,
+            sessionExpiresAt: result.session.session.expires_at,
+            sessionAbsoluteExpiresAt: result.session.session.absolute_expires_at,
+            elevatedUntil: result.session.session.elevated_until,
+            isElevated: true,
+            csrfToken: result.session.csrfToken,
+          });
+        } catch (err) {
+          this.webauthn.recordAuthFailure(peerIp);
+          throw err;
+        }
         return;
       }
 
       if (method === 'POST' && pathname === '/hub/api/v1/auth/logout') {
-        this.webauthn.revokeSessionFromRequest(req);
+        const revoked = this.webauthn.revokeSessionFromRequest(req, 'logout');
         this.audit.record({
           actor: ownerActor,
           action: 'auth.logout',
+          target: revoked.sessionId,
           outcome: 'ok',
+          detail: { sessionKind: 'browser', revoked: revoked.revoked, peerIp },
         });
         res.setHeader('Set-Cookie', buildClearSessionCookie());
-        this.sendJson(res, 200, { ok: true });
+        this.sendJson(res, 200, { ok: true, revoked: revoked.revoked });
         return;
       }
 
-      // Layer 2 Auth: Mandatory WebAuthn session for all remaining mutating browser routes
-      if (isMutating && !activeSession) {
+      // ---- HARD DOOR GATE: Mandatory Authenticated Passkey Session for ALL Remaining API Routes (GET + Mutating!) ----
+      if (!activeSession) {
+        if (hasSessionCookie(req)) {
+          res.setHeader('Set-Cookie', buildClearSessionCookie());
+        }
+        const reason = sessionCheck.reason ?? 'missing';
         this.audit.record({
           actor: ownerActor,
-          action: `webauthn.${method.toLowerCase()}`,
+          action: 'auth.session.denied',
           target: pathname,
           outcome: 'denied',
-          detail: { reason: 'webauthn_session_required' },
+          detail: {
+            method,
+            reason,
+            peerIp,
+            nodeStableId: sessionContext.nodeStableId,
+          },
         });
+        const errCode =
+          reason === 'idle_expired' || reason === 'absolute_expired'
+            ? 'session_expired'
+            : 'session_required';
         this.sendJson(res, 401, {
-          error: 'webauthn_required',
+          error: errCode,
           coreCode: 'UNAUTHORIZED',
-          message: 'Active WebAuthn passkey session required for state-changing requests',
+          reason,
+          message:
+            errCode === 'session_expired'
+              ? 'Passkey session expired; sign in again'
+              : 'Authenticated passkey session required',
         });
+        return;
+      }
+
+      // ---- Authenticated-Only Step-Up, Session Management & CLI Approval Routes ----
+      if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/step-up/options') {
+        if (!enforceAuthRateLimit('step_up_options')) return;
+        const result = await this.webauthn.startStepUp(ownerActor, activeSession);
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/hub/api/v1/auth/webauthn/step-up/verify') {
+        if (!enforceAuthRateLimit('step_up_verify')) return;
+        if (!enforceAuthFailLimit()) return;
+        const body = await this.readJsonBody(req);
+        if (typeof body['challengeId'] !== 'string' || !body['response']) {
+          throw new RedactedError('invalid_payload', 'challengeId and response are required', 400);
+        }
+        try {
+          const result = await this.webauthn.finishStepUp({
+            ownerLogin: ownerActor,
+            activeSession,
+            challengeId: body['challengeId'],
+            response: body['response'] as AuthenticationResponseJSON,
+            context: sessionContext,
+          });
+          this.audit.record({
+            actor: ownerActor,
+            action: 'auth.webauthn.step_up',
+            target: result.credentialId,
+            outcome: 'ok',
+            detail: {
+              oldSessionId: result.oldSessionId,
+              newSessionId: result.session.session.id,
+              elevatedUntil: result.session.session.elevated_until,
+              peerIp,
+            },
+          });
+          res.setHeader('Set-Cookie', result.session.setCookie);
+          this.sendJson(res, 200, {
+            verified: true,
+            credentialId: result.credentialId,
+            sessionId: result.session.session.id,
+            sessionExpiresAt: result.session.session.expires_at,
+            sessionAbsoluteExpiresAt: result.session.session.absolute_expires_at,
+            elevatedUntil: result.session.session.elevated_until,
+            isElevated: true,
+            csrfToken: result.session.csrfToken,
+          });
+        } catch (err) {
+          this.webauthn.recordAuthFailure(peerIp);
+          throw err;
+        }
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/hub/api/v1/auth/sessions') {
+        this.sendJson(res, 200, {
+          sessions: this.webauthn.listActiveSessions(ownerActor, activeSession.id),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/hub/api/v1/auth/sessions/revoke-others') {
+        const revokedCount = this.webauthn.revokeOtherSessions(
+          ownerActor,
+          activeSession.id,
+          'revoke_others',
+        );
+        this.audit.record({
+          actor: ownerActor,
+          action: 'auth.session.revoke_others',
+          target: activeSession.id,
+          outcome: 'ok',
+          detail: { revokedCount, sessionKind: 'browser', peerIp },
+        });
+        this.sendJson(res, 200, { ok: true, revokedCount });
+        return;
+      }
+
+      const sessDelMatch = /^\/hub\/api\/v1\/auth\/sessions\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && sessDelMatch?.[1]) {
+        const targetId = decodePathParam(sessDelMatch[1]);
+        const revoked = this.webauthn.revokeSessionById(targetId, ownerActor, 'user_revoked');
+        this.audit.record({
+          actor: ownerActor,
+          action: 'auth.session.revoke',
+          target: targetId,
+          outcome: revoked ? 'ok' : 'error',
+          detail: { revoked, isSelf: targetId === activeSession.id, peerIp },
+        });
+        if (!revoked) {
+          this.sendJson(res, 404, { error: 'session_not_found', coreCode: 'NOT_FOUND' });
+          return;
+        }
+        if (targetId === activeSession.id) {
+          res.setHeader('Set-Cookie', buildClearSessionCookie());
+        }
+        this.sendJson(res, 200, { ok: true, revoked: true, sessionId: targetId });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/hub/api/v1/auth/passkeys') {
+        this.sendJson(res, 200, { passkeys: this.webauthn.listPasskeys(ownerActor) });
+        return;
+      }
+
+      const cliPendingMatch = /^\/hub\/api\/v1\/auth\/cli\/pending\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && cliPendingMatch?.[1]) {
+        const reqId = decodePathParam(cliPendingMatch[1]);
+        const info = this.webauthn.getPendingCliLogin(reqId, ownerActor);
+        this.sendJson(res, 200, info);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/hub/api/v1/auth/cli/approve') {
+        if (!enforceAuthRateLimit('cli_approve')) return;
+        const body = await this.readJsonBody(req);
+        if (typeof body['requestId'] !== 'string') {
+          throw new RedactedError('invalid_payload', 'requestId is required', 400);
+        }
+        const approved = this.webauthn.approveCliLogin({
+          requestId: body['requestId'],
+          ownerLogin: ownerActor,
+          activeSession,
+          userCode: typeof body['userCode'] === 'string' ? body['userCode'] : undefined,
+        });
+        this.audit.record({
+          actor: ownerActor,
+          action: 'auth.cli_login.approve',
+          target: approved.issuedSessionId,
+          outcome: 'ok',
+          detail: {
+            requestId: body['requestId'],
+            requesterNodeName: approved.requesterNodeName,
+            approvedBySessionId: activeSession.id,
+            peerIp,
+          },
+        });
+        this.sendJson(res, 200, approved);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/hub/api/v1/auth/cli/deny') {
+        if (!enforceAuthRateLimit('cli_deny')) return;
+        const body = await this.readJsonBody(req);
+        if (typeof body['requestId'] !== 'string') {
+          throw new RedactedError('invalid_payload', 'requestId is required', 400);
+        }
+        const denied = this.webauthn.denyCliLogin(body['requestId'], ownerActor);
+        this.audit.record({
+          actor: ownerActor,
+          action: 'auth.cli_login.deny',
+          target: body['requestId'],
+          outcome: denied ? 'ok' : 'error',
+          detail: { denied, peerIp },
+        });
+        this.sendJson(res, 200, { ok: true, denied });
         return;
       }
 
       const actor: Actor = {
         kind: 'passkey',
         id: ownerActor,
-        authenticated: activeSession !== null,
-        sessionId: activeSession?.id,
+        authenticated: true,
+        sessionId: activeSession.id,
+        sessionKind: 'browser',
+        elevatedUntil: activeSession.elevated_until,
+        isElevated: this.webauthn.isSessionElevated(activeSession),
         nodeName: whoisRes?.nodeName || undefined,
+        nodeStableId: whoisRes?.nodeStableId || undefined,
         peerIp,
       };
 

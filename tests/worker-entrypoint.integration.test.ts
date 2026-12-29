@@ -295,7 +295,11 @@ describe('docker/t3-worker/entrypoint.sh real integration tests (Gates D1, D3, D
       });
       assert.equal(regVerify.status, 200);
       const cookie = extractCookiePair(regVerify.headers['set-cookie']);
-      const authed = { ...csrfHeaders, cookie };
+      const authed = {
+        ...csrfHeaders,
+        'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+        cookie,
+      };
 
       const corePairCli = await runScratchT3Cli(
         ['auth', 'pairing', 'create', '--base-dir', coreDir, '--label', 't3-hub-core', '--json'],

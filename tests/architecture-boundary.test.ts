@@ -126,27 +126,18 @@ describe('architecture-boundary: Layer 1 durable headless core vs Layer 2 UI/HTT
         assert.equal(res.status, 404, `Expected 404 on ${uiPath} with serveUi=false`);
       }
 
-      // Control-plane health, schema, overview, and environments API work cleanly headlessly
+      // Control-plane health works publicly; schema/overview require passkey session
       const health = await unixRequest(sock, { path: '/hub/api/v1/health' });
       assert.equal(health.status, 200);
       assert.equal(health.json?.['status'], 'ok');
 
-      const schema = await unixRequest(sock, {
-        path: '/hub/api/v1/schema',
-        headers: { 'x-forwarded-for': ownerIp },
-      });
-      assert.equal(schema.status, 200);
-      assert.ok(Array.isArray(schema.json?.['operations']));
-      assert.ok((schema.json?.['operations'] as unknown[]).length >= 25);
-
-      const overview = await unixRequest(sock, {
+      const unauthOverview = await unixRequest(sock, {
         path: '/hub/api/v1/overview',
         headers: { 'x-forwarded-for': ownerIp },
       });
-      assert.equal(overview.status, 200);
-      assert.equal(overview.json?.['totalHosts'], 0);
+      assert.equal(unauthOverview.status, 401);
 
-      // Mutating API + reconciler work headlessly with WebAuthn passkey
+      // Mutating & read API + reconciler work headlessly with WebAuthn passkey
       const csrfHeaders = {
         'x-forwarded-for': ownerIp,
         origin: config.origin,
@@ -174,11 +165,31 @@ describe('architecture-boundary: Layer 1 durable headless core vs Layer 2 UI/HTT
         },
       });
       const cookie = extractCookiePair(regVerify.headers['set-cookie']);
+      const authedHeaders = {
+        ...csrfHeaders,
+        'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+        cookie,
+      };
+
+      const schema = await unixRequest(sock, {
+        path: '/hub/api/v1/schema',
+        headers: { 'x-forwarded-for': ownerIp, cookie },
+      });
+      assert.equal(schema.status, 200);
+      assert.ok(Array.isArray(schema.json?.['operations']));
+      assert.ok((schema.json?.['operations'] as unknown[]).length >= 25);
+
+      const overview = await unixRequest(sock, {
+        path: '/hub/api/v1/overview',
+        headers: { 'x-forwarded-for': ownerIp, cookie },
+      });
+      assert.equal(overview.status, 200);
+      assert.equal(overview.json?.['totalHosts'], 0);
 
       const reconcile = await unixRequest(sock, {
         method: 'POST',
         path: '/hub/api/v1/mesh/reconcile',
-        headers: { ...csrfHeaders, cookie },
+        headers: authedHeaders,
         body: {},
       });
       assert.equal(reconcile.status, 200);

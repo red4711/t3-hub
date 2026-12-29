@@ -372,7 +372,11 @@ describe('E2E (3-host real scratch t3 v0.1.15): A2, A3, A4, A6, P0 #1 Onboarding
       });
       assert.equal(regVerify.status, 200);
       const cookie = extractCookiePair(regVerify.headers['set-cookie']);
-      const authed = { ...csrfHeaders, cookie };
+      const authed = {
+        ...csrfHeaders,
+        'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+        cookie,
+      };
 
       // ---- Enroll Host 1 (core) and Host 2 (workstation, alwaysOn=false laptop) via Lane 1 ----
       const [corePairCode, wsPairCode, worker1PairCode] = await Promise.all([
