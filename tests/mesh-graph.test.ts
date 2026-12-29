@@ -5,7 +5,14 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { HubServer } from '../src/server.ts';
-import { makeMockWhoIs, makeTempDir, makeTestConfig, unixRequest } from './helpers.ts';
+import {
+  VirtualPasskey,
+  extractCookiePair,
+  makeMockWhoIs,
+  makeTempDir,
+  makeTestConfig,
+  unixRequest,
+} from './helpers.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const UI_DIR = path.join(REPO_ROOT, 'src', 'ui');
@@ -484,9 +491,45 @@ describe('mesh-graph: pure pairing model, deterministic layout, ARIA, DTO routes
         lastLinkedUrl: null,
       });
 
-      const res = await unixRequest(sock, {
+      const preAuthRes = await unixRequest(sock, {
         path: '/hub/api/v1/mesh',
         headers: { 'x-forwarded-for': ownerIp },
+      });
+      assert.equal(preAuthRes.status, 401);
+
+      const csrfHeaders = {
+        'x-forwarded-for': ownerIp,
+        origin: config.origin,
+        'sec-fetch-site': 'same-origin',
+        'x-t3-hub-csrf': '1',
+      };
+      const passkey = new VirtualPasskey();
+      const regOpt = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/register/options',
+        headers: csrfHeaders,
+        body: { bootstrapToken: config.bootstrapToken },
+      });
+      assert.equal(regOpt.status, 200);
+      const regVerify = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/register/verify',
+        headers: csrfHeaders,
+        body: {
+          challengeId: regOpt.json?.['challengeId'],
+          response: passkey.createRegistrationResponse({
+            challenge: (regOpt.json?.['options'] as { challenge: string }).challenge,
+            origin: config.origin,
+            rpId: config.rpId,
+          }),
+        },
+      });
+      assert.equal(regVerify.status, 200);
+      const cookie = extractCookiePair(regVerify.headers['set-cookie']);
+
+      const res = await unixRequest(sock, {
+        path: '/hub/api/v1/mesh',
+        headers: { 'x-forwarded-for': ownerIp, cookie },
       });
       assert.equal(res.status, 200);
       const edges = res.json?.['edges'] as Array<Record<string, unknown>>;
