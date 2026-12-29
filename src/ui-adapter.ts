@@ -10,6 +10,10 @@ export const UI_PATHS = new Set<string>([
   '/hub/',
   '/hub/assets/app.js',
   '/hub/assets/app.css',
+  '/hub/enroll',
+  '/hub/enroll/',
+  '/hub/assets/enroll.js',
+  '/hub/assets/enroll.css',
 ]);
 
 /**
@@ -21,11 +25,17 @@ export class UiAdapter {
   private readonly indexHtml: Buffer;
   private readonly appJs: Buffer;
   private readonly appCss: Buffer;
+  private readonly enrollHtml: Buffer;
+  private readonly enrollJs: Buffer;
+  private readonly enrollCss: Buffer;
 
   constructor(uiDir = UI_DIR) {
     this.indexHtml = fs.readFileSync(path.join(uiDir, 'index.html'));
     this.appJs = fs.readFileSync(path.join(uiDir, 'app.js'));
     this.appCss = fs.readFileSync(path.join(uiDir, 'app.css'));
+    this.enrollHtml = fs.readFileSync(path.join(uiDir, 'enroll.html'));
+    this.enrollJs = fs.readFileSync(path.join(uiDir, 'enroll.js'));
+    this.enrollCss = fs.readFileSync(path.join(uiDir, 'enroll.css'));
   }
 
   public isUiRoute(method: string, pathname: string): boolean {
@@ -43,6 +53,24 @@ export class UiAdapter {
     }
     if (pathname === '/hub/assets/app.css') {
       this.sendBuffer(res, 200, 'text/css; charset=utf-8', this.appCss);
+      return true;
+    }
+    if (pathname === '/hub/enroll' || pathname === '/hub/enroll/') {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      this.sendBuffer(res, 200, 'text/html; charset=utf-8', this.enrollHtml);
+      return true;
+    }
+    if (pathname === '/hub/assets/enroll.js') {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      this.sendBuffer(res, 200, 'application/javascript; charset=utf-8', this.enrollJs);
+      return true;
+    }
+    if (pathname === '/hub/assets/enroll.css') {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store');
+      this.sendBuffer(res, 200, 'text/css; charset=utf-8', this.enrollCss);
       return true;
     }
     return false;

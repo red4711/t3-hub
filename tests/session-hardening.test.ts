@@ -997,7 +997,7 @@ describe('session-hardening: passkey door gate, durable sessions, step-up, CSRF,
     const migratedDb = new HubDatabase(dbPath, masterKey);
     try {
       assert.equal(migratedDb.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
-      assert.equal(CURRENT_SCHEMA_VERSION, 21);
+      assert.ok(CURRENT_SCHEMA_VERSION >= 21);
       assert.equal(migratedDb.countWebAuthnCredentials(), 1);
       const legacySess = migratedDb.getWebAuthnSessionById('sess-legacy-1');
       assert.ok(legacySess);

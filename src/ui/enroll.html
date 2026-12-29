@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>t3-hub · Device Enrollment Launchpad</title>
+  <link rel="stylesheet" href="/hub/assets/enroll.css">
+</head>
+<body>
+  <div class="enroll-shell">
+    <header class="enroll-topbar">
+      <div class="enroll-brand">
+        <svg class="brand-mark" viewBox="0 0 28 28" width="26" height="26" fill="none" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="25" height="25" rx="6" stroke="currentColor" stroke-opacity="0.26" stroke-width="1.25"/>
+          <line x1="14" y1="8" x2="8.5" y2="19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          <line x1="14" y1="8" x2="19.5" y2="19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          <line x1="8.5" y1="19" x2="19.5" y2="19" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.4" stroke-linecap="round"/>
+          <circle cx="14" cy="8" r="2.8" fill="currentColor"/>
+          <circle cx="8.5" cy="19" r="2.3" fill="currentColor" fill-opacity="0.72"/>
+          <circle cx="19.5" cy="19" r="2.3" fill="currentColor" fill-opacity="0.72"/>
+        </svg>
+        <div class="enroll-brand-text">
+          <span class="enroll-brand-name">t3-hub</span>
+          <span class="enroll-brand-sub">Enroll-Once Launchpad</span>
+        </div>
+      </div>
+      <div id="session-countdown" class="countdown-pill mono hidden" aria-label="Session time remaining">--:--</div>
+    </header>
+
+    <div id="enroll-live-region" class="sr-only" role="status" aria-live="polite"></div>
+
+    <main id="enroll-main" class="enroll-main">
+      <section id="enroll-loading" class="card enroll-state-card">
+        <div class="state-title">Verifying enrollment ticket…</div>
+        <p class="hint">Securing one-time session and loading matched fleet hosts.</p>
+      </section>
+
+      <section id="enroll-error" class="card enroll-error-card hidden" role="alert">
+        <div id="enroll-error-title" class="state-title">Enrollment unavailable</div>
+        <p id="enroll-error-message" class="hint"></p>
+      </section>
+
+      <div id="enroll-workspace" class="enroll-workspace hidden">
+        <section id="enroll-session-header" class="card session-header-card">
+          <div class="session-title-row">
+            <h1 id="device-label" class="device-title">Device</h1>
+            <div class="badge-row">
+              <span id="surface-badge" class="badge badge-muted">mobile</span>
+              <span id="profile-badge" class="badge badge-info">operate</span>
+            </div>
+          </div>
+
+          <div id="blast-disclosure" class="disclosure-banner hidden"></div>
+
+          <div class="progress-block">
+            <div class="progress-meta">
+              <span id="progress-label" class="progress-label">0 of 0 hosts paired</span>
+              <span id="progress-pct" class="mono progress-pct">0%</span>
+            </div>
+            <progress id="progress-bar" class="enroll-progress" max="100" value="0"></progress>
+          </div>
+        </section>
+
+        <section id="enroll-complete-banner" class="card complete-banner hidden" role="status">
+          <div class="complete-title">All matched hosts paired ✓</div>
+          <p class="hint">Your device now holds active sessions across all approved hosts in this enrollment session. You can safely close this page.</p>
+        </section>
+
+        <section aria-label="Fleet hosts to pair" class="host-queue-section">
+          <div class="section-label-row">
+            <h2 class="section-heading">Host Queue</h2>
+            <span id="poll-indicator" class="poll-pill">Live sync · 3s</span>
+          </div>
+          <div id="host-queue-list" class="host-queue-list"></div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="enroll-footer">
+      <span>Zero-referrer · Short-lived JIT pairing codes · Tailnet-bound</span>
+    </footer>
+  </div>
+
+  <script src="/hub/assets/enroll.js" defer></script>
+</body>
+</html>

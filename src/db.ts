@@ -328,14 +328,125 @@ export interface MeshEdgeStateRecord {
 
 export type DeviceSurface = 'desktop' | 'mobile' | 'browser';
 export type ScopeProfile = 'full' | 'operate' | 'read-only';
+export type DevicePolicyPreset = 'all-enrolled' | 'core-only' | 'manual';
+export type FanoutMode = 'continuous' | 'snapshot' | 'manual';
+export type EnrolledByKind = 'owner' | 'agent-token';
+export type DeviceEnvDesiredProfile = 'none' | ScopeProfile;
+export type DeviceEnvLinkState =
+  | 'PENDING_APPROVAL'
+  | 'PENDING_SYNC'
+  | 'LINKED'
+  | 'OFFLINE_WAIT'
+  | 'DENIED'
+  | 'REVOKED'
+  | 'REMOVED';
+export type DeviceEnvLinkApprovalStatus = 'approved' | 'pending' | 'denied';
+export type OnboardSessionMode = 'jit' | 'bundle';
 
 export interface DeviceRecord {
   id: string;
   label: string;
   surface: DeviceSurface;
   default_profile: ScopeProfile;
+  policy_preset: DevicePolicyPreset;
+  fanout_mode: FanoutMode;
+  enrolled_by_kind: EnrolledByKind;
+  revoked_at: string | null;
   created_at: string;
 }
+
+export interface DeviceEnvLinkRecord {
+  device_id: string;
+  env_id: string;
+  desired_profile: DeviceEnvDesiredProfile;
+  linked_profile: ScopeProfile | null;
+  state: DeviceEnvLinkState;
+  approval_status: DeviceEnvLinkApprovalStatus;
+  approved_by: string | null;
+  matched_rule_json: string | null;
+  last_synced_at: string | null;
+  updated_at: string;
+}
+
+export interface OnboardSessionRecord {
+  id: string;
+  device_id: string;
+  ticket_hash: string;
+  scope_profile: ScopeProfile;
+  surface: DeviceSurface;
+  mode: OnboardSessionMode;
+  bound_stable_id: string | null;
+  failed_attempts: number;
+  created_by: string;
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+}
+
+export interface OnboardSessionHostRecord {
+  session_id: string;
+  env_id: string;
+  attempts: number;
+  last_pairing_link_id: string | null;
+  last_minted_at: string | null;
+}
+
+export interface OnboardSurfacePolicy {
+  preset: DevicePolicyPreset;
+  tiers: TrustTier[];
+  scopeProfile: ScopeProfile;
+  includeObserveOnly: boolean;
+}
+
+export interface OnboardDefaultPolicy {
+  schemaVersion: 1;
+  fanoutMode: FanoutMode;
+  requireApprovalForCore: boolean;
+  surfaces: Record<DeviceSurface, OnboardSurfacePolicy>;
+}
+
+export interface ReconcileFrozenState {
+  deviceFanout: boolean;
+  peerLinks: boolean;
+  frozenAt: string | null;
+  frozenBy: string | null;
+}
+
+export const ONBOARD_DEFAULT_POLICY_KEY = 'onboard_default_policy_json';
+export const RECONCILE_FROZEN_KEY = 'reconcile_frozen';
+
+export const DEFAULT_ONBOARD_POLICY: OnboardDefaultPolicy = {
+  schemaVersion: 1,
+  fanoutMode: 'continuous',
+  requireApprovalForCore: false,
+  surfaces: {
+    mobile: {
+      preset: 'all-enrolled',
+      tiers: ['core', 'workstation'],
+      scopeProfile: 'operate',
+      includeObserveOnly: false,
+    },
+    desktop: {
+      preset: 'all-enrolled',
+      tiers: ['core', 'workstation'],
+      scopeProfile: 'operate',
+      includeObserveOnly: false,
+    },
+    browser: {
+      preset: 'all-enrolled',
+      tiers: ['core', 'workstation'],
+      scopeProfile: 'read-only',
+      includeObserveOnly: false,
+    },
+  },
+};
+
+export const DEFAULT_RECONCILE_FROZEN: ReconcileFrozenState = {
+  deviceFanout: false,
+  peerLinks: false,
+  frozenAt: null,
+  frozenBy: null,
+};
 
 export interface IssuedSessionRecord {
   env_id: string;
@@ -660,7 +771,55 @@ CREATE TABLE IF NOT EXISTS devices (
   label                  TEXT UNIQUE NOT NULL,
   surface                TEXT NOT NULL CHECK (surface IN ('desktop','mobile','browser')),
   default_profile        TEXT NOT NULL CHECK (default_profile IN ('full','operate','read-only')),
+  policy_preset          TEXT NOT NULL DEFAULT 'all-enrolled',
+  fanout_mode            TEXT NOT NULL DEFAULT 'continuous' CHECK (fanout_mode IN ('continuous','snapshot','manual')),
+  enrolled_by_kind       TEXT NOT NULL DEFAULT 'owner' CHECK (enrolled_by_kind IN ('owner','agent-token')),
+  revoked_at             TEXT,
   created_at             TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS device_env_links (
+  device_id              TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  env_id                 TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  desired_profile        TEXT NOT NULL CHECK (desired_profile IN ('none','read-only','operate','full')),
+  linked_profile         TEXT CHECK (linked_profile IS NULL OR linked_profile IN ('read-only','operate','full')),
+  state                  TEXT NOT NULL CHECK (state IN ('PENDING_APPROVAL','PENDING_SYNC','LINKED','OFFLINE_WAIT','DENIED','REVOKED','REMOVED')),
+  approval_status        TEXT NOT NULL DEFAULT 'approved' CHECK (approval_status IN ('approved','pending','denied')),
+  approved_by            TEXT,
+  matched_rule_json      TEXT,
+  last_synced_at         TEXT,
+  updated_at             TEXT NOT NULL,
+  PRIMARY KEY (device_id, env_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_env_links_env
+  ON device_env_links(env_id, state);
+
+CREATE TABLE IF NOT EXISTS onboard_sessions (
+  id                     TEXT PRIMARY KEY,
+  device_id              TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  ticket_hash            TEXT NOT NULL,
+  scope_profile          TEXT NOT NULL CHECK (scope_profile IN ('read-only','operate','full')),
+  surface                TEXT NOT NULL CHECK (surface IN ('desktop','mobile','browser')),
+  mode                   TEXT NOT NULL CHECK (mode IN ('jit','bundle')),
+  bound_stable_id        TEXT,
+  failed_attempts        INTEGER NOT NULL DEFAULT 0,
+  created_by             TEXT NOT NULL,
+  created_at             TEXT NOT NULL,
+  expires_at             TEXT NOT NULL,
+  revoked_at             TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_onboard_sessions_device
+  ON onboard_sessions(device_id);
+
+CREATE TABLE IF NOT EXISTS onboard_session_hosts (
+  session_id             TEXT NOT NULL REFERENCES onboard_sessions(id) ON DELETE CASCADE,
+  env_id                 TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  attempts               INTEGER NOT NULL DEFAULT 0,
+  last_pairing_link_id   TEXT,
+  last_minted_at         TEXT,
+  PRIMARY KEY (session_id, env_id)
 );
 
 CREATE TABLE IF NOT EXISTS issued_sessions (
@@ -1042,7 +1201,7 @@ export function toWorkerPoolDto(row: WorkerPoolRecord): WorkerPoolDto {
   };
 }
 
-export const CURRENT_SCHEMA_VERSION = 21;
+export const CURRENT_SCHEMA_VERSION = 22;
 
 export class HubDatabase {
   public readonly db: DatabaseSync;
@@ -1132,6 +1291,10 @@ export class HubDatabase {
   }
 
   private runMigrations(): void {
+    // Capture prior schema version BEFORE running any ALTER TABLE statements so one-time
+    // existing-row backfills run strictly once and never overwrite new Phase 1A devices on restart.
+    const priorVersion = this.getSchemaVersion();
+
     const workerCols = this.db
       .prepare('PRAGMA table_info(worker_join_tokens)')
       .all() as unknown as Array<{ name: string }>;
@@ -1506,6 +1669,50 @@ export class HubDatabase {
       CREATE INDEX IF NOT EXISTS idx_webauthn_sessions_owner_active
         ON webauthn_sessions(owner_login, revoked_at, expires_at);
     `);
+
+    // Schema v22 (Enroll-Once Phase 1A): additive columns on devices, device_env_links,
+    // onboard_sessions, onboard_session_hosts, and default settings_kv seeds.
+    const deviceCols = this.db
+      .prepare('PRAGMA table_info(devices)')
+      .all() as unknown as Array<{ name: string }>;
+    const deviceColNames = new Set(deviceCols.map((c) => c.name));
+    if (!deviceColNames.has('policy_preset')) {
+      this.db.exec(
+        "ALTER TABLE devices ADD COLUMN policy_preset TEXT NOT NULL DEFAULT 'all-enrolled';",
+      );
+    }
+    if (!deviceColNames.has('fanout_mode')) {
+      this.db.exec(
+        "ALTER TABLE devices ADD COLUMN fanout_mode TEXT NOT NULL DEFAULT 'continuous' CHECK (fanout_mode IN ('continuous','snapshot','manual'));",
+      );
+    }
+    if (!deviceColNames.has('enrolled_by_kind')) {
+      this.db.exec(
+        "ALTER TABLE devices ADD COLUMN enrolled_by_kind TEXT NOT NULL DEFAULT 'owner' CHECK (enrolled_by_kind IN ('owner','agent-token'));",
+      );
+    }
+    if (!deviceColNames.has('revoked_at')) {
+      this.db.exec('ALTER TABLE devices ADD COLUMN revoked_at TEXT;');
+    }
+
+    // Strictly backfill pre-migration existing devices rows to 'manual' ONLY when upgrading from < 22.
+    // On restart (priorVersion === CURRENT_SCHEMA_VERSION), this block is skipped so Phase 1A devices
+    // keep their configured policy_preset / fanout_mode.
+    if (priorVersion < 22) {
+      this.transaction(() => {
+        this.db.exec(
+          "UPDATE devices SET policy_preset = 'manual', fanout_mode = 'manual';",
+        );
+      });
+    }
+
+    // Seed Phase 1A default settings_kv keys if missing (idempotent).
+    if (this.getSetting(ONBOARD_DEFAULT_POLICY_KEY) === null) {
+      this.setSetting(ONBOARD_DEFAULT_POLICY_KEY, DEFAULT_ONBOARD_POLICY);
+    }
+    if (this.getSetting(RECONCILE_FROZEN_KEY) === null) {
+      this.setSetting(RECONCILE_FROZEN_KEY, DEFAULT_RECONCILE_FROZEN);
+    }
 
     // H-42: Track schema version cleanly via PRAGMA user_version after all idempotent migrations
     this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
@@ -3311,26 +3518,426 @@ export class HubDatabase {
     label: string;
     surface: DeviceSurface;
     defaultProfile: ScopeProfile;
+    policyPreset?: DevicePolicyPreset;
+    fanoutMode?: FanoutMode;
+    enrolledByKind?: EnrolledByKind;
   }): DeviceRecord {
     const now = new Date().toISOString();
+    const policyPreset = input.policyPreset ?? 'all-enrolled';
+    const fanoutMode = input.fanoutMode ?? 'continuous';
+    const enrolledByKind = input.enrolledByKind ?? 'owner';
+    const hasPolicyPreset = input.policyPreset !== undefined ? 1 : 0;
+    const hasFanoutMode = input.fanoutMode !== undefined ? 1 : 0;
+    const hasEnrolledByKind = input.enrolledByKind !== undefined ? 1 : 0;
     this.db
       .prepare(`
-        INSERT INTO devices (id, label, surface, default_profile, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO devices (
+          id, label, surface, default_profile, policy_preset, fanout_mode, enrolled_by_kind, revoked_at, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
         ON CONFLICT(id) DO UPDATE SET
           label = excluded.label,
           surface = excluded.surface,
-          default_profile = excluded.default_profile
+          default_profile = excluded.default_profile,
+          policy_preset = CASE WHEN ? = 1 THEN excluded.policy_preset ELSE devices.policy_preset END,
+          fanout_mode = CASE WHEN ? = 1 THEN excluded.fanout_mode ELSE devices.fanout_mode END,
+          enrolled_by_kind = CASE WHEN ? = 1 THEN excluded.enrolled_by_kind ELSE devices.enrolled_by_kind END
       `)
-      .run(input.id, input.label, input.surface, input.defaultProfile, now);
+      .run(
+        input.id,
+        input.label,
+        input.surface,
+        input.defaultProfile,
+        policyPreset,
+        fanoutMode,
+        enrolledByKind,
+        now,
+        hasPolicyPreset,
+        hasFanoutMode,
+        hasEnrolledByKind,
+      );
     const row = this.getDeviceById(input.id);
     if (!row) throw new Error('Failed to load upserted device');
     return row;
   }
 
+  public markDeviceRevoked(id: string, revokedAt = new Date().toISOString()): boolean {
+    const res = this.db
+      .prepare('UPDATE devices SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?')
+      .run(revokedAt, id);
+    return Number(res.changes) > 0;
+  }
+
   public deleteDevice(id: string): boolean {
     const res = this.db.prepare('DELETE FROM devices WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  // ---- Device-Environment Links (Phase 1A Unified Seam) ----
+
+  public upsertDeviceEnvLink(input: {
+    deviceId: string;
+    envId: string;
+    desiredProfile: DeviceEnvDesiredProfile;
+    linkedProfile?: ScopeProfile | null;
+    state: DeviceEnvLinkState;
+    approvalStatus?: DeviceEnvLinkApprovalStatus;
+    approvedBy?: string | null;
+    matchedRuleJson?: string | null;
+    lastSyncedAt?: string | null;
+    updatedAt?: string;
+  }): DeviceEnvLinkRecord {
+    const now = input.updatedAt ?? new Date().toISOString();
+    const approvalStatus = input.approvalStatus ?? 'approved';
+    const hasLinkedProfile = input.linkedProfile !== undefined ? 1 : 0;
+    const hasApprovedBy = input.approvedBy !== undefined ? 1 : 0;
+    const hasMatchedRule = input.matchedRuleJson !== undefined ? 1 : 0;
+    const hasLastSyncedAt = input.lastSyncedAt !== undefined ? 1 : 0;
+    this.db
+      .prepare(`
+        INSERT INTO device_env_links (
+          device_id, env_id, desired_profile, linked_profile, state,
+          approval_status, approved_by, matched_rule_json, last_synced_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, env_id) DO UPDATE SET
+          desired_profile = excluded.desired_profile,
+          linked_profile = CASE WHEN ? = 1 THEN excluded.linked_profile ELSE device_env_links.linked_profile END,
+          state = excluded.state,
+          approval_status = excluded.approval_status,
+          approved_by = CASE WHEN ? = 1 THEN excluded.approved_by ELSE device_env_links.approved_by END,
+          matched_rule_json = CASE WHEN ? = 1 THEN excluded.matched_rule_json ELSE device_env_links.matched_rule_json END,
+          last_synced_at = CASE WHEN ? = 1 THEN excluded.last_synced_at ELSE device_env_links.last_synced_at END,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        input.deviceId,
+        input.envId,
+        input.desiredProfile,
+        input.linkedProfile ?? null,
+        input.state,
+        approvalStatus,
+        input.approvedBy ?? null,
+        input.matchedRuleJson ?? null,
+        input.lastSyncedAt ?? null,
+        now,
+        hasLinkedProfile,
+        hasApprovedBy,
+        hasMatchedRule,
+        hasLastSyncedAt,
+      );
+    const row = this.getDeviceEnvLink(input.deviceId, input.envId);
+    if (!row) throw new Error('Failed to load upserted device_env_links row');
+    return row;
+  }
+
+  public getDeviceEnvLink(deviceId: string, envId: string): DeviceEnvLinkRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM device_env_links WHERE device_id = ? AND env_id = ?')
+      .get(deviceId, envId) as unknown as DeviceEnvLinkRecord | undefined;
+    return row ?? null;
+  }
+
+  public listDeviceEnvLinks(
+    opts: {
+      deviceId?: string;
+      envId?: string;
+      state?: DeviceEnvLinkState;
+      approvalStatus?: DeviceEnvLinkApprovalStatus;
+    } = {},
+  ): DeviceEnvLinkRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (opts.deviceId) {
+      clauses.push('device_id = ?');
+      params.push(opts.deviceId);
+    }
+    if (opts.envId) {
+      clauses.push('env_id = ?');
+      params.push(opts.envId);
+    }
+    if (opts.state) {
+      clauses.push('state = ?');
+      params.push(opts.state);
+    }
+    if (opts.approvalStatus) {
+      clauses.push('approval_status = ?');
+      params.push(opts.approvalStatus);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    return this.db
+      .prepare(`SELECT * FROM device_env_links ${where} ORDER BY updated_at DESC`)
+      .all(...params) as unknown as DeviceEnvLinkRecord[];
+  }
+
+  public markDeviceEnvLinksRevoked(deviceId: string, updatedAt = new Date().toISOString()): number {
+    const res = this.db
+      .prepare(
+        "UPDATE device_env_links SET state = 'REVOKED', linked_profile = NULL, updated_at = ? WHERE device_id = ? AND state NOT IN ('REVOKED','REMOVED')",
+      )
+      .run(updatedAt, deviceId);
+    return Number(res.changes);
+  }
+
+  public markAllDeviceEnvLinksRevoked(
+    updatedAt = new Date().toISOString(),
+    protectedDeviceEnvKeys?: ReadonlySet<string>,
+  ): number {
+    if (!protectedDeviceEnvKeys || protectedDeviceEnvKeys.size === 0) {
+      const res = this.db
+        .prepare(
+          "UPDATE device_env_links SET state = 'REVOKED', linked_profile = NULL, updated_at = ? WHERE state NOT IN ('REVOKED','REMOVED')",
+        )
+        .run(updatedAt);
+      return Number(res.changes);
+    }
+    const rows = this.listDeviceEnvLinks();
+    const stmt = this.db.prepare(
+      "UPDATE device_env_links SET state = 'REVOKED', linked_profile = NULL, updated_at = ? WHERE device_id = ? AND env_id = ?",
+    );
+    let count = 0;
+    this.transaction(() => {
+      for (const row of rows) {
+        if (row.state === 'REVOKED' || row.state === 'REMOVED') continue;
+        if (protectedDeviceEnvKeys.has(`${row.device_id}:${row.env_id}`)) continue;
+        const res = stmt.run(updatedAt, row.device_id, row.env_id);
+        count += Number(res.changes);
+      }
+    });
+    return count;
+  }
+
+  // ---- Enroll-Once Onboard Sessions ----
+
+  public insertOnboardSession(input: {
+    id: string;
+    deviceId: string;
+    ticketHash: string;
+    scopeProfile: ScopeProfile;
+    surface: DeviceSurface;
+    mode: OnboardSessionMode;
+    createdBy: string;
+    createdAt?: string;
+    expiresAt: string;
+  }): OnboardSessionRecord {
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    this.db
+      .prepare(`
+        INSERT INTO onboard_sessions (
+          id, device_id, ticket_hash, scope_profile, surface, mode,
+          bound_stable_id, failed_attempts, created_by, created_at, expires_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, NULL)
+      `)
+      .run(
+        input.id,
+        input.deviceId,
+        input.ticketHash,
+        input.scopeProfile,
+        input.surface,
+        input.mode,
+        input.createdBy,
+        createdAt,
+        input.expiresAt,
+      );
+    this.enforcePermissions();
+    const row = this.getOnboardSessionById(input.id);
+    if (!row) throw new Error('Failed to load newly inserted onboard session');
+    return row;
+  }
+
+  public getOnboardSessionById(id: string): OnboardSessionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM onboard_sessions WHERE id = ?')
+      .get(id) as unknown as OnboardSessionRecord | undefined;
+    return row ?? null;
+  }
+
+  public listOnboardSessions(
+    opts: { deviceId?: string; onlyOpen?: boolean; nowIso?: string } = {},
+  ): OnboardSessionRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (opts.deviceId) {
+      clauses.push('device_id = ?');
+      params.push(opts.deviceId);
+    }
+    if (opts.onlyOpen) {
+      clauses.push('revoked_at IS NULL');
+      clauses.push('expires_at > ?');
+      params.push(opts.nowIso ?? new Date().toISOString());
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    return this.db
+      .prepare(`SELECT * FROM onboard_sessions ${where} ORDER BY created_at DESC`)
+      .all(...params) as unknown as OnboardSessionRecord[];
+  }
+
+  public bindOnboardSessionStableId(sessionId: string, stableId: string): boolean {
+    const res = this.db
+      .prepare(
+        'UPDATE onboard_sessions SET bound_stable_id = ? WHERE id = ? AND bound_stable_id IS NULL',
+      )
+      .run(stableId, sessionId);
+    return Number(res.changes) > 0;
+  }
+
+  public incrementOnboardSessionFailedAttempts(
+    sessionId: string,
+    nowIso = new Date().toISOString(),
+    lockoutThreshold = 5,
+  ): { failedAttempts: number; autoRevoked: boolean } {
+    return this.transaction(() => {
+      this.db
+        .prepare('UPDATE onboard_sessions SET failed_attempts = failed_attempts + 1 WHERE id = ?')
+        .run(sessionId);
+      const row = this.getOnboardSessionById(sessionId);
+      const failedAttempts = row?.failed_attempts ?? 0;
+      let autoRevoked = false;
+      if (row && failedAttempts >= lockoutThreshold && row.revoked_at === null) {
+        this.db
+          .prepare('UPDATE onboard_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+          .run(nowIso, sessionId);
+        autoRevoked = true;
+      }
+      return { failedAttempts, autoRevoked };
+    });
+  }
+
+  public revokeOnboardSession(sessionId: string, nowIso = new Date().toISOString()): boolean {
+    const res = this.db
+      .prepare('UPDATE onboard_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(nowIso, sessionId);
+    return Number(res.changes) > 0;
+  }
+
+  public revokeOpenOnboardSessionsForDevice(
+    deviceId: string,
+    nowIso = new Date().toISOString(),
+  ): number {
+    const res = this.db
+      .prepare(
+        'UPDATE onboard_sessions SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL',
+      )
+      .run(nowIso, deviceId);
+    return Number(res.changes);
+  }
+
+  public revokeAllOpenOnboardSessions(nowIso = new Date().toISOString()): number {
+    const res = this.db
+      .prepare('UPDATE onboard_sessions SET revoked_at = ? WHERE revoked_at IS NULL')
+      .run(nowIso);
+    return Number(res.changes);
+  }
+
+  public countOpenOnboardSessions(nowIso = new Date().toISOString()): number {
+    const row = this.db
+      .prepare(
+        'SELECT COUNT(*) AS cnt FROM onboard_sessions WHERE revoked_at IS NULL AND expires_at > ?',
+      )
+      .get(nowIso) as unknown as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  public insertOnboardSessionHost(sessionId: string, envId: string): void {
+    this.db
+      .prepare(`
+        INSERT OR IGNORE INTO onboard_session_hosts (
+          session_id, env_id, attempts, last_pairing_link_id, last_minted_at
+        ) VALUES (?, ?, 0, NULL, NULL)
+      `)
+      .run(sessionId, envId);
+  }
+
+  public getOnboardSessionHost(sessionId: string, envId: string): OnboardSessionHostRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM onboard_session_hosts WHERE session_id = ? AND env_id = ?')
+      .get(sessionId, envId) as unknown as OnboardSessionHostRecord | undefined;
+    return row ?? null;
+  }
+
+  public listOnboardSessionHosts(sessionId: string): OnboardSessionHostRecord[] {
+    return this.db
+      .prepare('SELECT * FROM onboard_session_hosts WHERE session_id = ? ORDER BY env_id ASC')
+      .all(sessionId) as unknown as OnboardSessionHostRecord[];
+  }
+
+  public recordOnboardSessionHostMint(
+    sessionId: string,
+    envId: string,
+    pairingLinkId: string,
+    mintedAt = new Date().toISOString(),
+  ): OnboardSessionHostRecord | null {
+    this.db
+      .prepare(`
+        UPDATE onboard_session_hosts
+        SET attempts = attempts + 1,
+            last_pairing_link_id = ?,
+            last_minted_at = ?
+        WHERE session_id = ? AND env_id = ?
+      `)
+      .run(pairingLinkId, mintedAt, sessionId, envId);
+    return this.getOnboardSessionHost(sessionId, envId);
+  }
+
+  // ---- Onboard Default Policy & Reconcile Freeze Controls ----
+
+  public getOnboardDefaultPolicy(): OnboardDefaultPolicy {
+    const raw = this.getSetting<Partial<OnboardDefaultPolicy>>(ONBOARD_DEFAULT_POLICY_KEY);
+    if (!raw || typeof raw !== 'object') {
+      return structuredClone(DEFAULT_ONBOARD_POLICY);
+    }
+    const surfaces: Record<DeviceSurface, OnboardSurfacePolicy> = {
+      mobile: {
+        ...DEFAULT_ONBOARD_POLICY.surfaces.mobile,
+        ...(raw.surfaces?.mobile ?? {}),
+        tiers: Array.isArray(raw.surfaces?.mobile?.tiers)
+          ? [...raw.surfaces.mobile.tiers]
+          : [...DEFAULT_ONBOARD_POLICY.surfaces.mobile.tiers],
+      },
+      desktop: {
+        ...DEFAULT_ONBOARD_POLICY.surfaces.desktop,
+        ...(raw.surfaces?.desktop ?? {}),
+        tiers: Array.isArray(raw.surfaces?.desktop?.tiers)
+          ? [...raw.surfaces.desktop.tiers]
+          : [...DEFAULT_ONBOARD_POLICY.surfaces.desktop.tiers],
+      },
+      browser: {
+        ...DEFAULT_ONBOARD_POLICY.surfaces.browser,
+        ...(raw.surfaces?.browser ?? {}),
+        tiers: Array.isArray(raw.surfaces?.browser?.tiers)
+          ? [...raw.surfaces.browser.tiers]
+          : [...DEFAULT_ONBOARD_POLICY.surfaces.browser.tiers],
+      },
+    };
+    return {
+      schemaVersion: 1,
+      fanoutMode:
+        raw.fanoutMode === 'continuous' || raw.fanoutMode === 'snapshot' || raw.fanoutMode === 'manual'
+          ? raw.fanoutMode
+          : DEFAULT_ONBOARD_POLICY.fanoutMode,
+      requireApprovalForCore: Boolean(raw.requireApprovalForCore),
+      surfaces,
+    };
+  }
+
+  public setOnboardDefaultPolicy(policy: OnboardDefaultPolicy): void {
+    this.setSetting(ONBOARD_DEFAULT_POLICY_KEY, policy);
+  }
+
+  public getReconcileFrozen(): ReconcileFrozenState {
+    const raw = this.getSetting<Partial<ReconcileFrozenState>>(RECONCILE_FROZEN_KEY);
+    if (!raw || typeof raw !== 'object') {
+      return { ...DEFAULT_RECONCILE_FROZEN };
+    }
+    return {
+      deviceFanout: Boolean(raw.deviceFanout),
+      peerLinks: Boolean(raw.peerLinks),
+      frozenAt: typeof raw.frozenAt === 'string' ? raw.frozenAt : null,
+      frozenBy: typeof raw.frozenBy === 'string' ? raw.frozenBy : null,
+    };
+  }
+
+  public setReconcileFrozen(state: ReconcileFrozenState): void {
+    this.setSetting(RECONCILE_FROZEN_KEY, state);
   }
 
   public listIssuedSessions(
