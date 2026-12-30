@@ -993,7 +993,7 @@
                 disabled: state.mintingRouteKey === rk,
                 text:
                   state.mintingRouteKey === rk ? 'Minting fresh code…' : 'Mint Fresh Code',
-                onclick: () => void mintRouteJit(host, route, minted.intent),
+                onclick: () => void mintRouteJit(host, route),
               })
             : el('span', {
                 class: 'hint',

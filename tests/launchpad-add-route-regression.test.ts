@@ -635,10 +635,28 @@ describe('Launchpad Add Route fallback & mode switch regressions', () => {
         `t3code://pair?pairingUrl=${encodeURIComponent('https://core-box.public.example/pair#token=t3p_code_ep-public')}`,
       );
 
-      // Mode switch back: New Environment -> Add Route removes t3code:// links immediately
-      const toggleToAddBtn = coreCardNewMode.findAll(
-        (n) => n.getAttribute('data-mode-value') === 'add-route',
+      // Clicking Mint Fresh Code after toggling Add Route -> New Environment must recompute
+      // intent from the active mode ('pair') instead of reusing stale minted.intent ('add-route')
+      const mintFreshBtn = panel.findAll(
+        (n) => n.tagName === 'BUTTON' && n.textContent === 'Mint Fresh Code',
       )[0]!;
+      assert.ok(mintFreshBtn, 'New Environment panel must render Mint Fresh Code button');
+      await mintFreshBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(vmEnv.mintCalls[1], {
+        envId: 'env-core',
+        endpointId: 'ep-public',
+        intent: 'pair',
+      });
+      assert.match(
+        vmEnv.elementsById.get('enroll-live-region')!.textContent,
+        /^Pairing code ready for core-box/,
+      );
+
+      // Mode switch back: New Environment -> Add Route removes t3code:// links immediately
+      const toggleToAddBtn = queue
+        .findAll((n) => n.getAttribute('data-env-id') === 'env-core')[0]!
+        .findAll((n) => n.getAttribute('data-mode-value') === 'add-route')[0]!;
       await toggleToAddBtn.click();
 
       panel = queue

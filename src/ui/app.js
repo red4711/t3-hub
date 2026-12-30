@@ -7061,10 +7061,19 @@
         class: 'btn btn-ghost btn-sm',
         text: 'Copy Pairing Link',
         onclick: async () => {
-          await navigator.clipboard.writeText(activeRoute.pairingUrl || l.pairingUrl);
-          showToast(
-            `Copied pairing link for ${l.envLabel} — paste into Host/Address in T3 (New Environment or Settings → Environments → Routes → Add route).`,
-          );
+          const urlToCopy = activeRoute.pairingUrl || l.pairingUrl;
+          if (!urlToCopy || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+            showToast('Clipboard copy unavailable.', true);
+            return;
+          }
+          try {
+            await navigator.clipboard.writeText(urlToCopy);
+            showToast(
+              `Copied pairing link for ${l.envLabel} — paste into Host/Address in T3 (New Environment or Settings → Environments → Routes → Add route).`,
+            );
+          } catch {
+            showToast('Clipboard copy failed.', true);
+          }
         },
       });
 
@@ -7678,7 +7687,7 @@
                                 try {
                                   await navigator.clipboard.writeText(best.pairUrl);
                                   showToast(
-                                    `Copied pairing link for ${m.label} — paste into Host in T3 Settings → Environments → Routes → Add route.`,
+                                    `Copied pairing link for ${m.label} — paste into Host/Address in T3 (New Environment or Settings → Environments → Routes → Add route).`,
                                   );
                                 } catch {
                                   showToast('Clipboard copy failed.', true);
