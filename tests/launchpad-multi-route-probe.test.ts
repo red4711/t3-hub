@@ -1699,16 +1699,57 @@ describe('Launchpad Multi-Route + Already-Paired Probe & Guidance', () => {
       (n) => n.getAttribute('data-minted-route') === 'env-homelab:ep-public',
     )[0]!;
     assert.ok(mintedPanel, 'Inline Add Route panel must render inside the same host card');
+    assert.equal(mintedPanel.getAttribute('data-panel-mode'), 'add-route');
     assert.match(mintedPanel.textContent, /Add Route to homelab/i);
-    assert.match(mintedPanel.textContent, /Copy Route Address/);
-    assert.match(mintedPanel.textContent, /Copy Link & Open T3/);
+    assert.match(
+      mintedPanel.textContent,
+      /Settings → Environments → homelab → Routes → Add route/,
+      'Add Route panel must show exact T3 Settings navigation path',
+    );
+    assert.match(mintedPanel.textContent, /Copy Pairing Link \(Paste in Add Route\)/);
 
-    // Click Copy Route Address -> stores ONLY non-secret hint in localStorage (ZERO token/ticket/code!)
-    const copyAddrBtn = mintedPanel.findAll(
-      (n) => n.tagName === 'BUTTON' && n.textContent.includes('Copy Route Address'),
+    // Add Route mode MUST NOT emit any t3code:// deep link (prevents "already saved" error in T3)
+    const addRouteDeepLinks = mintedPanel.findAll(
+      (n) => n.tagName === 'A' && (n.getAttribute('href') ?? '').startsWith('t3code:'),
+    );
+    assert.equal(
+      addRouteDeepLinks.length,
+      0,
+      'Mobile Add Route panel must never emit a t3code:// new-environment deep link',
+    );
+    assert.equal(
+      mintedPanel.textContent.includes('Copy Link & Open T3'),
+      false,
+      'Mobile Add Route panel must not show Copy Link & Open T3 deep-link button',
+    );
+
+    // Click Copy Pairing Link (Paste in Add Route) -> copies full pairUrl (auto-splits Address + Code)
+    // and stores ONLY non-secret hint in localStorage (ZERO token/ticket/code!)
+    const copyPairHeroBtn = mintedPanel.findAll(
+      (n) => n.tagName === 'BUTTON' && n.getAttribute('data-add-route-action') === 'copy-pairing-link',
     )[0]!;
+    assert.ok(copyPairHeroBtn, 'Add Route panel must offer one-tap Copy Pairing Link hero button');
+    await copyPairHeroBtn.click();
+    assert.ok(
+      copiedTexts.includes('https://homelab.public.example/pair#token=t3p_secret_code_123'),
+      'Hero copy button must copy the full HTTPS pairing link accepted by T3 Settings Add route',
+    );
+
+    // Separate Copy Address and Copy Code buttons must also remain available
+    const copyAddrBtn = mintedPanel.findAll(
+      (n) => n.tagName === 'BUTTON' && n.textContent.includes('Copy Address'),
+    )[0]!;
+    assert.ok(copyAddrBtn);
     await copyAddrBtn.click();
     assert.ok(copiedTexts.includes('https://homelab.public.example'));
+
+    const copyCodeBtn = mintedPanel.findAll(
+      (n) => n.tagName === 'BUTTON' && n.textContent.includes('Copy Code'),
+    )[0]!;
+    assert.ok(copyCodeBtn);
+    await copyCodeBtn.click();
+    assert.ok(copiedTexts.includes('t3p_secret_code_123'));
+
     const allStored = [...storageMap.values()].join('\n');
     assert.equal(allStored.includes('secret_ticket_xyz'), false, 'Never store ticket in localStorage');
     assert.equal(allStored.includes('t3p_secret_code_123'), false, 'Never store pairing code in localStorage');
