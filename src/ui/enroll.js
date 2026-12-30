@@ -357,6 +357,7 @@
     if (override === 'add-route' || override === 'new-environment') return override;
     const probe = host.probe || null;
     if (
+      host.linkState === 'LINKED' ||
       host.pairedRouteCount > 0 ||
       (probe && (probe.recommendedExperience === 'add_route' || probe.recommendedExperience === 'paired_all_routes'))
     ) {
@@ -414,7 +415,7 @@
     const mode = getEffectiveExperienceMode(host);
     const intent =
       explicitIntent ||
-      (route.paired ? 're-pair' : mode === 'add-route' || host.linkState === 'LINKED' ? 'add-route' : 'pair');
+      (route.paired ? 're-pair' : mode === 'add-route' ? 'add-route' : 'pair');
 
     state.mintingRouteKey = rk;
     state.errorByEnvId.delete(host.envId);
@@ -702,24 +703,29 @@
     if (!activeRoute) return null;
 
     const isMobileSurface = sess.surface === 'mobile';
+    const isBrowserSurface = sess.surface === 'browser';
     const isAddRouteMode = effectiveMode === 'add-route';
-    const rawPrimaryHref =
-      sess.surface === 'browser'
-        ? activeRoute.pairUrl
-        : isMobileSurface
-          ? activeRoute.mobileDeepLink || activeRoute.mobileNitroDeepLink || activeRoute.deepLink
-          : activeRoute.deepLink;
-    const primarySafe = isSafeExternalHref(rawPrimaryHref, sess.surface !== 'browser');
+    const rawPrimaryHref = isBrowserSurface
+      ? activeRoute.pairUrl
+      : isMobileSurface
+        ? activeRoute.mobileDeepLink || activeRoute.mobileNitroDeepLink || activeRoute.deepLink
+        : activeRoute.deepLink;
+    const primarySafe = isSafeExternalHref(rawPrimaryHref, !isBrowserSurface);
     const browserSafe = isSafeExternalHref(activeRoute.pairUrl, false);
 
-    const primaryText =
-      sess.surface === 'browser'
-        ? 'Open in Browser'
-        : isMobileSurface
-          ? state.copiedKey === `${rk}:launch`
-            ? 'Link Copied · Opening T3…'
-            : 'Copy Link & Open T3'
-          : 'Open in T3';
+    const primaryText = isBrowserSurface
+      ? 'Open in Browser'
+      : isMobileSurface
+        ? state.copiedKey === `${rk}:launch`
+          ? 'Link Copied · Opening T3…'
+          : 'Copy Link & Open T3'
+        : 'Open in T3';
+
+    const addRouteGuidanceText = isMobileSurface
+      ? `T3 Mobile does not support Add Route deep links for saved environments. Open T3 → Settings → Environments → ${host.label} → Routes → Add route, then paste the Pairing Link into Address (fills both Address and Code).`
+      : isBrowserSurface
+        ? `In T3 Web, open Settings → Environments → ${host.label} → Routes → Add route and paste the Pairing Link into Host (fills both Host and Pairing code) — or open this route directly in a new tab.`
+        : `T3 Desktop does not support Add Route deep links for saved environments. Open Settings → Environments → ${host.label} → Routes → Add route, then paste the Pairing Link into Host (fills both Host and Pairing code).`;
 
     const guidanceCallout = !isMintedExpired
       ? isAddRouteMode
@@ -730,9 +736,11 @@
             }),
             el('p', {
               class: 'hint',
-              text: isMobileSurface
-                ? 'In T3, open this existing environment → Connection / Routes → Add Route and paste the Route Address below. If T3 asks for a pairing link or fresh session, tap Copy Link & Open T3 or paste the Pairing Link / Code.'
-                : 'To attach this alternate route to an environment already in T3, copy the Route Address into its Connection Routes settings — or open the pairing link below to establish a route-bound session.',
+              text: addRouteGuidanceText,
+            }),
+            el('p', {
+              class: 'hint',
+              text: 'Not saved in T3 on this device? Switch to New Environment above for direct deep-link pairing.',
             }),
           ])
         : isMobileSurface
@@ -753,42 +761,76 @@
               }),
               el('p', {
                 class: 'hint',
-                text: 'First time connecting this device to this host. Open in T3 or copy the Pairing Link below to pair.',
+                text: isBrowserSurface
+                  ? 'First time connecting this browser to this host. Open in Browser or copy the Pairing Link below to pair.'
+                  : 'First time connecting this device to this host. Open in T3 or copy the Pairing Link below to pair.',
               }),
             ])
       : null;
 
-    const copyRouteAddressHeroBtn =
-      isAddRouteMode && !isMintedExpired
+    // In Add Route mode, stock T3 clients intentionally reject external t3code:// deep links
+    // for already-saved environments. Offer one-tap copy of the full Pairing Link (which T3's
+    // Settings → Environments → <host> → Routes → Add route form auto-splits into Host/Address + Code)
+    // and never emit a broken t3code://pair or t3code://connections/new deeplink.
+    const addRouteHeroNode = isAddRouteMode
+      ? !isMintedExpired && browserSafe
         ? el('button', {
             type: 'button',
             class: 'btn btn-primary',
+            'data-add-route-action': 'copy-pairing-link',
             text:
-              state.copiedKey === `${rk}:routeAddrHero`
-                ? 'Route Address Copied ✓'
-                : `Copy Route Address (${routeDisplayName(route)})`,
+              state.copiedKey === `${rk}:addRoutePairUrl`
+                ? 'Pairing Link Copied ✓'
+                : 'Copy Pairing Link (Paste in Add Route)',
             onclick: async () => {
-              const copied = await copyTextWithFallback(activeRoute.url);
+              const copied = await copyTextWithFallback(activeRoute.pairUrl);
               recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
               if (copied) {
                 markCopied(
-                  `${rk}:routeAddrHero`,
-                  `Copied route address for ${host.label}. Paste in T3's existing environment Routes screen.`,
+                  `${rk}:addRoutePairUrl`,
+                  `Copied pairing link for ${host.label}. Paste into ${isMobileSurface ? 'Address' : 'Host'} under Settings → Environments → ${host.label} → Routes → Add route.`,
                 );
               } else {
-                announce('Clipboard copy unavailable; copy the address below manually.');
+                announce('Clipboard copy unavailable; copy the Address and Pairing Code below manually.');
               }
             },
           })
+        : el('button', {
+            type: 'button',
+            class: 'btn btn-primary',
+            disabled: true,
+            text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
+          })
+      : null;
+
+    const addRouteBrowserOpenNode =
+      isAddRouteMode && isBrowserSurface
+        ? !isMintedExpired && browserSafe
+          ? el('a', {
+              class: 'btn btn-secondary',
+              href: activeRoute.pairUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              text: 'Open in Browser',
+              onclick: () => {
+                recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
+              },
+            })
+          : el('button', {
+              type: 'button',
+              class: 'btn btn-secondary',
+              disabled: true,
+              text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
+            })
         : null;
 
-    const primaryActionNode =
-      !isMintedExpired && primarySafe
+    const primaryActionNode = !isAddRouteMode
+      ? !isMintedExpired && primarySafe
         ? el('a', {
-            class: isAddRouteMode ? 'btn btn-secondary' : 'btn btn-primary',
+            class: 'btn btn-primary',
             href: rawPrimaryHref,
-            target: sess.surface === 'browser' ? '_blank' : null,
-            rel: sess.surface === 'browser' ? 'noopener noreferrer' : null,
+            target: isBrowserSurface ? '_blank' : null,
+            rel: isBrowserSurface ? 'noopener noreferrer' : null,
             text: primaryText,
             onclick: isMobileSurface
               ? async (ev) => {
@@ -813,13 +855,14 @@
           })
         : el('button', {
             type: 'button',
-            class: isAddRouteMode ? 'btn btn-secondary' : 'btn btn-primary',
+            class: 'btn btn-primary',
             disabled: true,
             text: isMintedExpired ? 'Code Expired' : 'Unsafe Link Blocked',
-          });
+          })
+      : null;
 
     const copyPairingLinkNode =
-      !isMintedExpired && browserSafe
+      !isAddRouteMode && !isMintedExpired && browserSafe
         ? el('button', {
             type: 'button',
             class: 'btn btn-secondary',
@@ -843,7 +886,7 @@
         : null;
 
     const secondaryActionNode =
-      sess.surface !== 'browser'
+      !isAddRouteMode && !isBrowserSurface
         ? !isMintedExpired && browserSafe
           ? el('a', {
               class: 'btn btn-secondary',
@@ -863,99 +906,113 @@
             })
         : null;
 
-    return el('div', { class: 'minted-panel', 'data-minted-route': rk }, [
-      el('div', { class: 'minted-header' }, [
-        el('span', {
-          id: `mint-timer-${rk}`,
-          class: 'mono',
-          text: isMintedExpired ? 'Code expired · mint fresh code' : 'Expires in 02:00',
-        }),
-        el('span', {
-          class: 'mono',
-          text: `${routeDisplayName(route)} · Attempt ${effectiveAttempts}/${effectiveMaxAttempts}`,
-        }),
-      ]),
-      guidanceCallout,
-      el('div', { class: 'minted-actions' }, [
-        copyRouteAddressHeroBtn,
-        primaryActionNode,
-        copyPairingLinkNode,
-        secondaryActionNode,
-      ]),
-      el('div', { class: 'code-row' }, [
-        el('div', { class: 'copy-field-meta' }, [
-          el('span', { class: 'copy-field-label', text: 'Address' }),
-          el('span', { class: 'code-value', text: activeRoute.url }),
+    return el(
+      'div',
+      {
+        class: 'minted-panel',
+        'data-minted-route': rk,
+        'data-panel-mode': isAddRouteMode ? 'add-route' : 'new-environment',
+      },
+      [
+        el('div', { class: 'minted-header' }, [
+          el('span', {
+            id: `mint-timer-${rk}`,
+            class: 'mono',
+            text: isMintedExpired ? 'Code expired · mint fresh code' : 'Expires in 02:00',
+          }),
+          el('span', {
+            class: 'mono',
+            text: `${routeDisplayName(route)} · Attempt ${effectiveAttempts}/${effectiveMaxAttempts}`,
+          }),
         ]),
-        el('button', {
-          type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          disabled: isMintedExpired,
-          text: state.copiedKey === `${rk}:url` ? 'Copied ✓' : 'Copy Address',
-          onclick: async () => {
-            const copied = await copyTextWithFallback(activeRoute.url);
-            recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
-            if (copied) {
-              markCopied(`${rk}:url`, `Copied host address for ${host.label}`);
-            } else {
-              announce('Clipboard copy unavailable; select and copy the address manually.');
-            }
-          },
-        }),
-      ]),
-      el('div', { class: 'code-row' }, [
-        el('div', { class: 'copy-field-meta' }, [
-          el('span', { class: 'copy-field-label', text: 'Pairing Code' }),
-          el('span', { class: 'code-value', text: minted.pairingCode }),
+        guidanceCallout,
+        el('div', { class: 'minted-actions' }, [
+          addRouteHeroNode,
+          addRouteBrowserOpenNode,
+          primaryActionNode,
+          copyPairingLinkNode,
+          secondaryActionNode,
         ]),
-        el('button', {
-          type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          disabled: isMintedExpired,
-          text: state.copiedKey === `${rk}:code` ? 'Copied ✓' : 'Copy Code',
-          onclick: async () => {
-            const copied = await copyTextWithFallback(minted.pairingCode);
-            if (copied) {
-              markCopied(`${rk}:code`, `Copied pairing code for ${host.label}`);
-            } else {
-              announce('Clipboard copy unavailable; select and copy the code manually.');
-            }
-          },
-        }),
-      ]),
-      isAddRouteMode
-        ? el('p', {
-            class: 'hint',
-            text: 'If T3 saves this route using your existing session without redeeming a new code, this 2-minute code expires automatically.',
-          })
-        : null,
-      el('div', { class: 'minted-footer-actions' }, [
-        effectiveAttempts < effectiveMaxAttempts
-          ? el('button', {
-              type: 'button',
-              class: 'btn btn-secondary btn-sm',
-              disabled: state.mintingRouteKey === rk,
-              text:
-                state.mintingRouteKey === rk ? 'Minting fresh code…' : 'Mint Fresh Code',
-              onclick: () => void mintRouteJit(host, route, minted.intent),
-            })
-          : el('span', {
-              class: 'hint',
-              text: `Retry limit reached (${effectiveAttempts}/${effectiveMaxAttempts}) for this route.`,
+        el('div', { class: 'code-row' }, [
+          el('div', { class: 'copy-field-meta' }, [
+            el('span', {
+              class: 'copy-field-label',
+              text: isMobileSurface ? 'Address' : 'Host / Address',
             }),
-        el('button', {
-          type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          text: 'Hide Panel',
-          onclick: () => {
-            if (state.activeMintedRouteKeyByEnvId.get(host.envId) === rk) {
-              state.activeMintedRouteKeyByEnvId.delete(host.envId);
-            }
-            render(true);
-          },
-        }),
-      ]),
-    ]);
+            el('span', { class: 'code-value', text: activeRoute.url }),
+          ]),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            disabled: isMintedExpired,
+            text: state.copiedKey === `${rk}:url` ? 'Copied ✓' : 'Copy Address',
+            onclick: async () => {
+              const copied = await copyTextWithFallback(activeRoute.url);
+              recordBrowserRouteHint(host.envId, host.label, activeRoute, 'opened');
+              if (copied) {
+                markCopied(`${rk}:url`, `Copied host address for ${host.label}`);
+              } else {
+                announce('Clipboard copy unavailable; select and copy the address manually.');
+              }
+            },
+          }),
+        ]),
+        el('div', { class: 'code-row' }, [
+          el('div', { class: 'copy-field-meta' }, [
+            el('span', { class: 'copy-field-label', text: 'Pairing Code' }),
+            el('span', { class: 'code-value', text: minted.pairingCode }),
+          ]),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            disabled: isMintedExpired,
+            text: state.copiedKey === `${rk}:code` ? 'Copied ✓' : 'Copy Code',
+            onclick: async () => {
+              const copied = await copyTextWithFallback(minted.pairingCode);
+              if (copied) {
+                markCopied(`${rk}:code`, `Copied pairing code for ${host.label}`);
+              } else {
+                announce('Clipboard copy unavailable; select and copy the code manually.');
+              }
+            },
+          }),
+        ]),
+        isAddRouteMode
+          ? el('p', {
+              class: 'hint',
+              text: isMobileSurface
+                ? 'Paste the Pairing Link into Address (or enter Address and Code separately), then tap the checkmark to save the route. Unused codes expire automatically in 2 minutes.'
+                : 'Paste the Pairing Link into Host (or copy Address and Pairing Code separately), then click Add route. Unused codes expire automatically in 2 minutes.',
+            })
+          : null,
+        el('div', { class: 'minted-footer-actions' }, [
+          effectiveAttempts < effectiveMaxAttempts
+            ? el('button', {
+                type: 'button',
+                class: 'btn btn-secondary btn-sm',
+                disabled: state.mintingRouteKey === rk,
+                text:
+                  state.mintingRouteKey === rk ? 'Minting fresh code…' : 'Mint Fresh Code',
+                onclick: () => void mintRouteJit(host, route),
+              })
+            : el('span', {
+                class: 'hint',
+                text: `Retry limit reached (${effectiveAttempts}/${effectiveMaxAttempts}) for this route.`,
+              }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            text: 'Hide Panel',
+            onclick: () => {
+              if (state.activeMintedRouteKeyByEnvId.get(host.envId) === rk) {
+                state.activeMintedRouteKeyByEnvId.delete(host.envId);
+              }
+              render(true);
+            },
+          }),
+        ]),
+      ],
+    );
   }
 
   function render(force = false) {
@@ -1290,7 +1347,7 @@
                   text: `Limit ${effAttempts}/${effMax}`,
                 });
               } else {
-                const isAddAction = !rt.paired && (isLinked || effectiveMode === 'add-route');
+                const isAddAction = !rt.paired && effectiveMode === 'add-route';
                 const btnIntent = rt.paired ? 're-pair' : isAddAction ? 'add-route' : 'pair';
                 const btnLabel = isMinting
                   ? 'Minting…'

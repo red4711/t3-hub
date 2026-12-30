@@ -32,6 +32,31 @@ function simulateUpstreamDesktopReadPairingAppLink(rawLink: string): string | nu
   return parsed.searchParams.get('pairingUrl')?.trim() || null;
 }
 
+/**
+ * Mirrors upstream T3 Desktop/Web `parsePairingUrlFields`
+ * (`apps/web/src/components/settings/ConnectionsSettings.logic.ts`) used by the
+ * Settings → Environments → Routes → Add route dialog to auto-fill Host + Pairing code.
+ */
+function simulateUpstreamDesktopParsePairingUrlFields(
+  input: string,
+): { host: string; pairingCode: string } | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  try {
+    const urlLike =
+      /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//u.test(trimmed) || trimmed.startsWith('//')
+        ? trimmed
+        : `https://${trimmed}`;
+    const url = new URL(urlLike);
+    const hashParams = new URLSearchParams(url.hash.startsWith('#') ? url.hash.slice(1) : url.hash);
+    const pairingCode = hashParams.get('token')?.trim() || url.searchParams.get('token')?.trim() || '';
+    if (!pairingCode) return null;
+    return { host: url.origin, pairingCode };
+  } catch {
+    return null;
+  }
+}
+
 describe('pairing-links: golden deeplink formats, encoding edge cases, and launchpad UX', () => {
   it('pins exact golden strings for browser /pair, Desktop t3code://pair, and Mobile t3code://connections/new', () => {
     const built = buildPairingLinks('https://alpha.example.ts.net', 't3p_sample_token_0123456789');
@@ -65,6 +90,15 @@ describe('pairing-links: golden deeplink formats, encoding edge cases, and launc
       host: 'https://alpha.example.ts.net',
       code: 't3p_sample_token_0123456789',
     });
+
+    // Verify exact upstream Desktop Settings -> Add route single-paste compatibility:
+    // pairUrl auto-fills BOTH Host and Pairing code; bare hostUrl and t3code://pair do NOT.
+    assert.deepEqual(simulateUpstreamDesktopParsePairingUrlFields(built.pairUrl), {
+      host: 'https://alpha.example.ts.net',
+      pairingCode: 't3p_sample_token_0123456789',
+    });
+    assert.equal(simulateUpstreamDesktopParsePairingUrlFields(built.hostUrl), null);
+    assert.equal(simulateUpstreamDesktopParsePairingUrlFields(built.desktopDeepLink), null);
   });
 
   it('handles special token characters with exact single-encoding and lossless round-trip', () => {

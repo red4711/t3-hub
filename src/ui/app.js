@@ -7059,10 +7059,21 @@
       const copyBtn = el('button', {
         type: 'button',
         class: 'btn btn-ghost btn-sm',
-        text: 'Copy URL',
+        text: 'Copy Pairing Link',
         onclick: async () => {
-          await navigator.clipboard.writeText(activeRoute.pairingUrl || l.pairingUrl);
-          showToast(`Copied pairing URL for ${l.envLabel} (paste into Address in T3 Mobile)`);
+          const urlToCopy = activeRoute.pairingUrl || l.pairingUrl;
+          if (!urlToCopy || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+            showToast('Clipboard copy unavailable.', true);
+            return;
+          }
+          try {
+            await navigator.clipboard.writeText(urlToCopy);
+            showToast(
+              `Copied pairing link for ${l.envLabel} — paste into Host/Address in T3 (New Environment or Settings → Environments → Routes → Add route).`,
+            );
+          } catch {
+            showToast('Clipboard copy failed.', true);
+          }
         },
       });
 
@@ -7107,7 +7118,10 @@
         qrImg,
         el('p', {
           class: 'hint',
-          text: 'Scan inside T3 Mobile (Add environment), or copy the pairing URL and paste into Address.',
+          text:
+            routes.length > 1
+              ? 'New environment: Open in Desktop/Mobile or Scan inside T3 Mobile. Already saved in T3? Pick a route, click Copy Pairing Link, and paste into Settings → Environments → Routes → Add route.'
+              : 'Scan inside T3 Mobile (Add environment), or click Copy Pairing Link and paste into Host/Address (also works in Settings → Environments → Routes → Add route).',
         }),
         el('div', { class: 'actions' }, [desktopLink, mobileLink, browserLink, copyBtn]),
       ]);
@@ -7443,6 +7457,10 @@
     const countdownSpan = el('span', { class: 'badge badge-warn mono', id: 'enroll-modal-countdown', text: '--:--' });
     const progressText = el('span', { class: 'mono', id: 'enroll-modal-progress-text', text: '' });
     const hostListWrap = el('div', { class: 'enroll-modal-host-list', id: 'enroll-modal-hosts' });
+    const desktopRouteNoticeWrap = el('p', {
+      class: 'hint hidden',
+      id: 'enroll-desktop-add-route-notice',
+    });
     const desktopLinksWrap = el('div', { class: 'enroll-desktop-links hidden', id: 'enroll-desktop-links' });
 
     const renderSessionHosts = (hosts, allPaired, allRoutesPaired) => {
@@ -7462,6 +7480,22 @@
         : allPaired
           ? `${linked}/${list.length} hosts paired · ${pairedRoutes}/${totalRoutes} routes`
           : `${linked}/${list.length} paired`;
+      if (sessionRes.surface === 'desktop') {
+        const alreadySavedNeedingRoutes = list.filter(
+          (h) => h.linkState === 'LINKED' && (Number(h.unpairedRouteCount) || 0) > 0,
+        );
+        const netNewHosts = list.filter((h) => h.linkState !== 'LINKED');
+        if (alreadySavedNeedingRoutes.length > 0) {
+          desktopRouteNoticeWrap.classList.remove('hidden');
+          desktopRouteNoticeWrap.textContent =
+            netNewHosts.length === 0
+              ? 'Already-saved host(s) cannot add backup routes via Desktop Launch-All deep links. Click Open Launchpad to copy each route Pairing Link for T3 Settings → Environments → Routes → Add route.'
+              : 'Desktop Launch-All pairs new hosts only. For already-saved host(s) with backup routes, click Open Launchpad to copy each route Pairing Link for T3 Settings → Environments → Routes → Add route.';
+        } else {
+          desktopRouteNoticeWrap.classList.add('hidden');
+          desktopRouteNoticeWrap.textContent = '';
+        }
+      }
       hostListWrap.replaceChildren(
         ...list.map((h) => {
           const totalR = Array.isArray(h.routes) ? h.routes.length : 0;
@@ -7600,6 +7634,9 @@
                 if (state.activeEnrollLaunchToken !== launchToken) return;
 
                 const minted = Array.isArray(claimJson && claimJson.minted) ? claimJson.minted : [];
+                const alreadyLinked = Array.isArray(claimJson && claimJson.alreadyLinked)
+                  ? claimJson.alreadyLinked
+                  : [];
                 const pendingApproval = Array.isArray(claimJson && claimJson.pendingApproval)
                   ? claimJson.pendingApproval
                   : [];
@@ -7622,7 +7659,7 @@
                     el('div', { class: 'card-header-row' }, [
                       el('div', {
                         class: 'hint',
-                        text: `Sequential Desktop Deep-Links (${minted.length} host(s) minted):`,
+                        text: `Sequential Desktop Deep-Links (${minted.length} new host(s) minted):`,
                       }),
                       cancelLaunchBtn,
                     ]),
@@ -7642,6 +7679,23 @@
                             })
                           : null,
                         pairSafe
+                          ? el('button', {
+                              type: 'button',
+                              class: 'btn btn-secondary btn-sm',
+                              text: 'Copy Pairing Link',
+                              onclick: async () => {
+                                try {
+                                  await navigator.clipboard.writeText(best.pairUrl);
+                                  showToast(
+                                    `Copied pairing link for ${m.label} — paste into Host/Address in T3 (New Environment or Settings → Environments → Routes → Add route).`,
+                                  );
+                                } catch {
+                                  showToast('Clipboard copy failed.', true);
+                                }
+                              },
+                            })
+                          : null,
+                        pairSafe
                           ? el('a', {
                               class: 'btn btn-secondary btn-sm',
                               href: best.pairUrl,
@@ -7653,6 +7707,16 @@
                       ]),
                     );
                   }
+                }
+                if (alreadyLinked.length > 0) {
+                  statusNodes.push(
+                    el('div', { class: 'hint', 'data-already-linked-notice': 'true' }, [
+                      el('span', { class: 'badge badge-info', text: 'Add Route via Launchpad' }),
+                      document.createTextNode(
+                        ` ${alreadyLinked.map((a) => a.label || a.envId).join(', ')} — already saved in T3 (deep links only add new environments). Open Launchpad and paste each Pairing Link in T3 Settings → Environments → Routes → Add route.`,
+                      ),
+                    ]),
+                  );
                 }
                 if (pendingApproval.length > 0) {
                   statusNodes.push(
@@ -7682,9 +7746,11 @@
 
                 if (minted.length === 0) {
                   showToast(
-                    pendingApproval.length > 0 || failed.length > 0
-                      ? 'No hosts minted; see pending approval / skipped details.'
-                      : 'No additional online hosts require pairing.',
+                    alreadyLinked.length > 0
+                      ? 'Already-saved host(s) skipped by Desktop Launch-All — open Launchpad to copy Add Route pairing links for T3 Settings.'
+                      : pendingApproval.length > 0 || failed.length > 0
+                        ? 'No hosts minted; see pending approval / skipped details.'
+                        : 'No additional online hosts require pairing.',
                     failed.length > 0,
                   );
                   return;
@@ -7718,7 +7784,11 @@
                   }
                 };
                 stepLaunch(0);
-                showToast(`Launched sequential pairing for ${launchQueue.length} host(s).`);
+                showToast(
+                  alreadyLinked.length > 0
+                    ? `Launched sequential pairing for ${launchQueue.length} new host(s). Open Launchpad to add routes for ${alreadyLinked.length} already-saved host(s).`
+                    : `Launched sequential pairing for ${launchQueue.length} host(s).`,
+                );
               } catch (err) {
                 showToast(err.message, true);
               } finally {
@@ -7796,6 +7866,7 @@
           el('div', { class: 'enroll-hosts-col' }, [
             el('h4', { text: 'Live Pairing Progress' }),
             hostListWrap,
+            desktopRouteNoticeWrap,
             desktopLinksWrap,
           ]),
         ]),
