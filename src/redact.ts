@@ -8,12 +8,12 @@ const JWT_OR_HMAC_TOKEN_RE =
 // Matches t3-hub agent, CLI session & worker tokens
 const AGENT_TOKEN_RE = /\bt3h_[0-9a-f]{16}\.[A-Za-z0-9_-]{20,}\b/g;
 const CLI_SESSION_TOKEN_RE = /\bt3s_[A-Za-z0-9_-]{20,}\b/g;
-const WORKER_LEAVE_TOKEN_RE = /\bt3wl_[A-Za-z0-9_-]{20,}\b/g;
-const WORKER_TOKEN_RE = /\bt3w_[A-Za-z0-9_-]{16,}\b/g;
+const WORKER_LEAVE_TOKEN_RE = /t3wl_[A-Za-z0-9_-]{8,}/g;
+const WORKER_TOKEN_RE = /t3w_[A-Za-z0-9_-]{8,}/g;
 
-// Matches Authorization header values in raw strings
+// Matches Authorization header values in raw strings (including ANSI-prefixed logs)
 const AUTH_HEADER_VALUE_RE =
-  /\b(DPoP|Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi;
+  /(^|[\s"':=]|(?:\x1B\[[0-9;]*[A-Za-z]))(DPoP|Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi;
 
 // Matches Enroll-Once ticket header values and #t= URL fragments
 const ENROLL_TICKET_HEADER_RE =
@@ -26,7 +26,7 @@ const SENSITIVE_QUERY_RE =
 
 // Matches JSON key/value fragments for secret keys inside raw error strings
 const JSON_SECRET_FIELD_RE =
-  /("(?:access_token|subject_token|pairingCode|credential|ticket|enrollTicket|dpop|joinToken|agentToken|rawToken|d)"\s*:\s*")[^"]+(")/gi;
+  /("(?:access_token|subject_token|pairingCode|credential|ticket|enrollTicket|dpop|joinToken|join_token|leaveToken|leave_token|agentToken|rawToken|d)"\s*:\s*")[^"]+(")/gi;
 
 export function redactString(input: string): string {
   return input
@@ -35,7 +35,7 @@ export function redactString(input: string): string {
     .replace(WORKER_LEAVE_TOKEN_RE, '[REDACTED_WORKER_LEAVE_TOKEN]')
     .replace(WORKER_TOKEN_RE, '[REDACTED_WORKER_TOKEN]')
     .replace(JWT_OR_HMAC_TOKEN_RE, '[REDACTED_TOKEN]')
-    .replace(AUTH_HEADER_VALUE_RE, '$1 [REDACTED]')
+    .replace(AUTH_HEADER_VALUE_RE, '$1$2 [REDACTED]')
     .replace(ENROLL_TICKET_HEADER_RE, '$1: [REDACTED]')
     .replace(ENROLL_FRAGMENT_RE, '$1[REDACTED]')
     .replace(SENSITIVE_QUERY_RE, '$1[REDACTED]')
