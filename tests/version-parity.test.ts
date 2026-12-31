@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { AuditLogger } from '../src/audit.ts';
 import { DEFAULT_HUB_VERSION } from '../src/core/backup.ts';
+import { HubDatabase } from '../src/db.ts';
 import { HubMcpStdioServer } from '../src/mcp.ts';
 import { OperationRegistry } from '../src/ops/registry.ts';
 import { HubServer } from '../src/server.ts';
@@ -151,10 +154,31 @@ describe('version parity across package.json, HTTP health, ops registry, CLI, ba
     assert.equal(msg.result?.serverInfo?.version, PKG.version);
   });
 
-  it('contains zero stale hardcoded 0.1.0 or t3-hub/0.1 version literals in src/', () => {
+  it('sends package.json version in AuditLogger off-box webhook User-Agent', async () => {
+    const tmpDir = makeTempDir('t3-hub-version-audit-');
+    const db = new HubDatabase(path.join(tmpDir, 'hub.db'), crypto.randomBytes(32));
+    let capturedUa: string | undefined;
+    try {
+      const logger = new AuditLogger(db, {
+        webhookUrl: 'https://audit.example.com/hook',
+        fetchFn: async (_url, init) => {
+          capturedUa = init.headers['User-Agent'];
+          return { ok: true, status: 200 };
+        },
+      });
+      logger.record({ actor: 'test', action: 'version.check', outcome: 'ok' });
+      await logger.flushPending();
+      assert.equal(capturedUa, `t3-hub-audit/${PKG.version}`);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('contains zero stale hardcoded 0.1.0 or t3-hub*/0.1 version literals in src/', () => {
     const files = collectSourceFiles(path.join(REPO_ROOT, 'src'));
     assert.ok(files.length >= 10);
-    const staleRe = /['"]0\.1\.0['"]|t3-hub-cli\/0\.1\.0|t3-hub\/0\.1\b/;
+    const staleRe = /['"]0\.1\.0['"]|t3-hub(?:-[a-z]+)?\/0\.1(?:\.0)?\b/;
     for (const file of files) {
       const rel = path.relative(REPO_ROOT, file);
       const src = fs.readFileSync(file, 'utf8');
