@@ -23,6 +23,7 @@ import type {
   T3Client,
 } from '../t3/client.ts';
 import { importDpopKeyPair } from '../t3/dpop.ts';
+import { HUB_VERSION } from '../version.ts';
 import { planAndApplyDeviceEnvPolicyLinks } from '../routes/onboard-scope.ts';
 import {
   compileEdgeAccess,
@@ -3324,7 +3325,7 @@ export class MeshReconciler {
     try {
       await this.pingFetchFn(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'User-Agent': 't3-hub/0.1' },
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'User-Agent': `t3-hub/${HUB_VERSION}` },
         body,
         signal: AbortSignal.timeout(5000),
       });
@@ -3349,7 +3350,7 @@ export class MeshReconciler {
     try {
       await this.pingFetchFn(targetUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'User-Agent': 't3-hub/0.1' },
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'User-Agent': `t3-hub/${HUB_VERSION}` },
         body,
         signal: AbortSignal.timeout(5000),
       });

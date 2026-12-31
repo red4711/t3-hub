@@ -6,7 +6,7 @@ Stopping or destroying `t3-hub` causes **zero data-plane disruption**: all alrea
 
 ## Option A — Fast Rollback to Observe-Only (Keep LXC Running)
 
-If an upgrade or reconciler change triggers a stop-the-line condition (`R1`–`R5` in `spec/SPEC.md`):
+If an upgrade or reconciler change causes unexpected behavior or drift:
 
 1. On the `t3-hub` LXC, restrict `T3_HUB_ALLOWED_T3_VERSIONS` in `/etc/t3-hub/t3-hub.env` to a non-matching sentinel (e.g. `none`) or pause reconciler mutations.
 2. Restart `t3-hub`:
@@ -151,6 +151,7 @@ t3 auth session revoke <t3-hub-session-id>
 sudo rm -rf /etc/systemd/system/t3-hub.service /etc/systemd/system/t3-hub.service.d
 sudo systemctl daemon-reload
 sudo rm -rf /run/t3-hub /var/lib/t3-hub /etc/t3-hub /opt/t3-hub /opt/t3-hub.prev /opt/t3-hub.new
+sudo rm -f /usr/local/bin/t3-hub /usr/local/bin/t3-hub-backup
 sudo rm -f /etc/credstore.encrypted/t3-hub-master.key /etc/credstore.encrypted/t3-hub-bootstrap.token
 sudo userdel t3hub || true
 sudo groupdel t3hub || true

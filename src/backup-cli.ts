@@ -10,6 +10,7 @@ import {
 } from './core/backup.ts';
 import { CoreError } from './ops/types.ts';
 import { redactString, sanitizeErrorMessage } from './redact.ts';
+import { HUB_VERSION } from './version.ts';
 
 export class BackupCliError extends Error {
   public readonly exitCode: number;
@@ -36,6 +37,7 @@ Flags:
   --allow-insecure-perms      Skip 0600/0400 permission check on passphrase/master-key files
   --force                     Overwrite existing --db-out / --master-key-out targets on restore
   --human                     Print human-readable summary instead of JSON
+  -V, --version               Show t3-hub-backup version and exit
   -h, --help                  Show this help
 `);
 }
@@ -171,6 +173,7 @@ export async function runBackupCli(argv: string[]): Promise<number> {
     strict: false,
     options: {
       help: { type: 'boolean', short: 'h' },
+      version: { type: 'boolean', short: 'V' },
       'passphrase-file': { type: 'string' },
       'allow-insecure-perms': { type: 'boolean' },
       'db-out': { type: 'string' },
@@ -185,6 +188,10 @@ export async function runBackupCli(argv: string[]): Promise<number> {
 
   const v = parsed.values;
   const pos = parsed.positionals;
+  if (v['version'] === true || pos[0] === 'version') {
+    process.stdout.write(`t3-hub-backup ${HUB_VERSION}\n`);
+    return 0;
+  }
   if (v['help'] === true || pos.length === 0) {
     printHelp();
     return 0;

@@ -44,7 +44,7 @@ Idempotently provisions t3-hub inside a Debian 12/13 unprivileged LXC:
   - Verifies /dev/net/tun and kernel (non-userspace) Tailscale networking
   - Creates dedicated system user/group `t3hub`
   - Verifies or installs Node.js >= 26
-  - Installs t3-hub files into /opt/t3-hub, links /usr/local/bin/t3-hub, and runs `npm ci --omit=dev --ignore-scripts`
+  - Installs t3-hub files into /opt/t3-hub, links /usr/local/bin/t3-hub and /usr/local/bin/t3-hub-backup, and runs `npm ci --omit=dev --ignore-scripts`
   - Encrypts a 32-byte master key and one-time passkey bootstrap token via `systemd-creds`
   - Installs hardened /etc/systemd/system/t3-hub.service with resolved node path (hub.sock + local-only 0600 admin.sock)
   - Configures `tailscale serve --bg --service=svc:t3-hub --https=443 unix:/run/t3-hub/hub.sock` (admin.sock is NEVER exposed)
@@ -367,7 +367,7 @@ stage_new_release() {
   (cd "$STAGE_DIR" && npm ci --omit=dev --ignore-scripts)
   chown -R "root:${SERVICE_GROUP}" "$STAGE_DIR"
   chmod -R a-w,g+rX "$STAGE_DIR"
-  chmod 0755 "${STAGE_DIR}/bin/t3-hub" "${STAGE_DIR}/src/cli.ts"
+  chmod 0755 "${STAGE_DIR}/bin/t3-hub" "${STAGE_DIR}/bin/t3-hub-backup" "${STAGE_DIR}/src/cli.ts" "${STAGE_DIR}/src/backup-cli.ts"
 }
 
 enforce_db_ownership() {
@@ -432,7 +432,7 @@ stop_backup_and_swap() {
     log "[dry-run] Upgrade safety: if ${DB_FILE} exists, would run safe SQLite backup as ${SERVICE_USER} (Node DatabaseSync VACUUM INTO -> ${backup_file}, mode 0600)"
     prune_old_db_backups
     log "[dry-run] Would swap ${APP_DIR} -> ${PREV_DIR} (if present) and ${STAGE_DIR} -> ${APP_DIR}"
-    log "[dry-run] Would install CLI symlink: /usr/local/bin/t3-hub -> ${APP_DIR}/bin/t3-hub"
+    log "[dry-run] Would install CLI symlinks: /usr/local/bin/t3-hub -> ${APP_DIR}/bin/t3-hub, /usr/local/bin/t3-hub-backup -> ${APP_DIR}/bin/t3-hub-backup"
     return 0
   fi
 
@@ -484,6 +484,7 @@ stop_backup_and_swap() {
   SWAP_IN_PROGRESS=0
   SWAP_COMPLETED=1
   ln -sfn "${APP_DIR}/bin/t3-hub" /usr/local/bin/t3-hub
+  ln -sfn "${APP_DIR}/bin/t3-hub-backup" /usr/local/bin/t3-hub-backup
   log "Swapped staged release into ${APP_DIR} (previous release kept at ${PREV_DIR})"
 }
 

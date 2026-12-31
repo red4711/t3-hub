@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { OperationDescriptor } from './ops/types.ts';
 import { redactString, sanitizeErrorMessage } from './redact.ts';
+import { HUB_VERSION } from './version.ts';
 
 export const DEFAULT_ADMIN_SOCKET_PATH = '/run/t3-hub/admin.sock';
 export const DEFAULT_CLIENT_TIMEOUT_MS = 30_000;
@@ -832,7 +833,7 @@ export class HubApiClient {
 
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      'User-Agent': 't3-hub-cli/0.1.0',
+      'User-Agent': `t3-hub-cli/${HUB_VERSION}`,
       ...(opts.headers ?? {}),
     };
     if (bodyStr !== undefined) {
@@ -1002,7 +1003,7 @@ export class HubApiClient {
 
     const headers: Record<string, string> = {
       Accept: opts.accept ?? 'text/plain; charset=utf-8',
-      'User-Agent': 't3-hub-cli/0.1.0',
+      'User-Agent': `t3-hub-cli/${HUB_VERSION}`,
     };
     if (this.transport.kind === 'http' && this.transport.bearerToken) {
       headers['Authorization'] = `Bearer ${this.transport.bearerToken}`;
@@ -1140,7 +1141,7 @@ export class HubApiClient {
     const headers: Record<string, string> = {
       Accept: 'text/event-stream',
       'Cache-Control': 'no-cache',
-      'User-Agent': 't3-hub-cli/0.1.0',
+      'User-Agent': `t3-hub-cli/${HUB_VERSION}`,
     };
     if (this.transport.kind === 'http' && this.transport.bearerToken) {
       headers['Authorization'] = `Bearer ${this.transport.bearerToken}`;

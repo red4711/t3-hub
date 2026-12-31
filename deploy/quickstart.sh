@@ -24,14 +24,14 @@ ADMIN_SOCK="/run/t3-hub/admin.sock"
 HUB_SOCK="/run/t3-hub/hub.sock"
 BOOTSTRAP_TOKEN_CRED="/etc/credstore.encrypted/t3-hub-bootstrap.token"
 BOOTSTRAP_DROPIN="/etc/systemd/system/t3-hub.service.d/bootstrap.conf"
-MIN_NODE_MAJOR=24
+MIN_NODE_MAJOR=26
 
 usage() {
   cat <<'EOF'
 Usage: quickstart.sh [options]
 
 One-command onboarding wrapper for self-hosting t3-hub on Debian/Ubuntu/Proxmox LXC:
-  1. Verifies host prerequisites (Node >= 24, systemd-creds, tailscale status)
+  1. Verifies host prerequisites (Node >= 26 or delegates install, systemd-creds, tailscale status)
   2. Delegates hardened installation to deploy/lxc/install-lxc.sh
   3. Applies --tailnet and --owner-login into /etc/t3-hub/t3-hub.env (if provided)
   4. Configures Tailscale Serve over unix:/run/t3-hub/hub.sock (unless --skip-serve)
@@ -120,7 +120,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
   fail "Run as root (sudo ./deploy/quickstart.sh ...) or pass --dry-run to preview" 1
 fi
 
-# 1. Verify prerequisites (Node >= 24, systemd-creds, tailscale status unless --dry-run)
+# 1. Verify prerequisites (Node >= 26 or installed by install-lxc.sh, systemd-creds, tailscale status unless --dry-run)
 check_prerequisites() {
   local node_major=0
   if command -v node >/dev/null 2>&1; then
@@ -131,7 +131,7 @@ check_prerequisites() {
     if [ "$node_major" -ge "$MIN_NODE_MAJOR" ]; then
       log "[dry-run] Prerequisite check: Node.js $(node --version) (>= v${MIN_NODE_MAJOR}) OK"
     else
-      log "[dry-run] Prerequisite check: would require Node.js >= v${MIN_NODE_MAJOR} (install-lxc.sh installs Node >= 26 if missing)"
+      log "[dry-run] Prerequisite check: Node.js >= v${MIN_NODE_MAJOR} not found (install-lxc.sh will install Node ${MIN_NODE_MAJOR}.x)"
     fi
     if command -v systemd-creds >/dev/null 2>&1; then
       log "[dry-run] Prerequisite check: systemd-creds found OK"
@@ -142,10 +142,11 @@ check_prerequisites() {
     return 0
   fi
 
-  if [ "$node_major" -lt "$MIN_NODE_MAJOR" ]; then
-    fail "Node.js >= v${MIN_NODE_MAJOR} is required (found major=${node_major}; Node 26+ recommended)" 1
+  if [ "$node_major" -ge "$MIN_NODE_MAJOR" ]; then
+    log "Verified Node.js $(node --version) (>= v${MIN_NODE_MAJOR})"
+  else
+    log "Node.js >= v${MIN_NODE_MAJOR} not found (detected major=${node_major}); delegating installation to install-lxc.sh"
   fi
-  log "Verified Node.js $(node --version) (>= v${MIN_NODE_MAJOR})"
 
   if ! command -v systemd-creds >/dev/null 2>&1; then
     fail "systemd-creds is required (systemd >= 250) to encrypt the master key and bootstrap token" 1

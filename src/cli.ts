@@ -19,6 +19,7 @@ import { runMcpServerFromArgs } from './mcp.ts';
 import { OPERATION_CATALOG, OPERATION_DESCRIPTORS_BY_ID } from './ops/catalog.ts';
 import { AGENT_SCOPES, SCOPE_PRESETS, type CatalogDocument } from './ops/types.ts';
 import { redactString, sanitizeErrorMessage } from './redact.ts';
+import { HUB_VERSION } from './version.ts';
 
 function readStdinAll(): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -54,8 +55,10 @@ Global Flags:
   --quiet, -q                 Print primary IDs only
   --dry-run                   Preview mutating operations with zero side effects
   --yes, -y                   Confirm destructive operations
+  --version, -V               Print t3-hub version and exit
 
 Commands:
+  version                                 Print t3-hub version and exit
   health                                  Hub health check
   overview | status                       Fleet overview & caller auth status
   metrics                                 Prometheus text exposition metrics
@@ -138,7 +141,7 @@ function outputResult(
 function getLocalSchemaDocument(): CatalogDocument {
   return {
     schemaVersion: '1.0.0',
-    hubVersion: '0.1.0',
+    hubVersion: HUB_VERSION,
     auth: {
       scopes: AGENT_SCOPES,
       presets: SCOPE_PRESETS,
@@ -202,6 +205,7 @@ export async function runCli(argv: string[]): Promise<number> {
       'dry-run': { type: 'boolean' },
       yes: { type: 'boolean', short: 'y' },
       help: { type: 'boolean', short: 'h' },
+      version: { type: 'boolean', short: 'V' },
 
       // Schema flags
       op: { type: 'string' },
@@ -330,6 +334,17 @@ export async function runCli(argv: string[]): Promise<number> {
 
   const v = parsed.values;
   const pos = parsed.positionals;
+
+  if (v['version'] === true || pos[0] === 'version') {
+    if (v['json'] === true) {
+      process.stdout.write(`${JSON.stringify({ name: 't3-hub', version: HUB_VERSION })}\n`);
+    } else if (v['quiet'] === true) {
+      process.stdout.write(`${HUB_VERSION}\n`);
+    } else {
+      process.stdout.write(`t3-hub ${HUB_VERSION}\n`);
+    }
+    return 0;
+  }
 
   if (v['help'] === true || pos.length === 0) {
     printHelp();

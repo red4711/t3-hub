@@ -6,6 +6,7 @@ import { HubApiClient, HubClientError } from './client.ts';
 import type { CatalogDocument, JsonSchema, OperationDescriptor } from './ops/types.ts';
 import { validateInput } from './ops/validate.ts';
 import { redactString, sanitizeErrorMessage } from './redact.ts';
+import { HUB_VERSION } from './version.ts';
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
 export const MAX_MCP_LINE_BYTES = 1024 * 1024; // 1 MiB (H-27)
@@ -188,7 +189,7 @@ export class HubMcpStdioServer {
           },
           serverInfo: {
             name: 't3-hub',
-            version: '0.1.0',
+            version: HUB_VERSION,
           },
         });
         return;
