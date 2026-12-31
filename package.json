@@ -1,6 +1,6 @@
 {
   "name": "t3-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Self-hosted Tailscale control plane for managing T3 Code environments",
   "license": "SEE LICENSE IN LICENSE",

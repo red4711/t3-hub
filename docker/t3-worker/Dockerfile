@@ -14,11 +14,11 @@ FROM ${BASE_NODE_IMAGE} AS node-runtime
 
 FROM ${BASE_DEBIAN_IMAGE}
 
-ARG T3_VERSION=0.1.15
-ARG T3_SHA256_X64=ea80913cdfb6c823614cac110dc86b32dc7a9fb3369cedacea029ef08414e7a4
-# Alias for amd64 (takes precedence over T3_SHA256_X64 when set, e.g. for T3_VERSION=0.1.17+)
+ARG T3_VERSION=0.1.17
+ARG T3_SHA256_X64=bf4f5fb427ccc44d980f67884252febc8f34f5902ac07734c1cac2b2b33f332e
+# Alias for amd64 (takes precedence over T3_SHA256_X64 when set, e.g. for custom T3_VERSION overrides)
 ARG T3_SHA256_AMD64=
-ARG T3_SHA256_ARM64=e7dc5bb8d5fd0059fbca314810fd12e5e42b65f4222514059e6cd1b8c4670015
+ARG T3_SHA256_ARM64=16e3f22dcad0a3263d8c8908961ab085a7ccdfcbc69abd9400f262a7def0f931
 # H-11: Build FAILS if T3_VERSION lacks a matching pinned SHA256 digest unless T3_ALLOW_UNPINNED=1
 ARG T3_ALLOW_UNPINNED=0
 ARG T3_RELEASE_BASE_URL=https://github.com/pingdotgg/t3code/releases/download
@@ -38,6 +38,7 @@ ARG WORKER_GID=1000
 # Licensed under MIT-NC (MIT Non-Commercial); see top-level LICENSE.
 LABEL org.opencontainers.image.title="t3-worker" \
       org.opencontainers.image.description="Hardened non-root T3 Code worker container for t3-hub" \
+      org.opencontainers.image.source="https://github.com/red4711/t3-hub" \
       org.opencontainers.image.licenses="LicenseRef-MIT-NC" \
       org.opencontainers.image.version="${T3_VERSION}"
 
@@ -48,6 +49,7 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 # Core runtime tools required by T3 Code and coding agents
+# hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
@@ -64,6 +66,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Install pinned T3 Code binary with mandatory pinned SHA-256 digest verification (H-11)
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -eu; \
     dpkg_arch="$(dpkg --print-architecture)"; \
     case "$dpkg_arch" in \
@@ -79,8 +82,10 @@ RUN set -eu; \
     tmp_dir="$(mktemp -d)"; \
     trap 'rm -rf "$tmp_dir"' EXIT; \
     curl -fsSL "${T3_RELEASE_BASE_URL}/v${T3_VERSION}/SHA256SUMS" -o "${tmp_dir}/SHA256SUMS"; \
-    upstream_sha="$(grep " \*\{0,1\}${archive}\$" "${tmp_dir}/SHA256SUMS" | cut -d' ' -f1)"; \
-    test -n "$upstream_sha"; \
+    upstream_sha="$(awk -v target="${archive}" '$2 == target || $2 == "*" target { print $1; exit }' "${tmp_dir}/SHA256SUMS")"; \
+    printf '%s' "$upstream_sha" | grep -Eq '^[0-9a-f]{64}$' || { \
+      echo "ERROR: Invalid or missing SHA256SUMS entry for ${archive}" >&2; exit 1; \
+    }; \
     if [ "${T3_ALLOW_UNPINNED}" != "1" ]; then \
       test "$upstream_sha" = "$pinned_sha" || { \
         echo "ERROR: Upstream SHA256SUMS (${upstream_sha}) does not match pinned digest (${pinned_sha}) for T3_VERSION=${T3_VERSION} (provide updated digest ARG or set T3_ALLOW_UNPINNED=1)" >&2; \
@@ -92,6 +97,11 @@ RUN set -eu; \
     test "$actual_sha" = "$upstream_sha" || { \
       echo "SHA-256 verification failed for ${archive}: got ${actual_sha}, expected ${upstream_sha}" >&2; exit 1; \
     }; \
+    if [ "${T3_ALLOW_UNPINNED}" != "1" ]; then \
+      test "$actual_sha" = "$pinned_sha" || { \
+        echo "Pinned SHA-256 verification failed for ${archive}: got ${actual_sha}, expected ${pinned_sha}" >&2; exit 1; \
+      }; \
+    fi; \
     mkdir -p "/opt/t3/versions/${T3_VERSION}"; \
     tar -xzf "${tmp_dir}/${archive}" -C "/opt/t3/versions/${T3_VERSION}" --strip-components=1; \
     printf '%s\n' "${T3_VERSION}" > "/opt/t3/versions/${T3_VERSION}/.install-complete"; \

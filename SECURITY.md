@@ -1,72 +1,78 @@
 # Security
 
-This file says which versions get security fixes, how to report a problem, and what t3-hub does and does not protect against. For setup and day-to-day use, see README.md.
+This file says which versions get security fixes, how to report a problem, and what `t3-hub` does and does not protect against. For setup and day-to-day use, see [README.md](./README.md).
 
 ## Supported versions
 
-Version 0.2.x gets security fixes. Older versions do not. Fix releases go out as new 0.2.x releases, and the fix notes say which versions are affected.
+| Version | Supported | Notes |
+| --- | --- | --- |
+| `0.3.x` | Yes | Active release line receiving security and bug fixes |
+| `0.2.x` | No | End of life; upgrade to `0.3.x` |
+| `< 0.2.0` | No | Unsupported pre-release builds |
 
-If you run something older than the latest 0.2.x release, upgrade before you report a problem that may already be fixed.
+Fix releases go out as new `0.3.x` releases, and the release notes state which versions are affected. If you run an older release, upgrade to the latest `0.3.x` build before reporting a problem that may already be fixed.
 
 ## How to report a vulnerability
 
-Use GitHub Private Vulnerability Reporting on this repository. Open the Security tab, choose "Report a vulnerability", and send the report there. That opens a private security advisory that only you and the maintainers can see.
+Use GitHub Private Vulnerability Reporting on this repository (enabled on `red4711/t3-hub`). Open the **Security** tab, choose **Report a vulnerability**, and submit the details there. That opens a private security advisory visible only to you and the maintainers.
 
-Do not open a public issue, pull request, or discussion for a security problem, and do not post the details anywhere public until a fix is out.
+Do not open a public issue, pull request, or discussion for a security problem, and do not publish details until a fix is released.
 
-There is no security contact email for this project. The advisory form above is the only reporting route, so please do not go looking for a personal address.
+There is no security contact email for this project. The GitHub private advisory form is the only reporting channel.
 
 A useful report covers:
 
-- The version you run and how you installed it.
+- The version you run (`t3-hub --version`) and how you installed it.
 - What the problem is and what an attacker gains from it.
 - Steps to reproduce it, with the smallest setup that shows it.
-- Any logs or requests that show it happening. Remove tokens, join tokens, passphrases, and backup files before you attach anything.
+- Any logs or requests that show it happening. Remove tokens (`t3h_`, `t3w_`, `t3s_`), join tokens, passphrases, and backup files before you attach anything.
 
 ## What to expect after you report
 
-We aim to confirm receipt within three business days and to give you an initial view on severity within seven business days. Those are targets, not promises. This is a small project and fixes land when they are ready.
+We aim to confirm receipt within three business days and provide an initial severity assessment within seven business days. Those are targets, not SLAs; this is a small project and fixes land when they are verified.
 
-Fix time depends on severity and on how hard the fix is. We will keep you updated in the advisory while we work on it.
+Fix time depends on severity and complexity. We keep you updated in the advisory while working on a fix.
 
-Please keep the report private until the fix is released. After the release we can agree a date to publish the details, and we are happy to credit you in the advisory unless you would rather stay unnamed.
+Please keep the report private until the fix is released. After release we can coordinate disclosure timing and credit you in the advisory unless you prefer to stay unnamed.
 
-If a report turns out not to be a security problem, we will say so in the advisory and close it. You can then raise the same thing as a normal issue if it still needs work.
+If a report turns out not to be a security vulnerability, we will explain why in the advisory and close it so you can file a regular issue if it still needs work.
 
 ## What t3-hub trusts
 
-t3-hub is built for one setup: a hub host that you control, reached only over your own tailnet. Two things are trusted by design.
+`t3-hub` is built for one setup: a hub host that you control, reached only over your own tailnet. Two things are trusted by design.
 
-The first is your tailnet. The hub daemon has no TCP listener. It listens on a Unix socket, and tailscale serve is the only network path in. Owner access takes two checks together: a Tailscale WhoIs lookup that shows the request comes from the tailnet owner, and a WebAuthn passkey with user verification. If an attacker can pass both checks, they are treated as you.
+The first is your tailnet. The hub daemon has no TCP listener. It listens on a Unix socket (`/run/t3-hub/hub.sock`), and `tailscale serve` is the only network path in. Owner access requires two checks together: a Tailscale `WhoIs` lookup confirming the request comes from the untagged tailnet owner, and a WebAuthn passkey with user verification (`UV`). When `/localapi/v0/whois` returns `404` for a Tailscale Service (`svc:*`) VIP, the hub falls back fail-closed to `/localapi/v0/status` exact host prefixes (`/32` IPv4 or `/128` IPv6) and never derives inbound admin capabilities from that fallback. If an attacker can pass both Tailscale identity and owner passkey checks, they are treated as you.
 
-The second is the hub host itself. Whoever has root on that host, or holds the master key material and a backup passphrase, controls the fleet. Keep the hub on its own host or container, keep the database and master key accounted for, and store backups somewhere else with the passphrase kept separate at file mode 0600.
+The second is the hub host itself. Whoever has root on that host, or holds the master key material and a backup passphrase, controls the fleet. Keep the hub on its own host or container, keep the database and master key accounted for, and store encrypted backups off-box with the passphrase kept separate at file mode `0600`.
 
-Secrets at rest sit in SQLite encrypted with AES-256-GCM. The master key loads from systemd credentials. It is not stored in the repo or in the database.
+Secrets at rest sit in SQLite encrypted with AES-256-GCM. The 32-byte master key loads from `systemd-creds` (`$CREDENTIALS_DIRECTORY/master.key`), never from the repository or the database.
 
-## Why /hub is separate from the agent UIs
+## Sessions, step-up auth, and `/hub` isolation
 
-/hub is the control plane. It enrolls hosts, mints and revokes tokens, changes the mesh, and creates backups. The T3 Code servers it manages have their own interfaces, and your devices talk to those servers directly.
+`/hub` is the control plane. It enrolls hosts, mints and revokes tokens, manages meshing policies, and creates backups. The T3 Code servers it manages have their own interfaces, and your devices talk to those servers directly.
 
-Keeping the two apart means a session on one T3 Code server is not a session on the hub, and a token for one enrolled host does not open the control plane. Only the hub daemon serves /hub, only over tailscale serve on the hub host, and only after the owner checks above. Enrolled hosts never serve or proxy it.
+Keeping the two apart means a session on one T3 Code server is not a session on the hub, and a token for one enrolled host does not open the control plane. Only the hub daemon serves `/hub`, only over `tailscale serve` on the hub host, and only after owner authentication. Enrolled hosts never serve or proxy `/hub`.
 
-## Tokens and backups
+- **Durable passkey sessions:** Owner Web UI and remote CLI (`t3-hub login`) sessions are persisted in SQLite with bounded absolute (default 7 days) and idle (default 24 hours) lifetimes, bound to the Tailscale WhoIs node `StableID` by default (`T3_HUB_SESSION_BIND_NODE=true`), and protected by strict Origin and CSRF checks. Revoking a session immediately tears down active SSE streams.
+- **Step-up re-authentication:** Sensitive and destructive control-plane mutations (backups, lockdowns, endpoint or route changes, force-relink, device deletion or panic-revoke, policy changes, and token minting) require a fresh WebAuthn passkey check within the step-up window (default 10 minutes, `T3_HUB_STEP_UP_TTL_SECONDS`).
+- **Rate limiting:** Auth and launchpad endpoints enforce DB-backed per-IP rate limits with bounded tracking stores (`T3_HUB_AUTH_RATE_LIMIT_PER_MIN`, `T3_HUB_AUTH_FAIL_LIMIT_PER_MIN`).
 
-Machines use scoped t3h_ tokens instead of passkeys. Each token has named scopes, an expiry, and, where the token is node-bound, a binding to one Tailscale node, so a copied token does not work from another node.
+## Tokens, workers, and backups
 
-A token can only do what its scopes allow. It cannot mint a new token with scopes it does not hold itself, and it cannot hand itself more access. Paths that change trust, such as creating a backup, need more than a token: backup creation requires owner passkey sign-in or the local admin socket on the hub host. A non-owner token cannot create or read a backup, and a worker join token only lets one worker join. It grants no read access to hub data.
-
-New hosts start quarantined in a sandbox tier with the mesh off until the owner approves them. Workers get no outbound peer access by default, and the hub works out a worker address from the node name that WhoIs reports instead of trusting an address the worker sends.
+- **Scoped machine tokens:** Remote CLI and MCP clients may use `t3h_` agent tokens with named scopes, expiry, and optional Tailscale node binding so a copied token cannot be replayed from another node. A token cannot mint a token with broader scopes than it holds, and non-owner tokens cannot create or read backups.
+- **Enroll-Once launchpad & meshing policy:** Launchpad sessions are short-lived, scope-checked, and never expose raw pairing codes to unauthenticated callers. Meshing Policy v1A compiles HuJSON declaratively with strict validation, dry-run preview, and versioned rollback.
+- **Quarantine & workers:** New hosts start quarantined in a sandbox tier with the mesh off until the owner approves them. Workers join with single-purpose `t3w_` join tokens (which grant no read access to hub data), receive no outbound peer access by default, and have their URL derived from the node name reported by `WhoIs` rather than trusting a self-reported URL. The official `t3-worker` container runs non-root (UID 1000) with dropped Linux capabilities and fail-closed SHA-256 verification on the pinned `t3` binary.
 
 ## What t3-hub does not try to do
 
-The following are out of scope. They are not bugs if you find them:
+The following are out of scope. They are not security bugs if you report them:
 
-- Attacks by the tailnet owner, or by anyone who holds a registered owner passkey and can pass WhoIs as the owner.
-- Attacks that start with root access, or any local account, on the hub host.
-- Attacks on Tailscale itself, on tailscaled, or on the tailnet access rules you set. Read deploy/lxc/tailscale-acl.example.jsonc before you rely on them.
-- Attacks on an enrolled T3 Code server beyond the version allowlist and quarantine checks the hub already makes. Report problems in T3 Code itself to the T3 Code project.
-- Loss of a backup file together with its passphrase, or loss of the master key. A restore needs both, and the hub cannot recover them for you.
-- Denial of service that needs access to your tailnet or to the hub host.
-- Problems that need a malicious enrolled host to lie in ways the hub has no independent way to check, beyond the identity and environment checks described in README.md.
+- Attacks by the tailnet owner, or by anyone who holds a registered owner passkey and can pass `WhoIs` as the owner.
+- Attacks that start with root access, or any local account with access to `/run/t3-hub/admin.sock`, on the hub host.
+- Attacks on Tailscale itself, on `tailscaled`, or on the tailnet ACL rules you configure. Review [deploy/lxc/tailscale-acl.example.jsonc](./deploy/lxc/tailscale-acl.example.jsonc) before relying on it.
+- Vulnerabilities in an enrolled T3 Code server beyond the version allowlist and quarantine checks `t3-hub` enforces. Report T3 Code issues to `pingdotgg/t3code`.
+- Loss of a backup file together with its passphrase, or loss of the master key. Restore requires both; the hub cannot recover them.
+- Denial of service that requires access to your tailnet or to the hub host.
+- Attacks that rely on a malicious enrolled host lying in ways the hub cannot independently verify beyond the identity, route, and environment checks described in [README.md](./README.md).
 
-If you are not sure whether something counts as a vulnerability, send it as a private report anyway and say that you are not sure. A private report that turns out to be harmless costs little. A public post about a real hole costs more.
+If you are unsure whether something qualifies as a vulnerability, submit a private report anyway and say so. A private report that turns out harmless costs little; a public post about a real vulnerability costs much more.

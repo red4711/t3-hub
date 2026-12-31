@@ -15,6 +15,7 @@ import {
   type WhoIsProvider,
 } from '../auth/whois.ts';
 import type { HubConfig } from '../config.ts';
+import { HUB_VERSION } from '../version.ts';
 import { assertValidBackupPassphrase, createBackupEnvelope } from './backup.ts';
 import { runCanary, type CanaryReport } from './canary.ts';
 import { runDoctor } from './doctor.ts';
@@ -400,7 +401,7 @@ export class HubCore {
       descriptor: this.getRequiredDescriptor('system.health'),
       handler: () => ({
         status: 'ok',
-        version: '0.1.0',
+        version: HUB_VERSION,
         uptimeSeconds: Math.floor(process.uptime()),
       }),
     });

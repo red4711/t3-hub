@@ -1,5 +1,6 @@
 import type { AuditLogRecord, HubDatabase } from './db.ts';
 import { redactString, redactValue } from './redact.ts';
+import { HUB_VERSION } from './version.ts';
 
 export interface AuditEventInput {
   actor: string;
@@ -99,7 +100,7 @@ export class AuditLogger {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'User-Agent': 't3-hub-audit/0.1',
+          'User-Agent': `t3-hub-audit/${HUB_VERSION}`,
         },
         body: JSON.stringify({
           id: row.id,

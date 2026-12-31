@@ -1,3 +1,4 @@
+import { HUB_VERSION } from '../version.ts';
 import { OPERATION_CATALOG } from './catalog.ts';
 import {
   AGENT_SCOPES,
@@ -47,7 +48,7 @@ export class OperationRegistry {
   public getSchemaDocument(): CatalogDocument {
     return {
       schemaVersion: '1.0.0',
-      hubVersion: '0.1.0',
+      hubVersion: HUB_VERSION,
       auth: {
         scopes: AGENT_SCOPES,
         presets: SCOPE_PRESETS,

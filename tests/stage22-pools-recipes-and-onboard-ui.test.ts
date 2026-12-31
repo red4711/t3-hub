@@ -920,10 +920,19 @@ describe('Stage 22: Scalable Onboard Host Picker UI + v0.3 Worker Pools & Recipe
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 
-    // Dockerfile supports 0.1.15 pinned SHA-256 and T3_SHA256_AMD64/T3_SHA256_ARM64
-    assert.ok(dockerfileSrc.includes('ARG T3_VERSION=0.1.15'));
+    // Dockerfile supports 0.1.17 pinned SHA-256 and T3_SHA256_AMD64/T3_SHA256_ARM64
+    assert.ok(dockerfileSrc.includes('ARG T3_VERSION=0.1.17'));
+    assert.ok(
+      dockerfileSrc.includes(
+        'ARG T3_SHA256_X64=bf4f5fb427ccc44d980f67884252febc8f34f5902ac07734c1cac2b2b33f332e',
+      ),
+    );
     assert.ok(dockerfileSrc.includes('ARG T3_SHA256_AMD64='));
-    assert.ok(dockerfileSrc.includes('ARG T3_SHA256_ARM64='));
+    assert.ok(
+      dockerfileSrc.includes(
+        'ARG T3_SHA256_ARM64=16e3f22dcad0a3263d8c8908961ab085a7ccdfcbc69abd9400f262a7def0f931',
+      ),
+    );
     assert.ok(dockerfileSrc.includes('${T3_SHA256_AMD64:-${T3_SHA256_X64}}'));
 
     // README matches claudeAgent + T3_SHA256_AMD64/ARM64

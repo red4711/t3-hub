@@ -7,6 +7,7 @@ import { decryptEnvelopeUtf8, sha256Hex } from '../crypto.ts';
 import type { HubDatabase } from '../db.ts';
 import { CoreError } from '../ops/types.ts';
 import { sanitizeErrorMessage } from '../redact.ts';
+import { HUB_VERSION } from '../version.ts';
 
 export const BACKUP_FORMAT_VERSION = 't3-hub-backup-v1' as const;
 export const MIN_BACKUP_PASSPHRASE_LENGTH = 16;
@@ -15,7 +16,7 @@ export const DEFAULT_BACKUP_SCRYPT_N = 1 << 15; // 32768
 export const DEFAULT_BACKUP_SCRYPT_R = 8;
 export const DEFAULT_BACKUP_SCRYPT_P = 1;
 export const DEFAULT_BACKUP_SCRYPT_MAXMEM = 64 * 1024 * 1024;
-export const DEFAULT_HUB_VERSION = '0.1.0';
+export const DEFAULT_HUB_VERSION = HUB_VERSION;
 
 const SALT_BYTES = 32;
 const IV_BYTES = 12;
