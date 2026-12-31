@@ -425,6 +425,13 @@ export class WorkerRoutes {
         existingEnv.tailscale_stable_id &&
         existingEnv.tailscale_stable_id === authz.nodeStableId
       ) {
+        if (existingEnv.status === 'decommissioning') {
+          throw new RedactedError(
+            'environment_decommissioning',
+            `Environment ${descriptor.environmentId} is currently decommissioning`,
+            409,
+          );
+        }
         void this.reconciler
           .reconcileNow({
             envId: existingEnv.id,

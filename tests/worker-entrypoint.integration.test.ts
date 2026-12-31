@@ -387,7 +387,7 @@ describe('docker/t3-worker/entrypoint.sh real integration tests (Gates D1, D3, D
         }
         const envList = await unixRequest(sock, {
           path: '/hub/api/v1/environments',
-          headers: { 'x-forwarded-for': ownerIp },
+          headers: authed,
         });
         const envs = (envList.json?.['environments'] as Array<Record<string, unknown>>) ?? [];
         const found = envs.find((e) => e['label'] === 'ephemeral-antigravity-worker');
@@ -412,9 +412,19 @@ describe('docker/t3-worker/entrypoint.sh real integration tests (Gates D1, D3, D
       const workerId = String(workerEnvDto['id']);
       const workerT3Id = String(workerEnvDto['environmentId']);
 
-      // Verify .hub-enrolled marker written with exact hubEnvId
+      // Verify .hub-enrolled and .hub-enrolled.leave markers written with exact hubEnvId + 0600 mode
+      const leaveMarkerPath = `${markerPath}.leave`;
       assert.equal(fs.existsSync(markerPath), true, '.hub-enrolled marker must exist');
       assert.equal(fs.readFileSync(markerPath, 'utf8').trim(), workerId);
+      assert.equal(fs.statSync(markerPath).mode & 0o777, 0o600, '.hub-enrolled must be mode 0600');
+      assert.equal(fs.existsSync(leaveMarkerPath), true, '.hub-enrolled.leave marker must exist');
+      assert.equal(
+        fs.statSync(leaveMarkerPath).mode & 0o777,
+        0o600,
+        '.hub-enrolled.leave must be mode 0600',
+      );
+      const capturedLeaveToken = fs.readFileSync(leaveMarkerPath, 'utf8').trim();
+      assert.match(capturedLeaveToken, /^t3wl_[A-Za-z0-9_-]{43}$/);
 
       // P1-4: /workers/join is async; poll GET /hub/api/v1/mesh until core -> worker converges!
       let meshConverged = false;
@@ -422,7 +432,7 @@ describe('docker/t3-worker/entrypoint.sh real integration tests (Gates D1, D3, D
       while (Date.now() < meshDeadline) {
         const meshRes = await unixRequest(sock, {
           path: '/hub/api/v1/mesh',
-          headers: { 'x-forwarded-for': ownerIp },
+          headers: authed,
         });
         const edges = (meshRes.json?.['edges'] as Array<Record<string, unknown>>) ?? [];
         const coreEdge = edges.find(
@@ -474,6 +484,11 @@ describe('docker/t3-worker/entrypoint.sh real integration tests (Gates D1, D3, D
         /\bt3w_[A-Za-z0-9_-]{8,}\b/.test(combinedLogs),
         false,
         'D3 violation: raw worker join token pattern leaked into output',
+      );
+      assert.equal(
+        combinedLogs.includes(capturedLeaveToken) || /\bt3wl_[A-Za-z0-9_-]{8,}\b/.test(combinedLogs),
+        false,
+        'D3 violation: raw worker leaveToken leaked into output',
       );
       assert.equal(
         /Token:\s+(?!\[REDACTED\])\S+/i.test(combinedLogs),
@@ -554,12 +569,34 @@ describe('docker/t3-worker/entrypoint.sh real integration tests (Gates D1, D3, D
         finalLogs.includes(`Notified t3-hub of ephemeral leave (env=${workerId}`),
         `D4: expected ephemeral leave confirmation in logs:\n${finalLogs}`,
       );
+      assert.equal(
+        finalLogs.includes(capturedLeaveToken) || /\bt3wl_[A-Za-z0-9_-]{8,}\b/.test(finalLogs),
+        false,
+        'D4 violation: leaveToken leaked into shutdown logs',
+      );
+      assert.equal(fs.existsSync(markerPath), false, 'D4: .hub-enrolled must be cleaned up after leave');
+      assert.equal(
+        fs.existsSync(leaveMarkerPath),
+        false,
+        'D4: .hub-enrolled.leave must be cleaned up after leave',
+      );
+
+      // Replay of captured leaveToken after clean leave must return uniform 403
+      const replayRes = await unixRequest(sock, {
+        method: 'POST',
+        path: `/hub/api/v1/workers/${workerId}/leave`,
+        headers: { 'x-forwarded-for': workerIp },
+        body: { leaveToken: capturedLeaveToken },
+      });
+      assert.equal(replayRes.status, 403, 'D4: replayed leaveToken must fail with uniform 403');
+      assert.equal(replayRes.json?.['error'], 'worker_leave_forbidden');
 
       // Verify worker was cleanly removed from t3-hub inventory
       const envAfterLeave = await unixRequest(sock, {
         path: '/hub/api/v1/environments',
-        headers: { 'x-forwarded-for': ownerIp },
+        headers: authed,
       });
+      assert.equal(envAfterLeave.status, 200, envAfterLeave.text);
       const envsAfter = (envAfterLeave.json?.['environments'] as Array<Record<string, unknown>>) ?? [];
       assert.equal(
         envsAfter.some((e) => e['id'] === workerId),
@@ -706,6 +743,216 @@ describe('docker/t3-worker/entrypoint.sh real integration tests (Gates D1, D3, D
           // ignore
         }
       }
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('persists .hub-enrolled.leave (0600) for persistent worker, reloads across restart without join token, and survives SIGTERM without unlinking', async () => {
+    const tmpRoot = makeTempDir('t3-worker-test-persist-hub-');
+    const hubDir = path.join(tmpRoot, 'hub');
+    const workerHome = path.join(tmpRoot, 'worker-home');
+    const workerT3Home = path.join(tmpRoot, 'worker-t3');
+    const workerTmp = path.join(tmpRoot, 'worker-tmp');
+    const secretFile = path.join(tmpRoot, 'join.secret');
+    fs.mkdirSync(hubDir, { recursive: true });
+    fs.mkdirSync(workerHome, { recursive: true });
+    fs.mkdirSync(workerTmp, { recursive: true });
+
+    let hub: HubServer | null = null;
+    let proc1: ChildProcess | null = null;
+    let proc2: ChildProcess | null = null;
+
+    try {
+      const workerPort = await allocateEphemeralPort();
+      const ownerIp = '100.64.21.1';
+      const workerIp = '100.64.21.55';
+      const workerNodeName = 'persistent-worker.example.ts.net';
+
+      const config = makeTestConfig(hubDir, {
+        allowLoopbackForTests: true,
+        allowedT3Versions: ['0.1.15', '0.1.16', '0.1.17'],
+      });
+      const whois = makeMockWhoIs({
+        [ownerIp]: {
+          peerIp: ownerIp,
+          nodeStableId: 'owner-stable-persist',
+          nodeName: 'owner.example.ts.net',
+          nodeTags: [],
+          userLogin: config.ownerLogin,
+          capMap: { [config.adminCapability!]: [{}] },
+        },
+        [workerIp]: {
+          peerIp: workerIp,
+          nodeStableId: 'worker-persistent-stable-1',
+          nodeName: workerNodeName,
+          nodeTags: ['tag:t3-worker'],
+          userLogin: null,
+          capMap: {},
+        },
+      });
+      hub = new HubServer({
+        config,
+        whois,
+        workerUrlResolver: () => `http://127.0.0.1:${workerPort}`,
+      });
+      const sock = await hub.listenUnix(config.socketPath);
+
+      const csrfHeaders = {
+        'x-forwarded-for': ownerIp,
+        origin: config.origin,
+        'sec-fetch-site': 'same-origin',
+        'x-t3-hub-csrf': '1',
+      };
+      const passkey = new VirtualPasskey();
+      const regOpt = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/register/options',
+        headers: csrfHeaders,
+        body: { bootstrapToken: config.bootstrapToken, label: 'Persist Key' },
+      });
+      const regVerify = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/auth/webauthn/register/verify',
+        headers: csrfHeaders,
+        body: {
+          challengeId: regOpt.json?.['challengeId'],
+          response: passkey.createRegistrationResponse({
+            challenge: (regOpt.json?.['options'] as { challenge: string }).challenge,
+            origin: config.origin,
+            rpId: config.rpId,
+          }),
+        },
+      });
+      const cookie = extractCookiePair(regVerify.headers['set-cookie']);
+      const authed = {
+        ...csrfHeaders,
+        'x-t3-hub-csrf': String(regVerify.json?.['csrfToken'] ?? ''),
+        cookie,
+      };
+
+      const tokRes = await unixRequest(sock, {
+        method: 'POST',
+        path: '/hub/api/v1/workers/tokens',
+        headers: authed,
+        body: {
+          trustTier: 'worker',
+          lifecycle: 'persistent',
+          outboundAccess: 'none',
+          ttlMinutes: 60,
+          maxUses: 1,
+        },
+      });
+      assert.equal(tokRes.status, 201, tokRes.text);
+      const joinToken = String(tokRes.json?.['token']);
+      fs.writeFileSync(secretFile, `${joinToken}\n`, { mode: 0o600 });
+
+      const markerPath = path.join(workerT3Home, 'userdata', '.hub-enrolled');
+      const leaveMarkerPath = `${markerPath}.leave`;
+
+      // Boot 1: enrolls via join token file
+      const logs1: string[] = [];
+      proc1 = spawn(ENTRYPOINT_SH, [], {
+        env: {
+          PATH: PORTABLE_PATH,
+          HOME: workerHome,
+          TMPDIR: workerTmp,
+          T3_BIN,
+          T3CODE_HOME: workerT3Home,
+          T3CODE_HOST: '127.0.0.1',
+          T3CODE_PORT: String(workerPort),
+          T3_WORKER_NAME: 'persistent-worker-1',
+          T3_WORKER_LIFECYCLE: 'persistent',
+          T3_PROVIDERS: 'claude',
+          T3_HUB_URL: 'http://localhost',
+          T3_HUB_JOIN_TOKEN_FILE: secretFile,
+          T3_WORKER_TEST_MODE: '1',
+          T3_HUB_TEST_UNIX_SOCKET: sock,
+          T3_HUB_TEST_FORWARDED_FOR: workerIp,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      proc1.stdout!.on('data', (d: Buffer) => logs1.push(d.toString('utf8')));
+      proc1.stderr!.on('data', (d: Buffer) => logs1.push(d.toString('utf8')));
+
+      const d1 = Date.now() + 15_000;
+      while (Date.now() < d1 && !fs.existsSync(leaveMarkerPath)) {
+        if (proc1.exitCode !== null) {
+          throw new Error(`Persistent boot 1 exited early (${proc1.exitCode}): ${logs1.join('')}`);
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.equal(fs.existsSync(markerPath), true);
+      assert.equal(fs.existsSync(leaveMarkerPath), true);
+      assert.equal(fs.statSync(markerPath).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(leaveMarkerPath).mode & 0o777, 0o600);
+      const envId = fs.readFileSync(markerPath, 'utf8').trim();
+      const leaveTok = fs.readFileSync(leaveMarkerPath, 'utf8').trim();
+      assert.match(leaveTok, /^t3wl_[A-Za-z0-9_-]{43}$/);
+
+      // Stop Boot 1 with SIGTERM -> persistent worker must NOT call /leave and must preserve both markers
+      const exit1 = new Promise<number | null>((resolve) => proc1!.once('exit', (c) => resolve(c)));
+      proc1.kill('SIGTERM');
+      assert.equal(await exit1, 0);
+      assert.ok(hub.db.getEnvironmentById(envId), 'Persistent worker must remain enrolled after SIGTERM');
+      assert.equal(fs.existsSync(markerPath), true);
+      assert.equal(fs.existsSync(leaveMarkerPath), true);
+
+      // Remove join token file before Boot 2 to prove restart reloads .hub-enrolled & .leave without join token
+      fs.unlinkSync(secretFile);
+
+      const logs2: string[] = [];
+      proc2 = spawn(ENTRYPOINT_SH, [], {
+        env: {
+          PATH: PORTABLE_PATH,
+          HOME: workerHome,
+          TMPDIR: workerTmp,
+          T3_BIN,
+          T3CODE_HOME: workerT3Home,
+          T3CODE_HOST: '127.0.0.1',
+          T3CODE_PORT: String(workerPort),
+          T3_WORKER_NAME: 'persistent-worker-1',
+          T3_WORKER_LIFECYCLE: 'persistent',
+          T3_PROVIDERS: 'claude',
+          T3_HUB_URL: 'http://localhost',
+          T3_HUB_JOIN_TOKEN_FILE: secretFile,
+          T3_WORKER_TEST_MODE: '1',
+          T3_HUB_TEST_UNIX_SOCKET: sock,
+          T3_HUB_TEST_FORWARDED_FOR: workerIp,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      proc2.stdout!.on('data', (d: Buffer) => logs2.push(d.toString('utf8')));
+      proc2.stderr!.on('data', (d: Buffer) => logs2.push(d.toString('utf8')));
+
+      const d2 = Date.now() + 15_000;
+      while (Date.now() < d2 && !logs2.join('').includes(`Reusing existing t3-hub enrollment (env=${envId})`)) {
+        if (proc2.exitCode !== null) {
+          throw new Error(`Persistent boot 2 exited early (${proc2.exitCode}): ${logs2.join('')}`);
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.ok(
+        logs2.join('').includes(`Reusing existing t3-hub enrollment (env=${envId})`),
+        `Expected reuse log on Boot 2:\n${logs2.join('')}`,
+      );
+      assert.equal(logs2.join('').includes(leaveTok), false, 'leaveToken must never appear in Boot 2 logs');
+
+      const exit2 = new Promise<number | null>((resolve) => proc2!.once('exit', (c) => resolve(c)));
+      proc2.kill('SIGTERM');
+      assert.equal(await exit2, 0);
+      assert.ok(hub.db.getEnvironmentById(envId), 'Persistent worker must still be enrolled after Boot 2 SIGTERM');
+      assert.equal(fs.readFileSync(leaveMarkerPath, 'utf8').trim(), leaveTok);
+    } finally {
+      for (const p of [proc1, proc2]) {
+        if (p && p.exitCode === null) {
+          try {
+            p.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (hub) await hub.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

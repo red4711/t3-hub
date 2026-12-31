@@ -2579,7 +2579,10 @@ export async function runCli(argv: string[]): Promise<number> {
           } catch (writeErr) {
             reservedOut.abortAndCleanup();
             const createdId = String(
-              (res['record'] as Record<string, unknown> | undefined)?.['id'] ?? res['id'] ?? '',
+              (res['tokenInfo'] as Record<string, unknown> | undefined)?.['id'] ??
+                (res['record'] as Record<string, unknown> | undefined)?.['id'] ??
+                res['id'] ??
+                '',
             );
             if (createdId) {
               await client
@@ -2588,7 +2591,11 @@ export async function runCli(argv: string[]): Promise<number> {
                   path: `/hub/api/v1/workers/tokens/${encodeURIComponent(createdId)}`,
                   body: {},
                 })
-                .catch(() => {});
+                .catch((revokeErr) => {
+                  process.stderr.write(
+                    `Warning: failed to auto-revoke worker join token ${createdId} after --out-file write error (${sanitizeErrorMessage(revokeErr)}); revoke manually with: t3-hub worker token-revoke ${createdId}\n`,
+                  );
+                });
             }
             throw writeErr;
           }

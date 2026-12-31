@@ -17,8 +17,10 @@ const APP_LINK_LINE_RE = /^\s*App link:\s+/i;
 const DEEP_LINK_RE = /t3code:\/\/(?:pair|connections\/new)[^\s"']*/gi;
 const PAIR_FRAGMENT_RE = /\/pair#token=[^\s"'&]+/gi;
 const ENCODED_TOKEN_RE = /(?:%23|#|\?|&)token(?:%3D|=)[A-Za-z0-9._~%-]+/gi;
-const WORKER_JOIN_TOKEN_RE = /\bt3w_[A-Za-z0-9_-]{8,}\b/g;
-const AUTH_HEADER_RE = /\b(Bearer|DPoP)\s+[A-Za-z0-9._~+/=-]{16,}/gi;
+const WORKER_LEAVE_TOKEN_RE = /t3wl_[A-Za-z0-9_-]{8,}/g;
+const WORKER_JOIN_TOKEN_RE = /t3w_[A-Za-z0-9_-]{8,}/g;
+const AUTH_HEADER_RE =
+  /(^|[\s"':=]|(?:\x1B\[[0-9;]*[A-Za-z]))(Bearer|DPoP)\s+[A-Za-z0-9._~+/=-]{16,}/gi;
 
 let inQrBlock = false;
 let emittedQrNotice = false;
@@ -59,8 +61,9 @@ function scrubLine(rawLine) {
   line = line.replace(DEEP_LINK_RE, '[REDACTED_APP_LINK]');
   line = line.replace(PAIR_FRAGMENT_RE, '/pair#token=[REDACTED]');
   line = line.replace(ENCODED_TOKEN_RE, '#token=[REDACTED]');
+  line = line.replace(WORKER_LEAVE_TOKEN_RE, 't3wl_[REDACTED]');
   line = line.replace(WORKER_JOIN_TOKEN_RE, 't3w_[REDACTED]');
-  line = line.replace(AUTH_HEADER_RE, '$1 [REDACTED]');
+  line = line.replace(AUTH_HEADER_RE, '$1$2 [REDACTED]');
   return line;
 }
 
